@@ -1,0 +1,664 @@
+import { computed, onActivated, onBeforeUnmount, onDeactivated, reactive, ref, watch } from 'vue'
+import { alertError, api, confirmAction, notify, request, route } from '../api'
+import { humanError, newID, type Provider } from './protocol'
+import {
+  audioPath as root,
+  readTranscript,
+  sourceRef,
+  workflows,
+  type Workflow,
+  type Source,
+  type Transcript,
+  type Voice,
+} from './audio'
+import { extraOptions, phaseLabels, type CatalogItem, type MediaRecord, type Plan } from './media'
+
+interface SttEngine {
+  loaded_model?: string
+  available: boolean
+  models: string[]
+  downloaded_models?: string[]
+  default_model?: string
+  download?: {
+    downloading: boolean
+    model?: string
+    bytes_done?: number
+    bytes_total?: number
+    error?: string
+    cancelled?: boolean
+    download_id?: string
+  }
+}
+interface SpeechStatus {
+  loaded?: boolean
+  model_identifier?: string
+  active_model?: string
+  audio_type?: string
+  is_audio?: boolean
+  audio_workflows?: string[]
+  audio_options?: Record<string, unknown>
+}
+interface AudioResult {
+  clips: { id: string; role: string; duration_s: number; sample_rate: number }[]
+  model: string
+  audio?: { format: string; data: string }
+  warnings?: string[]
+  ignored_options?: string[]
+}
+type SttEngineName = 'transformers' | 'gguf' | 'mtmd' | 'audiocpp'
+type Operation = 'load' | 'download' | 'run' | 'plan' | 'unload' | 'fetch' | ''
+const enc = encodeURIComponent
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+const optionalNumber = (n: number | undefined) => (typeof n === 'number' && Number.isFinite(n) ? n : undefined)
+
+export function useAudio() {
+  const workflow = ref<Workflow>('transcribe')
+  const stt = computed(() => workflow.value === 'transcribe')
+  const music = computed(() => workflow.value === 'music')
+  const tts = computed(() => ['clone', 'speak'].includes(workflow.value))
+  const requiresText = computed(() => !['transcribe', 'separate', 'convert'].includes(workflow.value))
+  const engines = ref<Partial<Record<SttEngineName, SttEngine>>>({})
+  const engine = ref<SttEngineName>('transformers')
+  const current = computed(() => engines.value[engine.value])
+  const status = ref<SpeechStatus>({})
+  const catalog = ref<CatalogItem[]>([])
+  const voices = ref<Voice[]>([])
+  const providers = ref<Provider[]>([])
+  const providerId = ref('')
+  const provider = computed(() => providers.value.find((p) => p.id === providerId.value))
+  const remoteModels = ref<string[]>([])
+  const remoteVoices = ref<{ id: string; name: string }[]>([])
+  const remoteVoice = ref('')
+  const selectedStt = ref('')
+  const selectedSpeech = ref('')
+  const remoteModel = ref('')
+  const selected = computed({
+    get: () => (providerId.value ? remoteModel.value : stt.value ? selectedStt.value : selectedSpeech.value),
+    set: (v) => {
+      if (providerId.value) remoteModel.value = v
+      else if (stt.value) selectedStt.value = v
+      else selectedSpeech.value = v
+    },
+  })
+  const activeSpeech = computed(() =>
+    status.value.is_audio ? status.value.model_identifier || status.value.active_model || '' : ''
+  )
+  const active = computed(() => (stt.value ? current.value?.loaded_model : activeSpeech.value))
+  const models = computed(() => {
+    if (providerId.value) return Array.from(new Set([...remoteModels.value, ...(provider.value?.models || [])]))
+    const task = stt.value ? 'asr' : music.value ? 'music' : workflow.value === 'separate' ? 'sep' : 'tts'
+    const rows = catalog.value
+      .filter((x) => x.task === task || x.workflows?.includes(workflow.value))
+      .map((x) => x.id)
+    return Array.from(
+      new Set(
+        stt.value
+          ? [
+              ...(current.value?.models || []),
+              ...(current.value?.downloaded_models || []),
+              ...(engine.value === 'audiocpp' ? rows : []),
+            ]
+          : rows
+      )
+    )
+  })
+  const device = ref('auto')
+  const variant = ref('')
+  const contextLength = ref(0)
+  const language = ref('')
+  const title = ref('')
+  const speakers = ref(false)
+  const timestamps = ref(false)
+  const accent = ref('')
+  const source = ref<Source>()
+  const reference = ref<Source>()
+  const emotion = ref<Source>()
+  const referenceText = ref('')
+  const text = ref('')
+  const instructions = ref('')
+  const options = ref('')
+  const speed = ref<number>()
+  const seed = ref<number>()
+  const maxTokens = ref<number>()
+  const song = reactive({
+    mode: 'song',
+    lyrics: '',
+    duration: 30,
+    instrumental: false,
+    variations: 1,
+    action: 'repaint',
+    start: 0,
+    end: 5,
+    strength: 0.65,
+    extend: 10,
+  })
+  const conversion = reactive({ mode: 'speech', pitch: 0, auto: false, style: 'source', voice: '' })
+  const edit = reactive({ mode: 'words', markup: '', delivery: '', pitch: undefined as number | undefined })
+  const needsSource = computed(
+    () =>
+      stt.value ||
+      ['edit', 'convert', 'separate'].includes(workflow.value) ||
+      (music.value && song.mode === 'edit')
+  )
+  const transferring = reactive({ source: false, reference: false, emotion: false })
+  const inputBusy = computed(() => Object.values(transferring).some(Boolean))
+  const working = ref<Operation>('')
+  const problem = ref('')
+  const notice = ref('')
+  const stopping = ref(false)
+  const stage = ref('')
+  const percentage = ref(0)
+  const revision = ref(0)
+  const result = ref<AudioResult>()
+  const transcript = ref<Transcript>()
+  const partial = ref('')
+  const plan = ref<Plan>()
+  const download = computed(() => current.value?.download)
+  const progress = computed(() => {
+    const d = download.value
+    if (working.value === 'download' && d?.bytes_total && d.bytes_done) return d.bytes_done / d.bytes_total
+    return percentage.value
+  })
+  const activity = computed(() =>
+    stopping.value
+      ? '正在停止'
+      : stage.value ||
+        {
+          load: '正在加载',
+          download: '正在下载',
+          run: stt.value ? '正在转写' : '正在生成',
+          plan: '计算文件大小',
+          unload: '正在卸载',
+          fetch: '更新列表',
+          '': '',
+        }[working.value]
+  )
+  const ready = computed(
+    () =>
+      !inputBusy.value &&
+      !working.value &&
+      !!selected.value.trim() &&
+      (!providerId.value || !!provider.value) &&
+      (!requiresText.value || !!text.value.trim()) &&
+      (!needsSource.value || !!source.value) &&
+      (workflow.value !== 'clone' || !!reference.value) &&
+      (workflow.value !== 'convert' || !!reference.value || !!conversion.voice)
+  )
+  let ticket = 0
+  let disposed = false
+  let visible = true
+  let operationId = ''
+  let controller: AbortController | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+
+  async function updateStatus() {
+    const [recognition, main] = await Promise.allSettled([
+      api<Partial<Record<SttEngineName, SttEngine>>>(root + '/stt/status'),
+      api<SpeechStatus>('/api/inference/status'),
+    ])
+    if (disposed) return
+    if (main.status === 'fulfilled') {
+      status.value = main.value
+      if (!selectedSpeech.value && activeSpeech.value) selectedSpeech.value = activeSpeech.value
+    }
+    if (recognition.status === 'fulfilled') {
+      engines.value = recognition.value
+      if (!selectedStt.value)
+        selectedStt.value =
+          current.value?.loaded_model || current.value?.default_model || current.value?.models?.[0] || ''
+    } else if (stt.value) throw recognition.reason
+    if (main.status === 'rejected' && !stt.value) throw main.reason
+  }
+  async function refreshVoices() {
+    try {
+      voices.value = (await api<{ voices: Voice[] }>(root + '/voices')).voices
+    } catch (e) {
+      alertError(e)
+    }
+  }
+  async function enter() {
+    if (route.page !== 'media') return
+    const seq = ++ticket
+    const params = route.params
+    try {
+      const [sources, data] = await Promise.all([
+        api<Provider[]>('/api/providers/').catch(() => []),
+        api<{ models: CatalogItem[] }>(root + '/catalog').catch(() => ({ models: [] })),
+        updateStatus(),
+        refreshVoices(),
+      ])
+      if (seq !== ticket || disposed) return
+      providers.value = sources.filter((p) => p.is_enabled)
+      catalog.value = data.models
+      if (!working.value && params.type === 'audio' && (params.model || params.workflow || params.provider)) {
+        const item = catalog.value.find((m) => m.id === params.model)
+        const task = item?.task
+        workflow.value = Object.hasOwn(workflows, params.workflow)
+          ? (params.workflow as Workflow)
+          : task === 'music'
+            ? 'music'
+            : task === 'asr'
+              ? 'transcribe'
+              : task === 'sep'
+                ? 'separate'
+                : 'speak'
+        if (task === 'asr' && item) engine.value = 'audiocpp'
+        providerId.value = params.provider || ''
+        if (params.model) selected.value = params.model
+        variant.value = params.gguf_variant || ''
+        if (params.prompt) text.value = params.prompt
+        if (params.input && params.workflow === 'transcribe') {
+          source.value = { id: params.input, kind: 'input', name: params.name || '视频音频.wav' }
+        }
+      }
+    } catch (e) {
+      if (seq === ticket) problem.value = humanError(e)
+    }
+  }
+  watch(() => route.key, enter, { immediate: true })
+  onActivated(() => {
+    if (!visible) {
+      visible = true
+      void updateStatus().catch(alertError)
+    }
+  })
+  onDeactivated(() => {
+    visible = false
+  })
+  onBeforeUnmount(() => {
+    disposed = true
+    ticket++
+    controller?.abort()
+    clearTimeout(timer)
+  })
+  watch(
+    workflow,
+    () => {
+      providerId.value = ''
+      referenceText.value = reference.value?.transcript || ''
+      problem.value = ''
+      notice.value = ''
+    },
+    { flush: 'sync' }
+  )
+  watch(
+    providerId,
+    () => {
+      remoteModel.value = ''
+      remoteVoice.value = ''
+      remoteModels.value = []
+      remoteVoices.value = []
+    },
+    { flush: 'sync' }
+  )
+  watch(
+    engine,
+    () => {
+      selectedStt.value =
+        current.value?.loaded_model || current.value?.default_model || current.value?.models?.[0] || ''
+    },
+    { flush: 'sync' }
+  )
+  watch(reference, (src) => {
+    referenceText.value = src?.transcript || ''
+  })
+  watch([selected, device, variant], () => {
+    plan.value = undefined
+    problem.value = ''
+    notice.value = ''
+  })
+
+  function sttPayload() {
+    return {
+      model: selected.value.trim(),
+      engine: engine.value,
+      device: device.value,
+      gguf_variant: variant.value.trim() || undefined,
+      context_length: contextLength.value || 0,
+    }
+  }
+  function loadPayload() {
+    return {
+      model_path: selected.value.trim(),
+      gguf_variant: variant.value.trim() || undefined,
+      audio_device: device.value,
+      load_request_id: operationId,
+      use_saved_settings: true,
+    }
+  }
+  async function perform(name: Operation, fn: () => Promise<void>) {
+    if (working.value) return
+    problem.value = ''
+    notice.value = ''
+    working.value = name
+    stage.value = ''
+    percentage.value = 0
+    stopping.value = false
+    operationId = newID()
+    try {
+      await fn()
+    } catch (e) {
+      if (!stopping.value) problem.value = humanError(e)
+    } finally {
+      if (stopping.value) notice.value = '请求已停止'
+      clearTimeout(timer)
+      working.value = ''
+      operationId = ''
+      stage.value = ''
+      controller = undefined
+      stopping.value = false
+      percentage.value = 0
+      if (!disposed) void updateStatus().catch(alertError)
+    }
+  }
+  function fetchProvider(listVoices = false) {
+    if (!provider.value) return
+    return perform('fetch', async () => {
+      const path = '/api/providers/' + enc(providerId.value)
+      if (listVoices) remoteVoices.value = await api(path + '/voices?model=' + enc(selected.value))
+      else remoteModels.value = (await api<{ id: string }[]>(path + '/speech-models')).map((m) => m.id)
+      notify('列表已更新')
+    })
+  }
+  function check() {
+    if (!selected.value || providerId.value) return
+    if (!stt.value)
+      return perform('plan', async () => {
+        plan.value = await api<Plan>(root + '/download-plan', loadPayload())
+      })
+    return perform('download', async () => {
+      const payload = sttPayload()
+      const data = await api(root + '/stt/download', payload)
+      operationId = data.download_id || ''
+      do {
+        await wait(1050)
+        if (disposed || stopping.value) return
+        await updateStatus()
+        if (download.value?.error) throw new Error(download.value.error)
+        if (download.value?.cancelled) return
+      } while (download.value?.downloading)
+      notify('转写模型已下载')
+    })
+  }
+  function load() {
+    if (!selected.value || providerId.value) return
+    return perform('load', async () => {
+      if (stt.value) {
+        controller = new AbortController()
+        await request(root + '/stt/load', sttPayload(), 'POST', {}, controller.signal).then((r) => r.text())
+      } else {
+        const id = operationId
+        async function poll() {
+          try {
+            const p = await api('/api/inference/load-progress')
+            if (id !== operationId || disposed) return
+            stage.value = phaseLabels[p.phase] || p.phase || ''
+            percentage.value = p.fraction || 0
+          } catch {
+            /* The load response contains any terminal failure. */
+          }
+          if (id === operationId && !disposed) timer = setTimeout(poll, 950)
+        }
+        timer = setTimeout(poll, 700)
+        const loaded = await api('/api/inference/load', loadPayload())
+        if (loaded?.status === 'error') throw new Error(loaded.message || '加载失败')
+      }
+      if (!stopping.value) notify('模型已加载')
+    })
+  }
+  async function unload() {
+    const id = active.value
+    if (!id || !(await confirmAction('从内存中卸载 ' + id + '？'))) return
+    return perform('unload', async () => {
+      if (stt.value)
+        await api(root + '/stt/unload?engine=' + enc(engine.value) + '&model=' + enc(id), undefined, 'POST')
+      else await api('/api/inference/unload', { model_path: id })
+    })
+  }
+  async function stop() {
+    if (!working.value || stopping.value) return
+    stopping.value = true
+    try {
+      if (controller) controller.abort()
+      else if (working.value === 'load')
+        await api('/api/inference/unload', { model_path: selected.value, cancel_load_request_id: operationId })
+      else if (working.value === 'download')
+        await api(root + '/stt/download/cancel', { ...sttPayload(), download_id: operationId || undefined })
+      else if (working.value === 'run') await api(root + '/cancel', { cancel_id: operationId })
+    } catch (e) {
+      stopping.value = false
+      alertError(e)
+    }
+  }
+  async function transcribe() {
+    if (!source.value) return
+    transcript.value = undefined
+    partial.value = ''
+    controller = new AbortController()
+    const payload = {
+      source: sourceRef(source.value),
+      model: selected.value.trim(),
+      language: language.value.trim() || undefined,
+      title: title.value.trim() || undefined,
+      timestamps: timestamps.value,
+      speakers: speakers.value,
+      speaker_accent: accent.value.trim() || undefined,
+      ...(providerId.value
+        ? { provider_id: providerId.value }
+        : { engine: engine.value, device: device.value, context_length: contextLength.value || 0 }),
+    }
+    const response = await request(
+      root + '/transcribe/source',
+      payload,
+      'POST',
+      { Accept: 'application/x-ndjson' },
+      controller.signal
+    )
+    if (!response.body) throw new Error('转写未返回数据流。')
+    const complete = await readTranscript(response.body, (event) => {
+      if (event.text != null) partial.value = event.text
+      if (event.phase)
+        stage.value =
+          ({ transcribing: '正在转写', downloading_aligner: '下载时间轴模型' } as Record<string, string>)[
+            event.phase
+          ] ||
+          phaseLabels[event.phase] ||
+          event.phase
+      if (event.duration && event.processed_seconds) percentage.value = event.processed_seconds / event.duration
+    })
+    if (complete.record?.id) transcript.value = complete.record
+    else if (!partial.value.trim()) notice.value = '未检测到可转写的语音。'
+    else notice.value = '转写结果未存入历史，可复制或导出文本。'
+    revision.value++
+  }
+  function generatePayload() {
+    const flow = workflow.value
+    const common = {
+      model: selected.value.trim(),
+      workflow: flow,
+      cancel_id: operationId,
+      text: requiresText.value ? text.value.trim() : undefined,
+    }
+    const speech = { instructions: instructions.value.trim() || undefined, speed: optionalNumber(speed.value) }
+    if (providerId.value)
+      return { ...common, ...speech, voice: remoteVoice.value.trim() || undefined, provider_id: providerId.value }
+    const hints = options.value.trim() ? extraOptions(options.value) : undefined
+    if (hints && Object.values(hints).some((v) => v !== null && typeof v === 'object'))
+      throw new Error('每个音频参数须为数字、文本或布尔值。')
+    const local = { ...common, seed: optionalNumber(seed.value), options: hints }
+    const from = sourceRef(source.value)
+    const ref = sourceRef(reference.value)
+    const reference_text = referenceText.value.trim() || undefined
+    if (flow === 'separate') return { ...local, inputs: { source: from } }
+    if (flow === 'convert')
+      return {
+        ...local,
+        inputs: { source: from, target: conversion.voice ? undefined : ref, source_text: reference_text },
+        convert: {
+          mode: conversion.mode,
+          pitch: conversion.auto ? undefined : optionalNumber(conversion.pitch),
+          pitch_auto: conversion.auto,
+          style: conversion.style,
+          voice: conversion.voice || undefined,
+        },
+      }
+    if (flow === 'edit')
+      return {
+        ...local,
+        inputs: { source: from, reference_text },
+        max_tokens: optionalNumber(maxTokens.value),
+        edit:
+          edit.mode === 'words'
+            ? {
+                mode: edit.mode,
+                markup: edit.markup.trim() || undefined,
+                instructions: edit.delivery.trim()
+                  ? edit.delivery
+                      .split('\n')
+                      .map((s) => s.trim())
+                      .filter(Boolean)
+                  : undefined,
+              }
+            : { mode: edit.mode, speed: optionalNumber(speed.value), pitch_steps: optionalNumber(edit.pitch) },
+      }
+    if (flow === 'music') {
+      const range = ['repaint', 'inpaint'].includes(song.action)
+      const extend = ['extend', 'continue'].includes(song.action)
+      if (song.mode === 'edit' && range && song.end <= song.start) throw new Error('结束时间应大于开始时间。')
+      return {
+        ...local,
+        mode: song.mode,
+        variations: song.variations,
+        lyrics: song.mode === 'song' && !song.instrumental ? song.lyrics.trim() || undefined : undefined,
+        instrumental: song.mode === 'song' && song.instrumental,
+        duration_s: song.mode !== 'edit' ? optionalNumber(song.duration) : undefined,
+        inputs: song.mode === 'edit' ? { source: from } : undefined,
+        edit:
+          song.mode === 'edit'
+            ? {
+                action: song.action,
+                strength: extend ? undefined : optionalNumber(song.strength),
+                ranges: range ? [{ start_s: song.start, end_s: song.end }] : undefined,
+                extend_s: extend ? song.extend : undefined,
+              }
+            : undefined,
+      }
+    }
+    return {
+      ...local,
+      ...speech,
+      language: language.value.trim() || undefined,
+      max_tokens: optionalNumber(maxTokens.value),
+      inputs: {
+        reference: ref,
+        reference_text: ref ? reference_text : undefined,
+        emotion: sourceRef(emotion.value),
+      },
+    }
+  }
+  async function generate() {
+    result.value = undefined
+    const response = await api<AudioResult>(root + '/run', generatePayload())
+    if (stopping.value) return
+    result.value = response
+    notice.value = [
+      ...(response.warnings || []),
+      response.ignored_options?.length ? '模型忽略了 ' + response.ignored_options.join('、') : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+    revision.value++
+    notify('音频生成完成')
+  }
+  function submit() {
+    if (ready.value) return perform('run', stt.value ? transcribe : generate)
+  }
+  function useClip(item: MediaRecord) {
+    if (working.value) return
+    const s: Source = { id: item.id, kind: 'clip', name: item.prompt || item.id, duration_s: item.duration_s }
+    if (tts.value || (workflow.value === 'convert' && source.value)) reference.value = s
+    else {
+      if (music.value) song.mode = 'edit'
+      source.value = s
+    }
+    notify('已采用该音频')
+  }
+  function reuse(item: MediaRecord) {
+    if (working.value) return
+    if (item.workflow && Object.hasOwn(workflows, item.workflow)) workflow.value = item.workflow as Workflow
+    text.value = item.prompt || ''
+    if (item.model && !providerId.value) selectedSpeech.value = item.model
+    if (item.settings?.instructions) instructions.value = String(item.settings.instructions)
+    if (typeof item.settings?.speed === 'number') speed.value = item.settings.speed
+    seed.value = item.seed
+    notify('已复用音频参数')
+  }
+
+  return reactive({
+    workflow,
+    stt,
+    music,
+    tts,
+    requiresText,
+    engines,
+    engine,
+    current,
+    status,
+    catalog,
+    voices,
+    providers,
+    providerId,
+    provider,
+    remoteVoices,
+    remoteVoice,
+    selected,
+    active,
+    models,
+    device,
+    variant,
+    contextLength,
+    language,
+    title,
+    speakers,
+    timestamps,
+    accent,
+    source,
+    reference,
+    emotion,
+    referenceText,
+    text,
+    instructions,
+    options,
+    speed,
+    seed,
+    maxTokens,
+    song,
+    conversion,
+    edit,
+    needsSource,
+    transferring,
+    inputBusy,
+    working,
+    problem,
+    notice,
+    stopping,
+    revision,
+    result,
+    transcript,
+    partial,
+    plan,
+    progress,
+    activity,
+    ready,
+    refreshVoices,
+    updateStatus,
+    fetchProvider,
+    check,
+    load,
+    unload,
+    stop,
+    submit,
+    useClip,
+    reuse,
+  })
+}

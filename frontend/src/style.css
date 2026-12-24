@@ -1,0 +1,336 @@
+:root {
+  color-scheme: light;
+  --bg: #fafbf9;
+  --surface: #fff;
+  --soft: #f2f4f1;
+  --hover: #e9ede9;
+  --border: #e0e5df;
+  --text: #1c2824;
+  --muted: #6c7772;
+  --accent: #116951;
+  --accent-hover: #0c5841;
+  --tint: #e1f1e8;
+  --danger: #bc4236;
+  --warning: #a66513;
+  --nav: #f3f5f2;
+  --shadow: 0 12px 44px #142e2114, 0 2px 8px #0e21160a;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  font-synthesis: none;
+  -webkit-font-smoothing: antialiased;
+  color: var(--text);
+  background: var(--bg);
+  accent-color: var(--accent);
+}
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #161a19;
+  --surface: #1c2120;
+  --soft: #242a28;
+  --hover: #303936;
+  --border: #333c38;
+  --nav: #191e1c;
+  --text: #e7eee9;
+  --muted: #a3afa8;
+  --accent: #6ed4ae;
+  --accent-hover: #8ce0c1;
+  --tint: #1b3c31;
+  --danger: #f18c82;
+  --warning: #ebbc71;
+  --shadow: 0 14px 40px #0005, 0 2px 8px #0002;
+}
+*,
+:before,
+:after {
+  box-sizing: border-box;
+}
+html,
+body,
+#app {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+::selection {
+  background: color-mix(in srgb, var(--accent) 23%, transparent);
+}
+h1,
+h2,
+h3,
+h4,
+p {
+  margin: 0;
+}
+h1 {
+  font-size: 24px;
+  line-height: 1.35;
+  letter-spacing: -0.6px;
+  font-weight: 650;
+}
+h2 {
+  font-size: 17px;
+  letter-spacing: -0.25px;
+  font-weight: 620;
+}
+h3,
+h4 {
+  font-size: 14px;
+  font-weight: 600;
+}
+a {
+  color: var(--accent);
+  text-decoration: none;
+}
+a:hover {
+  text-decoration: underline;
+}
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+  letter-spacing: inherit;
+}
+button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  line-height: 1.4;
+  background: transparent;
+  border: 0;
+  border-radius: 8px;
+  white-space: nowrap;
+  padding: 7px 11px;
+  transition:
+    background-color 0.14s,
+    color 0.14s,
+    border-color 0.14s;
+  user-select: none;
+  -webkit-user-select: none;
+  --wails-draggable: no-drag;
+}
+button:hover:not(:disabled) {
+  background-color: var(--hover);
+}
+button:disabled,
+input:disabled,
+select:disabled,
+textarea:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+button svg {
+  flex-shrink: 0;
+}
+button.primary {
+  color: #fff;
+  background-color: var(--accent);
+  border: 1px solid transparent;
+  font-weight: 550;
+  padding-inline: 14px;
+}
+button.primary:hover:not(:disabled) {
+  background-color: var(--accent-hover);
+}
+:root[data-theme='dark'] button.primary {
+  color: #0b2b20;
+}
+button.secondary {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  box-shadow: 0 1px 2px #12231405;
+}
+button.icon {
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  flex-shrink: 0;
+}
+.danger {
+  color: var(--danger);
+}
+input:not([type]),
+input:is(
+  [type='text'],
+  [type='url'],
+  [type='number'],
+  [type='search'],
+  [type='password'],
+  [type='time'],
+  [type='date'],
+  [type='email'],
+  [type='datetime-local']
+),
+textarea,
+select {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  background: var(--surface);
+  line-height: 1.4;
+  --wails-draggable: no-drag;
+}
+input::placeholder,
+textarea::placeholder {
+  color: color-mix(in srgb, var(--muted) 78%, transparent);
+}
+input[type='checkbox'],
+input[type='radio'] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+textarea {
+  resize: vertical;
+  vertical-align: top;
+}
+select {
+  cursor: pointer;
+}
+:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  outline-offset: 2px;
+}
+input:not([type='checkbox']):focus,
+textarea:focus,
+select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 10%, transparent);
+}
+kbd,
+code,
+pre {
+  font-family: var(--mono);
+}
+kbd {
+  border: 1px solid var(--border);
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--surface);
+  border-radius: 5px;
+  padding: 1px 5px;
+  white-space: nowrap;
+}
+hr {
+  width: 100%;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+svg.lucide {
+  stroke-width: 1.75;
+}
+.page {
+  max-width: 1280px;
+  margin-inline: auto;
+  padding: 26px 32px 40px;
+}
+.page-head,
+.between {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+.page-head {
+  margin-bottom: 20px;
+}
+.panel {
+  border-radius: 14px;
+  padding: 20px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+.muted {
+  color: var(--muted);
+}
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.stack {
+  display: grid;
+  gap: 16px;
+  align-content: start;
+}
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  font-size: 12px;
+  line-height: 1.45;
+  border-radius: 99px;
+  background: var(--soft);
+  color: var(--muted);
+  white-space: nowrap;
+}
+.truncate {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+.spin {
+  animation: bqspin 1.2s linear infinite;
+}
+@keyframes bqspin {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *:before,
+  *:after {
+    transition-duration: 0s !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
+  }
+}
+@container (max-width:930px) {
+  .page {
+    padding: 22px 23px 34px;
+  }
+}
+:root[data-accent='ocean'] {
+  --accent: #176bb4;
+  --accent-hover: #0c5598;
+  --tint: #e4effb;
+}
+:root[data-accent='indigo'] {
+  --accent: #7353bf;
+  --accent-hover: #553a99;
+  --tint: #eee8f9;
+}
+:root[data-accent='clay'] {
+  --accent: #ab4833;
+  --accent-hover: #903520;
+  --tint: #f9e8e2;
+}
+:root[data-theme='dark'][data-accent='ocean'] {
+  --accent: #7dbaf4;
+  --accent-hover: #9fceff;
+  --tint: #19364c;
+}
+:root[data-theme='dark'][data-accent='indigo'] {
+  --accent: #c0a8ff;
+  --accent-hover: #cfbfff;
+  --tint: #352b49;
+}
+:root[data-theme='dark'][data-accent='clay'] {
+  --accent: #ffac96;
+  --accent-hover: #ffd0b9;
+  --tint: #4c302a;
+}

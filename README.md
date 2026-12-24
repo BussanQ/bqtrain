@@ -1,0 +1,65 @@
+# BQTrain
+
+基于 Go、Wails、Vue 3 和 TypeScript 的中文模型推理与训练桌面应用。参考 macOS 上 Unsloth Studio 0.1.941-beta 的工作流实现，命名和数据目录独立。模型运算与训练使用单独安装的 Unsloth Studio Python 服务。使用主要工作流无需启动 Unsloth.app。
+
+## 开始使用
+
+在 Apple Silicon Mac 上打开 [BQTrain.app](build/bin/BQTrain.app)。也可以解压发布包 `build/bin/BQTrain-macOS-arm64.zip`，将应用拖到「应用程序」。当前产物为本机构建，使用临时签名，没有 Apple 开发者公证。应用声明最低 macOS 13，Python 包和各个引擎可能需要更新的系统。
+
+1. 第一次打开会检测已安装的 Studio Python 解释器并建立独立数据目录。状态栏左下角显示服务状态，点击可以查看启动日志、选择解释器、设置缓存与端口，或连接远程 Studio。
+2. 如果本机尚无 Studio 环境，在「运行环境」选择「安装运行时」。安装器需要 `uv`、网络连接和数 GB 可用空间，使用 Python 3.13 和 `unsloth[studio]==2026.12.15`。它会在专用目录安装、启动并验证服务，成功后才切换环境。安装包不包含 Python 环境、模型权重或 CUDA 驱动。
+3. 打开「模型库」添加本地权重或从模型源下载，查看加载参数后载入，转到「对话」选择模型。GGUF 需要可运行的 `llama-server`。可在「运行环境」中安装独立 llama.cpp、指定现有目录或复用本机已有的引擎。Apple Silicon 可通过 MLX 运行支持的模型。
+4. 打开「数据集」导入 JSONL、JSON、CSV 或 Parquet，检查预览和列映射，选择「用于训练」。也可以在「数据配方」试用无需语言模型的口算或抽样模板。训练页支持配置、启动、监控与停止，训练记录可比较指标或选择检查点，导出页可保存适配器或转换模型。
+5. 按 ⌘K 搜索页面、设置或历史对话。⌘B 切换导航栏，⌘N 新建对话，⌘, 打开设置。在 Mac 上关闭主窗口会保留后台服务，可从菜单栏查看训练进度或回到工作台，按 ⌘Q 完全退出。窗口右上角的外链按钮会在独立窗口打开当前服务随包提供的 Studio 界面，便于使用额外选项、专用编辑器或插件。
+
+## 功能与操作说明
+
+| 工作区 | 说明 |
+| --- | --- |
+| 对话、多媒体、助手、角色、提示词 | [模型选择、双栏比较、分支、角色续聊、检索和媒体](docs/chat.md) |
+| 模型库、数据集、数据配方 | [权重、引擎、样本与配方任务](docs/catalog.md) |
+| 训练、训练记录、导出 | [设备、训练目标、断点恢复和导出队列](docs/training.md) |
+| 项目、资源库、知识库、翻译、任务和监控 | [工作区与运行环境](docs/workspace.md) |
+| 调研依据、页面清单与差异 | [本机样本、接口依据和已验证范围](docs/investigation.md) |
+
+## 架构与数据
+
+- `main.go`、`app.go` 和 `files.go` 管理桌面窗口、菜单、URL、生命周期与原生文件对话框。通过 `bqtrain://train`、`bqtrain://models` 或 `bqtrain://settings?tab=diagnostics` 可直接打开相应页面。
+- `internal/studio` 发现解释器，启动和停止 Python 服务，维护会话与凭据，处理本地目录授权。默认绑定 `127.0.0.1` 的动态端口。远程连接要求使用 HTTPS，回环地址可使用 HTTP。
+- `internal/gateway` 提供按会话隔离的回环传输，转发 API、流式事件、分段媒体和文件。第三方客户端需使用「设置 → API 密钥」显示的 OpenAI 兼容地址和自行创建的密钥。需要固定地址时，在运行环境中配置端口。
+- `frontend/src` 是独立的 Vue 工作区。macOS 额外提供隔离的 WebKit 窗口，加载所选 Python 服务提供的网页客户端。该窗口没有 Wails 桌面绑定。远程网页需要另行登录。
+- 默认数据目录为 `~/.bqtrain`。配置在 `config.json`，本机自动登录密码保存在权限为 `0600` 的 `local.key`。该文件是明文凭据。数据库、文件与训练产物通常位于 `studio/`，单独安装的 Python 环境位于 `envs/`。不要分享整个目录。备份或迁移前先停止运行环境。
+- BQTrain 不会自动导入原应用的账号、密钥或聊天记录。即使新下载写入独立缓存，Studio 也会发现其他 Hub 缓存、LM Studio 和 oMLX 等位置的本地权重。模型库中看到的这些文件仍在原处。删除权重和清理缓存前请确认路径。共享解释器、引擎及关联目录时也需注意影响范围。使用远程服务或外部模型时，指令、附件及相关上下文会交给所选服务处理。
+- 可在启动进程前用 `BQTRAIN_HOME` 指定独立的绝对目录。自动发现时优先查找 `BQTRAIN_PYTHON` 指定的解释器，界面明确保存的解释器优先于自动发现。不要将数据目录指向原 Studio 工作区。
+
+## 从源码构建
+
+此版本在 macOS arm64 上使用 Go 1.26、Node.js 24、npm、Xcode 命令行工具和 Wails v2.17.4 构建。Makefile 会将指定版本的 Wails CLI 安装到项目的 `.tools/`，并按前端锁文件安装依赖。
+
+```sh
+make dev
+```
+
+开发模式会启动 Vite 和 Wails，浏览器单独打开 Vite 地址无法调用桌面接口。构建应用使用 `make build`，生成应用、安装 ZIP、源码 ZIP 和 SHA-256 校验文件使用 `make package`。仅打包源码可运行 `make source`，打包脚本使用 Python 3 标准库。源码包不含依赖目录、运行数据和本机调查证据。升级依赖后请先构建一次，运行 `make notices` 从实际模块收集许可声明，再重新打包。打包完成后可在项目根目录运行以下命令。
+
+```sh
+open build/bin/BQTrain.app
+```
+
+### 按模块验证
+
+只执行与本次改动相关的命令。真实引擎测试需要已安装的 Python 环境，使用临时目录和合成数据，不调用外部模型。独立 GGUF 引擎检查会联网下载预编译组件。
+
+| 命令 | 验证内容 |
+| --- | --- |
+| `npm run check --prefix frontend` | Vue 与 TypeScript 静态检查 |
+| `make check-shell` | 配置、启动导航、菜单栏进度、退出检查、会话、流式网关、计划表达式与结果通知 |
+| `make check-engine` | 真正启动、登录、创建项目、目录授权、凭据变更与重启 |
+| `make check-gguf` | 在 Apple Silicon 上下载和校验独立 llama.cpp，生成微型 GGUF，实际加载、流式推理、卸载与退出 |
+| `make check-mlx` | Apple Silicon 上生成随机微型模型、流式推理、三步 LoRA 微调、导出及张量验证 |
+
+合成模型用于检查接口和计算链路，不用于评估推理质量或训练收敛性。其余模块的单独测试命令见对应文档。
+
+## 兼容性
+
+当前交付针对 Apple Silicon。Windows、Linux、NVIDIA 多卡、其他 Python 版本组合、需授权的外部服务与大型媒体模型未做逐项实机验证。原应用的签名、自动升级渠道及原生系统集成未逐项复现。独立窗口使用服务端现有网页，适用范围取决于连接的 Studio 版本。Python 包和各个推理引擎保留各自许可证与使用条件。本项目与 Unsloth 官方没有隶属关系。

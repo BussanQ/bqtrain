@@ -1,0 +1,671 @@
+<script setup lang="ts">
+import {
+  computed,
+  onActivated,
+  onBeforeUnmount,
+  onDeactivated,
+  onMounted,
+  reactive,
+  ref,
+  shallowRef,
+  watch,
+} from 'vue'
+import {
+  ArrowUpRight,
+  Boxes,
+  CheckCircle2,
+  CircleAlert,
+  ClipboardCopy,
+  CloudUpload,
+  Download,
+  FolderOpen,
+  HardDrive,
+  History,
+  LoaderCircle,
+  RefreshCw,
+  ScanSearch,
+  Square,
+  Terminal,
+} from 'lucide-vue-next'
+import { alertError, api, copy, engine, navigate, pick, route, saveText } from '../api'
+import { headers, shortName } from './config'
+import {
+  defaultDirectory,
+  inputName,
+  issue,
+  localLoraId,
+  options,
+  plan,
+  type Adapter,
+  type Analysis,
+  type CheckpointGroup,
+  type Platform,
+  type SourceKind,
+} from './exporting'
+import { useExport } from './exportSession'
+import { fmt, pct, size } from './metrics'
+import { enc, message } from './session'
+import Formats from './Formats.vue'
+import RemoteCode from './RemoteCode.vue'
+import './training.css'
+
+const sources: Record<SourceKind, string> = {
+  text: '模型与检查点',
+  diffusion: '图像与视频 LoRA',
+  q4nx: 'GGUF 转 Q4NX',
+}
+const phases = {
+  loading: '加载检查点',
+  exporting: '正在导出',
+  success: '导出完成',
+  error: '导出失败',
+  cancelled: '导出已停止',
+}
+const f = reactive(options())
+const s = reactive(useExport())
+const platform = shallowRef<Platform>()
+const text = computed(() => f.source === 'text')
+const scanDir = ref('')
+const scanRoot = ref('')
+const groups = shallowRef<CheckpointGroup[]>([])
+const catalog = shallowRef<Adapter[]>([])
+const analysis = shallowRef<Analysis>()
+const inspecting = ref(false)
+const probeMessage = ref('')
+const loading = ref(false)
+const scanFailed = ref('')
+const selected = computed(() => groups.value.find((g) => g.checkpoints.some((c) => c.path === f.checkpoint)))
+const checkpoint = computed(() => selected.value?.checkpoints.find((c) => c.path === f.checkpoint))
+const adapter = computed(() => catalog.value.find((a) => a.id === f.loraId))
+const source = computed(() => inputName(f))
+const items = computed(() => plan(f))
+const error = computed(() => issue(f, platform.value, analysis.value))
+const run = computed(() => s.run)
+const decision = computed(() => analysis.value?.decision)
+const directory = computed(() => defaultDirectory(f))
+const disabled = computed(() => s.locked || !!s.unavailable || !s.status || !!error.value || inspecting.value)
+const results = computed(
+  () =>
+    run.value?.outputs.map((o, i) => ({
+      file: o?.output_path,
+      label: run.value?.summary?.outputLabels?.[i] || '输出 ' + (i + 1),
+      extra: o?.npu_q4nx || o?.drafter,
+    })) || []
+)
+let live = false
+let seq = 0,
+  probeSeq = 0,
+  seen = -1
+function onSelected(path: string) {
+  f.checkpoint = path
+  if (!path) return
+  const full = !selected.value?.peft_type && !selected.value?.adapter_bytes && !selected.value?.adapter_params
+  f.original = full
+  if (!full && !f.merged && !f.gguf) f.adapter = true
+}
+function changeSource(kind: SourceKind) {
+  if (kind === f.source) return
+  f.source = kind
+  f.directory = ''
+  f.push = false
+  f.hf = ''
+}
+async function choose(key: 'checkpoint' | 'directory' | 'ggufFile' | 'base' | 'scanDir') {
+  try {
+    const path = await pick(
+      key === 'ggufFile' ? 'file' : 'directory',
+      key === 'directory'
+        ? '选择导出目录'
+        : key === 'ggufFile'
+          ? '选择 GGUF 文件'
+          : key === 'scanDir'
+            ? '扫描包含训练结果的目录'
+            : '选择模型目录'
+    )
+    if (!path) return
+    if (key === 'scanDir') {
+      scanDir.value = path
+      await refresh()
+    } else f[key] = path
+  } catch (e) {
+    alertError(e)
+  }
+}
+function resetProbe() {
+  if (f.directory && f.directory === analysis.value?.decision?.output_dir) f.directory = ''
+  if (analysis.value?.decision) f.quants = ['Q4_K_M']
+  probeSeq++
+  probeMessage.value = ''
+  analysis.value = undefined
+  inspecting.value = false
+  f.fingerprint = ''
+}
+watch(() => [f.source, f.checkpoint, f.hf], resetProbe, { flush: 'sync' })
+async function inspect() {
+  if (!f.checkpoint || !text.value) return
+  const v = ++probeSeq
+  const path = enc(f.checkpoint.trim())
+  const h = headers(f.hf, 'export')
+  inspecting.value = true
+  probeMessage.value = ''
+  const data = await Promise.allSettled([
+    api<Analysis>('/api/export/decision-info?checkpoint_path=' + path),
+    api<Analysis>('/api/export/moe-info?model=' + path, undefined, 'GET', h),
+    api<Analysis>('/api/models/export-size?model=' + path, undefined, 'GET', h),
+  ])
+  if (v !== probeSeq) return
+  inspecting.value = false
+  const a: Analysis = {}
+  for (const item of data) {
+    if (item.status === 'fulfilled') Object.assign(a, item.value)
+    else probeMessage.value = message(item.reason)
+  }
+  analysis.value = a
+  if (a.decision) {
+    f.original = f.adapter = f.merged = f.reap = f.npu = f.push = f.imatrix = false
+    f.gguf = true
+    f.quants = [a.decision.default_quantization]
+    f.directory = a.decision.output_dir
+  }
+}
+async function refresh() {
+  const v = ++seq
+  loading.value = true
+  scanFailed.value = ''
+  const [a, b, c] = await Promise.allSettled([
+    api<{ models: CheckpointGroup[]; outputs_dir: string }>(
+      '/api/models/checkpoints' + (scanDir.value ? '?outputs_dir=' + enc(scanDir.value) : '')
+    ),
+    api<{ loras: Adapter[] }>('/api/models/diffusion-loras'),
+    api<Platform>('/api/system/hardware'),
+    s.refresh(),
+  ])
+  if (!live || v !== seq) return
+  loading.value = false
+  if (a.status === 'fulfilled') {
+    groups.value = a.value.models
+    scanRoot.value = a.value.outputs_dir
+  } else if (text.value) scanFailed.value = message(a.reason)
+  if (b.status === 'fulfilled') {
+    catalog.value = b.value.loras.filter((i) => i.source === 'local')
+    if (f.source === 'diffusion' && f.loraId && !adapter.value && route.params.checkpoint)
+      f.loraId = localLoraId(route.params.checkpoint, catalog.value)
+  } else if (f.source === 'diffusion') scanFailed.value = message(b.reason)
+  if (c.status === 'fulfilled') platform.value = c.value
+  else if (!scanFailed.value) scanFailed.value = message(c.reason)
+}
+function applyParams() {
+  if (seen === route.key || route.page !== 'export') return
+  seen = route.key
+  const { mode, checkpoint, model } = route.params
+  const path = checkpoint || model
+  if (!path || s.locked) return
+  Object.assign(f, options())
+  if (mode === 'diffusion') {
+    f.source = 'diffusion'
+    f.loraId = localLoraId(path, catalog.value)
+  } else if (mode === 'q4nx') {
+    f.source = 'q4nx'
+    f.ggufFile = path
+  } else {
+    f.checkpoint = path
+    f.original = mode === 'base'
+    if (mode === 'gguf') {
+      f.adapter = false
+      f.gguf = true
+    }
+  }
+}
+function enter() {
+  if (live) return
+  live = true
+  applyParams()
+  void refresh()
+}
+function leave() {
+  live = false
+  seq++
+}
+onMounted(enter)
+onActivated(enter)
+onDeactivated(leave)
+onBeforeUnmount(leave)
+watch(
+  () => route.key,
+  () => {
+    if (live) applyParams()
+  }
+)
+watch(
+  () => engine.value?.base,
+  () => {
+    f.hf = ''
+    f.fingerprint = ''
+    f.push = false
+    resetProbe()
+    groups.value = []
+    catalog.value = []
+    scanDir.value = ''
+    if (live) void refresh()
+  }
+)
+async function exportLogs() {
+  try {
+    await saveText('export.log', s.logs.join('\n'))
+  } catch (e) {
+    alertError(e)
+  }
+}
+</script>
+<template>
+  <div class="ft page">
+    <header class="page-head">
+      <div>
+        <h1>导出模型</h1>
+        <p>保存适配器、合并权重，或转换为本地推理格式。</p>
+      </div>
+      <div class="ft-row">
+        <button class="icon" title="刷新检查点与状态" :disabled="loading" @click="refresh">
+          <RefreshCw :size="16" :class="{ 'ft-spin': loading }" />
+        </button>
+        <button class="secondary" @click="navigate('runs')">
+          <History :size="15" />
+          训练记录
+        </button>
+      </div>
+    </header>
+    <div class="ft-layout">
+      <fieldset class="ft-column form" :disabled="s.locked">
+        <section class="ft-main panel">
+          <div class="ft-split">
+            <h2 class="ft-caption">
+              <Boxes :size="18" />
+              来源
+            </h2>
+            <div class="ft-tabs">
+              <button
+                v-for="(label, k) in sources"
+                :key="k"
+                :class="{ active: f.source === k }"
+                :aria-pressed="f.source === k"
+                @click="changeSource(k)"
+              >
+                {{ label }}
+              </button>
+            </div>
+          </div>
+          <p v-if="scanFailed" class="ft-warn">{{ scanFailed }}</p>
+          <template v-if="text">
+            <div class="ft-label">
+              <span class="ft-split">
+                <span>训练输出</span>
+                <span class="ft-tight">
+                  <button
+                    v-if="scanDir"
+                    class="ft-link"
+                    @click="
+                      () => {
+                        scanDir = ''
+                        refresh()
+                      }
+                    "
+                  >
+                    默认位置
+                  </button>
+                  <button class="ft-link" :title="scanRoot" @click="choose('scanDir')">
+                    <FolderOpen :size="14" />
+                    扫描目录
+                  </button>
+                </span>
+              </span>
+              <select
+                aria-label="训练输出"
+                :disabled="!groups.length"
+                :value="selected ? f.checkpoint : ''"
+                @change="onSelected(($event.target as HTMLSelectElement).value)"
+              >
+                <option value="">
+                  {{
+                    loading
+                      ? '扫描中…'
+                      : groups.length
+                        ? '选择检查点，或在下方填写来源'
+                        : '未找到检查点，可在下方填写来源'
+                  }}
+                </option>
+                <optgroup
+                  v-for="group in groups"
+                  :key="group.checkpoints[0]?.path || group.name"
+                  :label="group.name"
+                >
+                  <option v-for="c in group.checkpoints" :key="c.path" :value="c.path">
+                    {{ c.display_name === group.name ? group.name : group.name + ' / ' + c.display_name
+                    }}{{ c.loss != null ? '  ·  Loss ' + fmt(c.loss, 4) : '' }}
+                  </option>
+                </optgroup>
+              </select>
+            </div>
+            <div class="ft-label">
+              <span>模型、适配器或检查点</span>
+              <div class="ft-row">
+                <input
+                  v-model.trim="f.checkpoint"
+                  aria-label="模型来源"
+                  placeholder="本地目录或 Hugging Face 模型 ID"
+                  spellcheck="false"
+                />
+                <button class="secondary" @click="choose('checkpoint')">
+                  <FolderOpen :size="15" />
+                  选择
+                </button>
+              </div>
+            </div>
+            <div v-if="selected" class="ft-wrap">
+              <span class="badge">{{ selected.peft_type || '完整模型' }}</span>
+              <span v-if="selected.adapter_bytes" class="badge">{{ size(selected.adapter_bytes) }}</span>
+              <span v-if="checkpoint?.loss != null" class="badge">Loss {{ fmt(checkpoint.loss, 5) }}</span>
+              <span v-if="selected.lora_rank" class="badge">Rank {{ selected.lora_rank }}</span>
+              <span v-if="selected.qat_scheme" class="badge">{{ selected.qat_scheme }}</span>
+              <span v-if="selected.base_model" class="ft-note truncate" :title="selected.base_model">
+                基础模型 · {{ shortName(selected.base_model) }}
+              </span>
+            </div>
+            <div class="ft-split">
+              <button class="secondary" :disabled="!f.checkpoint || inspecting" @click="inspect">
+                <LoaderCircle v-if="inspecting" :size="15" class="ft-spin" />
+                <ScanSearch v-else :size="15" />
+                检查模型
+              </button>
+              <small v-if="analysis">
+                FP16 估计 {{ size(analysis.fp16_bytes) }} · 专家数 {{ analysis.num_experts || '—' }} · Top K
+                {{ analysis.top_k || '—' }}
+              </small>
+              <small v-else>估算体积并识别模型类型，可能访问 Hugging Face</small>
+            </div>
+            <p v-if="probeMessage" class="ft-warn">{{ probeMessage }}</p>
+            <details class="ft-detail">
+              <summary>加载选项与代码检查</summary>
+              <div class="ft-column">
+                <div class="ft-grid three">
+                  <label class="ft-label">
+                    最大序列长度
+                    <input v-model.number="f.maxLength" type="number" min="128" max="32768" />
+                  </label>
+                  <label class="ft-label">
+                    加载精度
+                    <select v-model="f.precision">
+                      <option value="auto">自动</option>
+                      <option value="16">16 位</option>
+                      <option value="4">4 位</option>
+                    </select>
+                  </label>
+                  <label class="ft-label">
+                    CPU 卸载
+                    <select v-model="f.offload">
+                      <option value="auto">自动</option>
+                      <option value="off">关闭</option>
+                      <option value="manual">指定层数</option>
+                    </select>
+                  </label>
+                  <label v-if="f.offload === 'manual'" class="ft-label">
+                    卸载层数
+                    <input v-model.number="f.layers" type="number" min="0" max="1024" />
+                  </label>
+                </div>
+                <label class="ft-label">
+                  Hugging Face 令牌
+                  <input
+                    v-model.trim="f.hf"
+                    type="password"
+                    placeholder="可选，读取受限模型或上传时使用"
+                    autocomplete="off"
+                  />
+                </label>
+                <RemoteCode v-model="f.fingerprint" :name="f.checkpoint" :token="f.hf" />
+              </div>
+            </details>
+          </template>
+          <template v-else-if="f.source === 'diffusion'">
+            <label class="ft-label">
+              本地适配器
+              <select v-if="catalog.length" v-model="f.loraId">
+                <option value="">选择 LoRA</option>
+                <option v-if="f.loraId && !adapter" :value="f.loraId">{{ f.loraId }}</option>
+                <option v-for="a in catalog" :key="a.id" :value="a.id">
+                  {{ a.display_name || a.id }} · {{ size(a.size_bytes) }}
+                </option>
+              </select>
+              <input v-else v-model.trim="f.loraId" placeholder="输入本地 LoRA 目录中的适配器 ID" />
+            </label>
+            <div v-if="adapter" class="ft-row">
+              <span class="badge">{{ adapter.format }}</span>
+              <small>{{ adapter.families?.join(' · ') }}</small>
+            </div>
+            <p class="ft-note">复制本地适配器与配套元数据。无需加载模型或占用显存。</p>
+            <button v-if="!catalog.length" class="secondary" @click="navigate('train', { mode: 'diffusion' })">
+              训练图像或视频 LoRA
+              <ArrowUpRight :size="15" />
+            </button>
+          </template>
+          <template v-else>
+            <p class="ft-info">
+              将 Q4_0、Q4_1 或 Q4_K_M 量化的 GGUF 转换为 AMD Ryzen AI NPU 使用的 FastFlowLM 权重。
+            </p>
+            <div class="ft-tabs stretch">
+              <button :class="{ active: f.ggufFrom === 'local' }" @click="f.ggufFrom = 'local'">本地 GGUF</button>
+              <button :class="{ active: f.ggufFrom === 'hub' }" @click="f.ggufFrom = 'hub'">Hugging Face</button>
+            </div>
+            <div v-if="f.ggufFrom === 'local'" class="ft-row">
+              <input v-model.trim="f.ggufFile" placeholder="本地 .gguf 文件路径" aria-label="GGUF 文件" />
+              <button class="secondary" @click="choose('ggufFile')">
+                <FolderOpen :size="15" />
+                选择
+              </button>
+            </div>
+            <div v-else class="ft-grid">
+              <label class="ft-label">
+                GGUF 仓库
+                <input v-model.trim="f.ggufRepo" placeholder="owner/model-GGUF" />
+              </label>
+              <label class="ft-label">
+                文件名
+                <input v-model.trim="f.ggufRepoFile" placeholder="model-Q4_K_M.gguf" />
+              </label>
+            </div>
+            <div class="ft-label">
+              <span>基础模型（配置与分词器）</span>
+              <div class="ft-row">
+                <input
+                  v-model.trim="f.base"
+                  aria-label="Q4NX 基础模型"
+                  placeholder="本地目录或 Hugging Face 模型 ID"
+                />
+                <button class="secondary" @click="choose('base')">
+                  <FolderOpen :size="15" />
+                  选择
+                </button>
+              </div>
+            </div>
+            <label class="ft-label">
+              Hugging Face 令牌
+              <input v-model.trim="f.hf" type="password" placeholder="可选，用于受限仓库" autocomplete="off" />
+            </label>
+          </template>
+        </section>
+        <Formats v-if="text" :f="f" :platform="platform" :analysis="analysis" />
+        <section class="ft-main panel">
+          <h2 class="ft-caption">
+            <HardDrive :size="17" />
+            保存位置
+          </h2>
+          <div class="ft-row">
+            <input
+              v-model="f.directory"
+              :disabled="!!decision"
+              :placeholder="directory || '填写目录名或绝对路径'"
+              aria-label="保存目录"
+            />
+            <button class="secondary" :disabled="!!decision" @click="choose('directory')">
+              <FolderOpen :size="15" />
+              选择
+            </button>
+          </div>
+          <small>相对路径保存在 Studio 导出目录中。多种格式会分别写入子目录。</small>
+          <template v-if="text && !decision">
+            <label class="ft-check">
+              <input v-model="f.push" type="checkbox" />
+              <CloudUpload :size="16" />
+              同步发布到 Hugging Face
+            </label>
+            <div v-if="f.push" class="ft-grid">
+              <label class="ft-label">
+                目标仓库
+                <input v-model.trim="f.repo" placeholder="owner/repository" />
+              </label>
+              <label class="ft-label">
+                访问令牌
+                <input v-model.trim="f.hf" type="password" placeholder="需有写入权限" autocomplete="off" />
+              </label>
+              <label class="ft-label ft-wide">
+                模型卡中的基础模型 ID
+                <input v-model.trim="f.modelId" placeholder="可选，用于非 GGUF 模型" />
+              </label>
+              <label class="ft-check ft-wide">
+                <input v-model="f.private" type="checkbox" />
+                新建仓库设为私有
+              </label>
+              <p class="ft-note ft-wide">多种格式会自动追加仓库名后缀。发布到已有仓库时保留原有可见性。</p>
+            </div>
+          </template>
+        </section>
+      </fieldset>
+      <aside class="ft-rail">
+        <section class="panel ft-column">
+          <div class="ft-split">
+            <h3>导出计划</h3>
+            <span v-if="platform?.device_backend" class="badge">{{ platform.device_backend.toUpperCase() }}</span>
+          </div>
+          <dl class="ft-values">
+            <dt>来源</dt>
+            <dd class="truncate" :title="source">{{ source ? shortName(source) : '未选择' }}</dd>
+            <dt>输出</dt>
+            <dd>{{ items.length }} 组</dd>
+          </dl>
+          <div v-for="item in items" :key="item.key" class="item">
+            <strong>{{ item.label }}</strong>
+            <small>{{ item.path || '等待选择来源' }}</small>
+            <small v-if="item.repo" class="ft-ok">{{ item.repo }}</small>
+          </div>
+          <p v-if="s.unavailable || (s.failure && run?.error !== s.failure)" role="alert" class="ft-error">
+            {{ s.unavailable || s.failure }}
+          </p>
+          <p v-if="error && !s.busy" class="ft-note">{{ error }}</p>
+          <button class="primary ft-fill" :disabled="disabled" @click="s.start(f)">
+            <LoaderCircle v-if="s.busy || s.asking" :size="16" class="ft-spin" />
+            <Download v-else :size="16" />
+            {{ s.busy ? '导出中…' : s.asking ? '正在准备…' : text && f.push ? '导出并发布' : '开始导出' }}
+          </button>
+          <button v-if="s.cancellable" class="danger secondary" :disabled="s.stopping" @click="s.cancel">
+            <Square :size="14" />
+            {{ s.stopping ? '正在停止…' : '停止导出' }}
+          </button>
+          <button
+            v-if="s.status?.current_checkpoint && !s.busy"
+            class="secondary"
+            :disabled="s.cleaning"
+            @click="s.cleanup"
+          >
+            释放导出内存
+          </button>
+        </section>
+        <section v-if="run || s.busy" aria-live="polite" class="panel ft-column">
+          <h3 class="ft-caption">
+            <LoaderCircle v-if="s.busy" :size="17" class="ft-spin" />
+            <CheckCircle2 v-else-if="run?.phase === 'success'" :size="17" />
+            <CircleAlert v-else :size="17" />
+            {{ run ? phases[run.phase] : '正在导出' }}
+          </h3>
+          <template v-if="run">
+            <div class="ft-split">
+              <small class="truncate ft-rest" :title="run.summary?.model">
+                {{ run.summary?.model || '最近一次导出' }}
+              </small>
+              <small>{{ run.steps_done }} / {{ run.steps_total }}</small>
+            </div>
+            <div class="ft-meter"><i :style="{ width: pct(run.steps_done, run.steps_total) + '%' }" /></div>
+            <div v-for="(r, i) in results" :key="i" class="item">
+              <div class="ft-row">
+                <strong class="ft-rest">{{ r.label }}</strong>
+                <button v-if="r.file" class="icon" title="复制路径" @click="copy(r.file)">
+                  <ClipboardCopy :size="14" />
+                </button>
+              </div>
+              <small v-if="r.file">{{ r.file }}</small>
+              <small v-if="r.extra">{{ r.extra }}</small>
+            </div>
+            <p v-if="run.error" class="ft-error">{{ run.error }}</p>
+          </template>
+          <details v-if="s.logs.length || s.logError" class="ft-detail">
+            <summary>
+              <Terminal :size="13" />
+              导出日志
+            </summary>
+            <p v-if="s.logError" class="ft-warn">{{ s.logError }}</p>
+            <pre class="ft-code logs" dir="ltr">{{ s.logs.join('\n') }}</pre>
+            <button class="ft-link" @click="exportLogs">
+              <Download :size="14" />
+              保存日志
+            </button>
+          </details>
+          <button v-if="run?.phase === 'success'" class="secondary" @click="navigate('models')">
+            查看模型
+            <ArrowUpRight :size="14" />
+          </button>
+        </section>
+      </aside>
+    </div>
+  </div>
+</template>
+<style scoped>
+.form {
+  margin: 0;
+  border: 0;
+  padding: 0;
+}
+.form:disabled {
+  opacity: 0.7;
+}
+.item {
+  display: grid;
+  gap: 4px;
+  padding-top: 11px;
+  border-top: 1px solid var(--border);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.item strong {
+  font-size: 13px;
+  line-height: 1.5;
+}
+.logs {
+  font-size: 11px;
+  max-height: 290px;
+  line-height: 1.5;
+}
+.ft-rail {
+  max-height: calc(100dvh - 90px);
+  overflow: auto;
+}
+.ft-rail .ft-column {
+  gap: 12px;
+}
+@container (max-width:900px) {
+  .ft-rail {
+    max-height: none;
+    overflow: visible;
+  }
+  .ft-rail .panel:only-child {
+    grid-column: 1/-1;
+  }
+}
+</style>

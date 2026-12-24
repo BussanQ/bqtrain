@@ -1,0 +1,54 @@
+"""Private entry point for the Studio engine. No modification of site-packages."""
+import json
+import os
+import signal
+import sys
+import threading
+from pathlib import Path
+
+
+def start():
+    cfg = json.loads(sys.stdin.readline())
+    if cfg.get("folder_key"):
+        os.environ["UNSLOTH_STUDIO_NATIVE_PATH_LEASE_SECRET"] = cfg.pop("folder_key")
+    import studio
+    base = Path(studio.__file__).resolve().parent / "backend"
+    sys.path.insert(0, str(base))
+    import run
+    from utils.paths import studio_root
+    if studio_root().resolve() != Path(os.environ["UNSLOTH_STUDIO_HOME"]).resolve():
+        raise RuntimeError("Unexpected Studio workspace")
+    parent = cfg["parent"]
+    stopped = threading.Event()
+
+    def watch_parent():
+        while not stopped.wait(2):
+            if os.getppid() != parent:
+                os.kill(os.getpid(), signal.SIGTERM)
+                return
+
+    threading.Thread(target=watch_parent, daemon=True).start()
+    # Studio consumes the initial password on stdin, only on a fresh installation.
+    app = run.run_server(
+        host="127.0.0.1", port=cfg["port"], silent=True,
+        cloudflare=None, password="-" if cfg["init"] else None,
+        enable_tools=None if cfg["tools"] else False,
+        abort_if_own_studio=True,
+    )
+    def shutdown(*_):
+        if not stopped.is_set():
+            stopped.set()
+            app.state.trigger_shutdown()
+
+    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, shutdown)
+    print("BQTRAIN_PORT=" + str(app.state.server_port), flush=True)
+    while not run._shutdown_event.wait(1):
+        if not run._server_thread.is_alive():
+            break
+    stopped.set()
+    run._wait_for_server_shutdown()
+
+
+if __name__ == "__main__":
+    start()

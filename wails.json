@@ -1,0 +1,16 @@
+{
+  "$schema": "https://wails.io/schemas/config.v2.json",
+  "name": "BQTrain",
+  "outputfilename": "BQTrain",
+  "frontend:install": "npm ci --no-fund --no-audit",
+  "frontend:build": "npm run build",
+  "frontend:dev:watcher": "npm run dev",
+  "frontend:dev:serverUrl": "auto",
+  "author": { "name": "BQTrain" },
+  "info": {
+    "companyName": "BQTrain",
+    "productName": "BQTrain",
+    "productVersion": "0.1.0",
+    "comments": "本地模型训练与推理工作台"
+  }
+}

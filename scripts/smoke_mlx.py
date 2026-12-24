@@ -1,0 +1,88 @@
+"""Called only from TestMLXWorkflow. The test owns a private, temporary server."""
+import json
+import math
+import sys
+import time
+from pathlib import Path
+from uuid import uuid4
+
+import httpx
+import numpy as np
+from safetensors.numpy import load_file
+
+
+def check(response):
+    if not 200 <= response.status_code < 300:
+        raise ValueError(f"HTTP {response.status_code} {response.text[:650]}")
+    result = response.json() if response.content else {}
+    if result.get("_deferred_error") or result.get("status") == "error":
+        raise RuntimeError(str(result)[:650])
+    return result
+
+
+def workflow(api):
+    model = Path.cwd() / "tiny-llama"
+
+    def post(route, **body):
+        return check(api.post(route, json=body))
+
+    post("inference/load", model_path=str(model), require_idle=True, load_in_4bit=False,
+         max_seq_length=512, load_request_id=str(uuid4()))
+    try:
+        response = api.post("inference/chat/completions", headers={"X-Unsloth-Events": "1"}, json={
+            "messages": [{"role": "user", "content": "red or blue?"}],
+            "model": str(model), "stream": True, "max_tokens": 6,
+            "temperature": 0, "enable_tools": False,
+        })
+        assert response.status_code == 200, response.text[:512]
+        events = [ln[5:].strip() for ln in response.iter_lines() if ln.startswith("data:")]
+        assert events and events[-1] == "[DONE]", "missing final SSE event"
+        chunks = [json.loads(e) for e in events[:-1]]
+        assert any(c.get("delta", {}).get("content") for e in chunks for c in e.get("choices", []))
+        print("Streaming inference passed", flush=True)
+    finally:
+        post("inference/unload", model_path=str(model))
+
+    with (model / "example.jsonl").open("rb") as f:
+        uploaded = check(api.post("datasets/upload", files={"file": ("sample.jsonl", f, "application/x-ndjson")}))
+    request_id = str(uuid4())
+    job = post("train/start", model_name=str(model), model_format="safetensors",
+               training_type="LoRA/QLoRA", load_in_4bit=False, use_lora=True,
+               max_seq_length=512, batch_size=1, gradient_accumulation_steps=1,
+               learning_rate="2e-4", num_epochs=1, max_steps=3, save_steps=3,
+               lora_r=4, lora_alpha=8, target_modules=["q_proj", "v_proj"],
+               optim="adamw_torch", packing=False, format_type="alpaca",
+               local_datasets=[uploaded["stored_path"]], train_on_completions=False,
+               start_request_id=request_id, project_name="BQ-MLX")
+    if not job.get("job_id"):
+        raise RuntimeError(str(job)[:512])
+    post(f"train/start-requests/{request_id}/acknowledge")
+    for _ in range(210):
+        time.sleep(1)
+        status = check(api.get("train/status"))
+        if status["phase"] == "completed":
+            break
+        if status["phase"] in {"failed", "error", "stopped", "cancelled"}:
+            raise RuntimeError(status.get("error") or status.get("message"))
+    else:
+        raise TimeoutError("training did not complete")
+    details = status["details"]
+    assert details["step"] == 3 and math.isfinite(details["loss"])
+    checkpoint = Path(details["output_dir"]) / "checkpoint-3"
+    assert (checkpoint / "adapters.safetensors").is_file()
+    print(f"3 training steps, finite loss {details['loss']:.6f}", flush=True)
+
+    post("export/load-checkpoint", checkpoint_path=str(checkpoint), max_seq_length=512, load_in_4bit=False)
+    try:
+        post("export/export/lora", save_directory="smoke-mlx", adapter_format="mlx",
+             expected_checkpoint=str(checkpoint), push_to_hub=False)
+    finally:
+        post("export/cleanup")
+    data = load_file(str(Path("studio/exports/smoke-mlx/adapters.safetensors")))
+    assert len(data) == 16 and all(np.isfinite(t).all() for t in data.values())
+    print(f"MLX LoRA export passed, {len(data)} finite tensors")
+
+
+if __name__ == "__main__":
+    with httpx.Client(base_url=sys.stdin.readline().strip() + "/api/", timeout=180, trust_env=False) as client:
+        workflow(client)

@@ -1,0 +1,288 @@
+<script setup lang="ts">
+import { onDeactivated, reactive, ref, watch } from 'vue'
+import {
+  AudioLines,
+  ChartNoAxesCombined,
+  CircleStop,
+  Mic,
+  PencilLine,
+  Plus,
+  Save,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-vue-next'
+import { alertError, api, blobURL, confirmAction, notify } from '../api'
+import { audioPath, audioTime, sourcePath, sourceRef, type Source, type Voice, type AudioInfo } from './audio'
+import { useRecorder } from './recorder'
+import Dialog from './Dialog.vue'
+
+const props = defineProps<{ title: string; voices: Voice[] }>()
+const emit = defineEmits<{ refresh: []; busy: [value: boolean] }>()
+const source = defineModel<Source>()
+const file = ref<HTMLInputElement>()
+const busy = ref(false)
+const drag = ref(false)
+const voiceForm = ref<{ name: string; transcript: string; language: string }>()
+const stats = ref<AudioInfo>()
+const mic = reactive(useRecorder(upload))
+watch([busy, () => mic.recording], () => emit('busy', busy.value || mic.recording))
+watch(source, () => {
+  stats.value = undefined
+})
+onDeactivated(() => {
+  voiceForm.value = undefined
+})
+
+function chooseVoice(event: Event) {
+  const id = (event.target as HTMLSelectElement).value
+  const voice = props.voices.find((v) => v.id === id)
+  if (voice) source.value = { ...voice, kind: 'voice' }
+}
+async function upload(input?: File) {
+  if (!input || busy.value) return
+  busy.value = true
+  try {
+    const record = await api<Source>(audioPath + '/inputs?name=' + encodeURIComponent(input.name), input)
+    source.value = { ...record, kind: 'input' }
+  } catch (e) {
+    alertError(e)
+  } finally {
+    busy.value = false
+  }
+}
+function onFile(event: Event) {
+  const el = event.target as HTMLInputElement
+  void upload(el.files?.[0])
+  el.value = ''
+}
+async function clear(removeVoice = false) {
+  const s = source.value
+  if (!s) return
+  if (removeVoice && !(await confirmAction('删除音色「' + s.name + '」及其参考音频？'))) return
+  busy.value = true
+  try {
+    if (s.kind === 'input' || removeVoice) await api(sourcePath(s), undefined, 'DELETE')
+    source.value = undefined
+    if (removeVoice) emit('refresh')
+  } catch (e) {
+    alertError(e)
+  } finally {
+    busy.value = false
+  }
+}
+async function analyze() {
+  if (!source.value) return
+  busy.value = true
+  try {
+    stats.value = await api<AudioInfo>(audioPath + '/analyze', sourceRef(source.value))
+  } catch (e) {
+    alertError(e)
+  } finally {
+    busy.value = false
+  }
+}
+function editVoice() {
+  const s = source.value
+  if (s)
+    voiceForm.value = {
+      name: s.name.replace(/\.[a-z0-9]{2,5}$/i, ''),
+      transcript: s.transcript || '',
+      language: s.language || '',
+    }
+}
+async function saveVoice() {
+  const s = source.value
+  const form = voiceForm.value
+  if (!form?.name.trim() || !s) return
+  busy.value = true
+  const payload = { name: form.name.trim(), transcript: form.transcript.trim(), language: form.language.trim() }
+  try {
+    const voice = await (s.kind === 'voice'
+      ? api<Voice>(sourcePath(s), payload, 'PATCH')
+      : api<Voice>(audioPath + '/voices', { ...payload, source: sourceRef(s) }))
+    source.value = { ...voice, kind: 'voice' }
+    voiceForm.value = undefined
+    emit('refresh')
+    notify('音色已保存')
+  } catch (e) {
+    alertError(e)
+  } finally {
+    busy.value = false
+  }
+}
+</script>
+<template>
+  <section class="sample">
+    <div class="row title">
+      <span>{{ title }}</span>
+      <select
+        v-if="voices.length"
+        :value="source?.kind === 'voice' ? source.id : ''"
+        aria-label="选择已存音色"
+        :disabled="busy || mic.recording"
+        @change="chooseVoice"
+      >
+        <option value="" disabled>音色库</option>
+        <option v-for="v in voices" :key="v.id" :value="v.id">{{ v.name }}</option>
+      </select>
+    </div>
+    <input ref="file" type="file" hidden accept="audio/*,.m4a,.mp3,.wav,.flac,.ogg,.opus" @change="onFile" />
+    <div v-if="source" class="selected">
+      <div class="row">
+        <AudioLines :size="15" />
+        <span class="truncate" :title="source.name">{{ source.name }}</span>
+        <small v-if="source.duration_s">{{ audioTime(source.duration_s) }}</small>
+        <button class="icon" title="移除音频" :disabled="busy" @click="clear()"><X :size="15" /></button>
+      </div>
+      <audio controls preload="metadata" :src="blobURL(sourcePath(source) + '/file')"></audio>
+      <div class="row tools">
+        <button :disabled="busy" @click="analyze">
+          <ChartNoAxesCombined :size="14" />
+          分析
+        </button>
+        <button :disabled="busy" @click="editVoice">
+          <component :is="source.kind === 'voice' ? PencilLine : Plus" :size="14" />
+          {{ source.kind === 'voice' ? '编辑音色' : '存入音色库' }}
+        </button>
+        <button
+          v-if="source.kind === 'voice'"
+          class="danger icon"
+          :disabled="busy"
+          title="删除音色"
+          @click="clear(true)"
+        >
+          <Trash2 :size="14" />
+        </button>
+      </div>
+      <small v-if="stats">
+        {{ stats.duration_s.toFixed(1) }} 秒 · {{ stats.sample_rate }} Hz · {{ stats.channels }} 声道
+        <template v-if="stats.integrated_lufs != null">· {{ stats.integrated_lufs.toFixed(1) }} LUFS</template>
+        · {{ stats.clipped_samples }} 个削波采样
+      </small>
+    </div>
+    <div
+      v-else
+      class="chooser"
+      :class="{ drag }"
+      @dragover.prevent="drag = true"
+      @dragleave="drag = false"
+      @drop.prevent="
+        ($event) => {
+          drag = false
+          !mic.recording && upload($event.dataTransfer?.files[0])
+        }
+      "
+    >
+      <button :disabled="busy || mic.recording" @click="file?.click()">
+        <Upload :size="15" />
+        {{ busy ? '准备中…' : '选择或拖入音频' }}
+      </button>
+      <button :disabled="busy || mic.requesting" :class="{ danger: mic.recording }" @click="mic.toggle">
+        <component :is="mic.recording ? CircleStop : Mic" :size="15" />
+        {{ mic.recording ? audioTime(mic.seconds) : '录音' }}
+      </button>
+      <button v-if="mic.recording" class="icon" title="放弃录音" @click="mic.cancel"><X :size="15" /></button>
+    </div>
+    <Dialog
+      v-if="voiceForm"
+      :title="source?.kind === 'voice' ? '编辑音色' : '存入音色库'"
+      @close="voiceForm = undefined"
+    >
+      <div class="stack voice">
+        <label>
+          名称
+          <input autofocus v-model="voiceForm.name" maxlength="80" />
+        </label>
+        <label>
+          语言
+          <input v-model="voiceForm.language" maxlength="64" placeholder="可选，例如 zh 或 en" />
+        </label>
+        <label>
+          参考文本
+          <textarea
+            v-model="voiceForm.transcript"
+            maxlength="4000"
+            rows="5"
+            placeholder="与音频内容一致的文字，供克隆模型参考"
+          ></textarea>
+        </label>
+        <span class="muted">请仅保存和使用有权使用的声音。</span>
+      </div>
+      <template #footer>
+        <button @click="voiceForm = undefined">取消</button>
+        <button class="primary" :disabled="busy || !voiceForm.name.trim()" @click="saveVoice">
+          <Save :size="15" />
+          保存
+        </button>
+      </template>
+    </Dialog>
+  </section>
+</template>
+<style scoped>
+.sample {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+.title {
+  justify-content: space-between;
+}
+.title select {
+  font-size: 12px;
+  padding: 3px 7px;
+  width: auto;
+  max-width: 49%;
+}
+.chooser {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  border: 1px dashed var(--border);
+  padding: 11px 6px;
+  border-radius: 10px;
+  background: var(--bg);
+}
+.chooser.drag {
+  border-color: var(--accent);
+  background: var(--tint);
+}
+.chooser button,
+.tools button {
+  padding: 6px 7px;
+  color: var(--muted);
+}
+.chooser button.danger,
+.tools button.danger {
+  color: var(--danger);
+}
+.chooser button:hover,
+.tools button:hover {
+  color: var(--accent);
+}
+.selected {
+  min-width: 0;
+  display: grid;
+  gap: 8px;
+  border: 1px solid var(--border);
+  padding: 8px 10px;
+  border-radius: 10px;
+}
+.selected .truncate {
+  flex: 1;
+}
+.selected audio {
+  width: 100%;
+  height: 34px;
+}
+.tools {
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.voice label {
+  display: grid;
+  gap: 6px;
+}
+</style>

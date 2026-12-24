@@ -1,0 +1,153 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import {
+  datasetTrainParams,
+  infrastructure,
+  jobKey,
+  mergeInventory,
+  repoId,
+  selectedVariant,
+  transferEndpoints,
+  transferVariant,
+} from './catalog.ts'
+import { launchBody, memoryQuote, readLaunch, storedPreferences } from './launch.ts'
+
+test('repository parsing accepts Hub pages and rejects local paths, credentials and invalid IDs', () => {
+  assert.equal(repoId('https://huggingface.co/datasets/org/repo/tree/main'), 'org/repo')
+  assert.equal(repoId('https://www.modelscope.cn/models/Org/Item-3.0'), 'Org/Item-3.0')
+  for (const value of [
+    '/Users/dev/weights',
+    'a/../other',
+    '/repo',
+    'https://example.org/a/b',
+    'a/.b',
+    'a/b-',
+    'org/b--c',
+    'https://token@huggingface.co/a/b',
+  ])
+    assert.equal(repoId(value), '')
+})
+
+test('cache inventory stays scoped to a physical copy and keeps opaque load IDs', () => {
+  const a = {
+    id: 'org/model',
+    model_id: 'org/model',
+    inventory_id: 'snapshot:a',
+    display_name: 'Model',
+    path: '/root/a',
+    source: 'hf_cache',
+    model_format: 'gguf',
+  }
+  const rows = mergeInventory(
+    [a],
+    [
+      {
+        repo_id: a.id,
+        inventory_id: 'snapshot:a',
+        model_format: 'gguf',
+        cache_path: a.path,
+        size_bytes: 10,
+        load_id: 'ref:A',
+      },
+      {
+        repo_id: a.id,
+        inventory_id: 'snapshot:b',
+        model_format: 'gguf',
+        cache_path: '/root/b',
+        size_bytes: 15,
+        load_id: 'ref:B',
+      },
+    ]
+  )
+  assert.equal(rows.length, 2)
+  assert.equal(rows[0].load_id, 'ref:A')
+  assert.equal(rows[1].cache_path, '/root/b')
+  assert.equal(rows[1].load_id, 'ref:B')
+  assert.equal(a.load_id, undefined)
+  assert.equal(infrastructure(a, { exact_ids: ['org/model'], needles: [], exact_paths: [] }), true)
+  assert.equal(infrastructure(a, { exact_ids: ['other/model'], needles: [], exact_paths: [] }), false)
+})
+
+test('download generations use distinct keys and progress channels for GGUF, MLX and subset transfers', () => {
+  const repo_id = 'org/name'
+  const mlx = { repo_id, scope_id: 'mlx' }
+  assert.notEqual(jobKey(mlx), jobKey({ repo_id }))
+  assert.equal(transferVariant(mlx), '@mlx')
+  let urls = transferEndpoints('models', mlx, 40)
+  assert.match(urls.status, /gguf_variant=%40mlx/)
+  assert.match(urls.progress, /^\/api\/models\/download-progress\?.*mlx_load=true/)
+  urls = transferEndpoints('models', { repo_id, scope_id: 'subset' }, 200)
+  assert.equal(urls.progress, undefined)
+  assert.match(urls.status, /gguf_variant=%40subset/)
+  urls = transferEndpoints('models', { repo_id, gguf_variant: 'Q4_K_M', engram_precision: 'q8_0' }, 40)
+  assert.match(urls.progress, /gguf-download-progress\?.*variant=Q4_K_M.*engram_precision=q8_0.*expected_bytes=40/)
+  assert.match(transferEndpoints('datasets', { repo_id }, 0).progress, /^\/api\/hub\/datasets\/download-progress/)
+})
+
+test('selected GGUF favors installed variants and skips cleanup-only placeholders', () => {
+  const result = {
+    variants: [
+      { quant: 'missing', cleanable: true },
+      { quant: 'recommended' },
+      { quant: 'ready', downloaded: true },
+    ],
+    default_variant: 'recommended',
+  }
+  assert.equal(selectedVariant(result), 'ready')
+  assert.equal(selectedVariant(result, 'missing'), 'ready')
+  assert.equal(selectedVariant(result, 'recommended'), 'recommended')
+  assert.equal(selectedVariant({ variants: [] }), '')
+})
+
+test('dataset forwarding preserves the exact cached source, split and suggested mapping', () => {
+  const dataset = {
+    id: 'org/data',
+    local: { source: 'cache', load_cache_path: 'ref:snapshot', cache_path: 'ref:root' },
+  }
+  assert.deepEqual(
+    datasetTrainParams(dataset, 'en', 'train', { is_audio: true, suggested_mapping: { audio: 'wave' } }),
+    {
+      dataset: dataset.id,
+      subset: 'en',
+      train_split: 'train',
+      dataset_local_path: 'ref:snapshot',
+      mode: 'audio',
+      mapping: '{"audio":"wave"}',
+    }
+  )
+})
+
+test('launch settings round trip across preference, load and memory quote formats', () => {
+  const prefs = readLaunch({
+    kv_cache_dtype: 'q8_0',
+    gpu_ids: [0, 2],
+    tensor_split: [3, 2],
+    llama_extra_args: ['--top-k', '20'],
+    mlx_ple_offload: 0.5,
+  })
+  prefs.max_seq_length = 8192
+  const body = launchBody(prefs)
+  assert.deepEqual(body.gpu_ids, [0, 2])
+  assert.deepEqual(body.tensor_split, [3, 2])
+  assert.deepEqual(body.llama_extra_args, ['--top-k', '20'])
+  const stored = storedPreferences(body, { untouched: true }, 'org/name:Q4_K_M')
+  assert.equal(stored.untouched, true)
+  assert.equal(stored.kv_cache_dtype, 'q8_0')
+  assert.deepEqual(readLaunch(stored), prefs)
+  assert.equal(memoryQuote(body).n_ctx, 8192)
+  assert.deepEqual(memoryQuote(body).selected_gpu_ids, [0, 2])
+})
+
+test('invalid GPU placement and batch settings fail before being submitted', () => {
+  for (const patch of [
+    { gpu_ids: '-1' },
+    { gpu_ids: '0,0' },
+    { gpu_ids: '2,' },
+    { gpu_ids: '0,1', tensor_split: '0,0' },
+    { gpu_ids: '2,3', tensor_split: '1' },
+    { n_batch: 32, n_ubatch: 64 },
+    { mlx_expert_offload: '1.5' },
+  ]) {
+    assert.throws(() => launchBody({ ...readLaunch(), ...patch }))
+  }
+})
