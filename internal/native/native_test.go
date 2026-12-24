@@ -334,3 +334,58 @@ func TestFolderScope(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSnapshotSafeguards(t *testing.T) {
+	s := testService(t)
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const folder = "models--test--model"
+	const rev = "1234abcd"
+	if err = cacheDir(root, join(folder, ".bq-part")); err != nil {
+		t.Fatal(err)
+	}
+	meta := file{Name: "config.json", Size: 6}
+	meta.LFS.SHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte("abcdef")))
+	cdn := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" || r.Header.Get("Referer") != "" {
+			t.Error("redirect leaked credentials")
+		}
+		w.Header().Set("Content-Range", "bytes 0-2/6")
+		w.WriteHeader(206)
+		fmt.Fprint(w, "def")
+	}))
+	defer cdn.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Range") != "bytes=3-" || r.Header.Get("Authorization") != "Bearer synthetic" {
+			t.Error("wrong request")
+		}
+		http.Redirect(w, r, cdn.URL, 302)
+	}))
+	defer origin.Close()
+	part := join(folder, ".bq-part", partialName(origin.URL, rev, meta))
+	if err = root.WriteFile(part, []byte("abc"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fetch := func() error {
+		return s.fetchFile(t.Context(), &download{repo: "test/model"}, root, origin.URL, "synthetic", rev, folder, meta)
+	}
+	if err = fetch(); err == nil || !strings.Contains(err.Error(), "续传范围") {
+		t.Fatalf("accepted bad range %v", err)
+	}
+	if b, err := root.ReadFile(part); err != nil || string(b) != "abc" {
+		t.Fatal("damaged partial")
+	}
+	final := join(folder, "snapshots", rev, meta.Name)
+	if err = root.WriteFile(final, []byte("prior!"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = fetch(); err == nil {
+		t.Fatal("accepted a conflicting cache file")
+	}
+	if data, err := root.ReadFile(final); err != nil || string(data) != "prior!" {
+		t.Fatal("overwrote user data")
+	}
+}

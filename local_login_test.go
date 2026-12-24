@@ -100,7 +100,7 @@ func TestStudioLoginIsolation(t *testing.T) {
 	started := make(chan struct{})
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/models/") {
-			json.NewEncoder(w).Encode(data{"sha": "abcdef00", "siblings": []data{{"rfilename": "fixture-Q4_K_M.gguf", "size": 512}}})
+			json.NewEncoder(w).Encode(data{"sha": "abcdef00", "siblings": []data{{"rfilename": "fixture-Q4_K_M.gguf", "size": 512, "lfs": data{"sha256": strings.Repeat("0", 64)}}}})
 			return
 		}
 		close(started)

@@ -411,9 +411,6 @@ func (s *Service) msLookup(ctx context.Context, w http.ResponseWriter, r *http.R
 				return nil, err
 			}
 		}
-		if rows := msPrecisionFolders(x); len(rows) > 0 && len(x.plans()) == 0 {
-			return M{"repo_id": id, "variants": rows, "variant_format": "mlx", "loadable_variants": []string{}}, nil
-		}
 		return s.variants(r, &x)
 	}
 	item, err := msJSON[msItem](ctx, "/openapi/v1/"+kind+"/"+repo, nil)
@@ -446,6 +443,9 @@ func (s *Service) msLookup(ctx context.Context, w http.ResponseWriter, r *http.R
 		siblings = append(siblings, row)
 	}
 	entry["sha"], entry["siblings"] = x.SHA, siblings
+	if kind == "models" {
+		entry["usedStorage"] = planSize(snapshotFiles(x))
+	}
 	return entry, nil
 }
 
@@ -458,10 +458,13 @@ func msPrecisionFolders(x manifest) []M {
 	configs, weights := map[string]bool{}, map[string]bool{}
 	for _, f := range x.Siblings {
 		dir, base, found := strings.Cut(f.Name, "/")
-		if !found || strings.Contains(base, "/") || !msPrecision.MatchString(dir) {
+		if !found || !msPrecision.MatchString(dir) {
 			continue
 		}
-		sizes[dir] += f.Size
+		sizes[dir] += max(f.Size, f.LFS.Size)
+		if strings.Contains(base, "/") {
+			continue
+		}
 		configs[dir] = configs[dir] || base == "config.json"
 		weights[dir] = weights[dir] || strings.HasSuffix(strings.ToLower(base), ".safetensors")
 	}

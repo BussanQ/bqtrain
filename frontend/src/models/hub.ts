@@ -174,6 +174,8 @@ export async function hubDetail(kind: Kind, id: string) {
     const { data } = await lookup<HubRecord>(source, '/api/' + kind + '/' + repo + '?blobs=true', request.signal)
     if (!data || typeof data !== 'object' || Array.isArray(data))
       throw new Error(source.name + ' 未返回有效的仓库详情。')
+    if (source.native) data.nativeSource = source.modelScope ? 'modelscope' : 'huggingface'
+    else delete data.nativeSource
     return data
   } catch (e) {
     if (request.signal.aborted) throw new Error('仓库详情请求超时，请重试。')

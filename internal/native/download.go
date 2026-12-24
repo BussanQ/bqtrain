@@ -10,16 +10,14 @@ import (
 	"hash"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
-
-	"bqtrain/internal/studio"
 )
 
 var revision = regexp.MustCompile("^[a-fA-F0-9]{7,64}$")
@@ -30,10 +28,11 @@ var hfClient = &http.Client{Transport: func() *http.Transport {
 	t.DisableCompression = true
 	return t
 }(), CheckRedirect: func(req *http.Request, via []*http.Request) error {
-	if len(via) > 8 || req.URL.Scheme != "https" && via[0].URL.Scheme == "https" {
+	req.Header.Del("Referer")
+	if req.URL.User != nil || len(via) > 8 || req.URL.Scheme != "https" && via[0].URL.Scheme == "https" {
 		return errors.New("镜像重定向不安全")
 	}
-	if req.URL.Host != via[0].URL.Host {
+	if req.URL.Host != via[0].URL.Host || req.URL.Scheme != via[0].URL.Scheme {
 		req.Header.Del("Authorization")
 	}
 	return nil
@@ -124,16 +123,19 @@ func metadata(ctx context.Context, endpoint, repo, token string) (manifest, erro
 	if res.StatusCode != 200 {
 		return x, fmt.Errorf("获取仓库清单失败 HTTP %d", res.StatusCode)
 	}
-	e = json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&x)
-	return x, e
+	raw, e := io.ReadAll(io.LimitReader(res.Body, (32<<20)+1))
+	if e != nil || len(raw) > 32<<20 || json.Unmarshal(raw, &x) != nil {
+		return manifest{}, errors.New("模型源返回的文件清单无效或过大")
+	}
+	return x, nil
 }
 
 func safeFile(path string) bool {
-	if !filepath.IsLocal(path) || strings.ContainsAny(path, "\\:\x00") || filepath.ToSlash(filepath.Clean(path)) != path {
+	if len(path) > 4096 || strings.ContainsAny(path, "\r\n") || !filepath.IsLocal(path) || strings.ContainsAny(path, "\\:\x00") || filepath.ToSlash(filepath.Clean(path)) != path {
 		return false
 	}
 	for _, n := range strings.Split(path, "/") {
-		if strings.HasPrefix(n, ".") {
+		if strings.HasSuffix(n, ".") || strings.HasSuffix(n, " ") || strings.HasPrefix(n, ".") && n != ".gitattributes" && n != ".gitignore" && n != ".huggingface.yml" && n != ".modelscope" {
 			return false
 		}
 	}
@@ -178,33 +180,6 @@ func (x manifest) plans() map[string][]file {
 	return out
 }
 
-func validatePlan(files []file) error {
-	if len(files) == 0 {
-		return errors.New("未找到量化文件")
-	}
-	seen := map[string]bool{}
-	for _, f := range files {
-		if !safeFile(f.Name) || seen[f.Name] || f.Size <= 0 || f.Size > 1<<42 || f.LFS.SHA256 != "" && !hashRE.MatchString(f.LFS.SHA256) {
-			return errors.New("仓库文件名、大小或校验信息异常")
-		}
-		seen[f.Name] = true
-	}
-	for _, f := range files {
-		if a := shards.FindStringSubmatch(f.Name); a != nil {
-			n, _ := strconv.Atoi(a[2])
-			if n < 1 || n > 1024 || n > len(files) {
-				return errors.New("分片清单不完整")
-			}
-			for i := 1; i <= n; i++ {
-				if !seen[shards.ReplaceAllString(f.Name, fmt.Sprintf("-%05d-of-%05d.gguf", i, n))] {
-					return errors.New("分片清单不完整")
-				}
-			}
-		}
-	}
-	return nil
-}
-
 func (s *Service) variants(r *http.Request, online *manifest) (any, error) {
 	query := r.URL.Query()
 	id := query.Get("repo_id")
@@ -227,25 +202,41 @@ func (s *Service) variants(r *http.Request, online *manifest) (any, error) {
 			}
 		}
 		if len(rows) == 0 && !gguf(id) {
-			return nil, pass
+			for _, v := range s.inventory() {
+				if v.format == "mlx" && (v.repo == id || v.path == id || v.cache == id) && v.q != "" {
+					rows = append(rows, M{"quant": v.q, "size_bytes": v.size, "filename": v.q + "/", "downloaded": true, "cache_path": v.cache})
+				}
+			}
+			return M{"variant_format": "mlx", "variants": rows}, nil
 		}
 	} else {
 		var x manifest
 		if online != nil {
 			x = *online
 		} else {
-			if strings.Contains(strings.ToLower(id), "mlx") && !strings.Contains(strings.ToLower(id), "gguf") {
-				r.Header.Set("X-BQ-Studio", "1")
-				return nil, pass
-			}
-			token, e := s.auth(r)
+			o, e := s.modelOrigin(r, id, "")
 			if e != nil {
 				return nil, e
 			}
-			x, e = metadata(r.Context(), s.endpoint(), id, token)
+			x, e = o.manifest(r.Context())
 			if e != nil {
 				return nil, e
 			}
+		}
+		if folders := msPrecisionFolders(x); len(folders) > 0 && len(x.plans()) == 0 {
+			for _, row := range folders {
+				for _, v := range s.inventory() {
+					if v.repo == id && v.format == "mlx" && v.q == row["quant"] {
+						row["downloaded"] = true
+						row["cache_path"] = v.cache
+						row["update_available"] = !strings.Contains(v.path, x.SHA)
+						if row["update_available"] == false {
+							break
+						}
+					}
+				}
+			}
+			return M{"repo_id": id, "variant_format": "mlx", "variants": folders, "loadable_variants": []string{}}, nil
 		}
 		for _, f := range x.Siblings {
 			if precision := engramPrecision(f.Name); precision != "" && safeFile(f.Name) {
@@ -324,6 +315,10 @@ func (s *Service) variants(r *http.Request, online *manifest) (any, error) {
 }
 
 type download struct {
+	source, revision, endpoint, dir, update string
+	files                                   []string
+	staged                                  map[string]string
+
 	repo, q, base, state, problem, path, owner, engram string
 	generation, bytes, total                           int64
 	cancel                                             context.CancelFunc
@@ -335,6 +330,8 @@ func (d *download) working() bool { return d.state == "running" || d.state == "c
 func (d *download) status() M {
 	return M{
 		"engram_precision": d.engram,
+		"files":            d.files, "hub_source": d.source, "revision": d.revision,
+		"download_dir": d.dir, "update_cache_path": d.update,
 		"repo_id":          d.repo,
 		"variant":          d.q,
 		"generation":       d.generation,
@@ -349,8 +346,8 @@ func (d *download) status() M {
 	}
 }
 
-func (s *Service) startDownload(repo, q, token, dir, update, owner, engram string) (*download, bool, error) {
-	if !validRepo(repo) || q == "" || strings.ContainsAny(q, "\\/\x00") {
+func (s *Service) startDownload(o modelOrigin, repo, q, dir, update, owner, engram, rev string, files []string) (*download, bool, error) {
+	if !validRepo(repo) || len(q) > 255 || rev != "" && !revision.MatchString(rev) || strings.ContainsAny(q, "\\/\x00") {
 		return nil, false, errors.New("仓库或量化名称无效")
 	}
 	base := s.cache()
@@ -390,19 +387,18 @@ func (s *Service) startDownload(repo, q, token, dir, update, owner, engram strin
 			return nil, false, errors.New("更新位置不匹配")
 		}
 	}
-	endpoint := s.endpoint()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old := s.jobs[repo+":"+q]; old != nil && old.working() {
-		if old.base != base || old.engram != engram {
-			return nil, false, errors.New("另一位置正在下载此量化")
+		if old.base != base || old.engram != engram || old.source != o.source || old.endpoint != o.endpoint || rev != "" && rev != old.revision || (old.owner == "stt") != (owner == "stt") || !slices.Equal(old.files, files) && owner != "stt" {
+			return nil, false, errors.New("同一模型正以其他来源、版本、文件范围或位置下载")
 		}
 		return old, true, nil
 	}
-	s.generation++
+	s.generation = max(s.generation+1, now())
 	ctx, cancel := context.WithCancel(s.ctx)
 	d := &download{
-		repo:       repo,
+		repo: repo, source: o.source, endpoint: o.endpoint, revision: rev, files: files, dir: dir, update: update,
 		q:          q,
 		base:       base,
 		generation: s.generation,
@@ -417,10 +413,13 @@ func (s *Service) startDownload(repo, q, token, dir, update, owner, engram strin
 	go func() {
 		defer s.wg.Done()
 		defer cancel()
-		path, e := s.fetch(ctx, d, endpoint, token, folder)
+		path, e := s.fetch(ctx, d, o, folder)
 		s.invalidate()
+		// Serialize publication with reads and clearing history, without
+		// holding the general service lock while waiting for SQLite.
+		s.historyMu.Lock()
+		defer s.historyMu.Unlock()
 		s.mu.Lock()
-		defer s.mu.Unlock()
 		if e == nil {
 			d.state = "complete"
 			d.path = path
@@ -428,21 +427,42 @@ func (s *Service) startDownload(repo, q, token, dir, update, owner, engram strin
 			d.state = "cancelled"
 		} else {
 			d.state = "error"
-			d.problem = e.Error()
+			d.problem = downloadError(e)
 		}
+		record := encode(d.status())
 		close(d.done)
+		s.mu.Unlock()
+		// Persist only public job fields in this owner's workspace. Authentication,
+		// upstream URLs and signed file links never enter the history.
+		if _, err := s.db.Exec(`INSERT INTO bq_download_history(job,generation,details) VALUES(?,?,?)
+   ON CONFLICT(job) DO UPDATE SET generation=excluded.generation, details=excluded.details
+   WHERE excluded.generation>=bq_download_history.generation`, d.repo+":"+d.q, d.generation, record); err != nil {
+			s.log("无法保存模型下载记录")
+		}
 	}()
 	return d, false, nil
 }
 
-func (s *Service) transfer(r *http.Request, p string, m M, c *studio.Client) (any, error) {
+func (s *Service) transfer(r *http.Request, p string, m M) (any, error) {
 	v := r.URL.Query()
 	repo, q := v.Get("repo_id"), v.Get("gguf_variant")
 	if q == "" {
 		q = v.Get("variant")
 	}
+	if p == "models/download-progress" && v.Get("mlx_load") == "true" {
+		q = "@mlx"
+	}
 	if r.Method == "POST" {
 		repo, q = str(m, "repo_id"), str(m, "gguf_variant")
+	}
+	if p == "hub/download-history" {
+		if r.Method != "DELETE" {
+			return nil, errors.New("请使用 DELETE 清除记录")
+		}
+		s.historyMu.Lock()
+		defer s.historyMu.Unlock()
+		_, err := s.db.Exec("DELETE FROM bq_download_history")
+		return M{"cleared": err == nil}, err
 	}
 	if p == "hub/active-downloads" {
 		s.mu.Lock()
@@ -453,20 +473,60 @@ func (s *Service) transfer(r *http.Request, p string, m M, c *studio.Client) (an
 			}
 		}
 		s.mu.Unlock()
-		return M{"downloads": merged(c, r, "downloads", out)}, nil
-	}
-	if q == "" || strings.HasPrefix(q, "@") || s.source() == "modelscope" || strings.Contains(strings.ToLower(repo), "mlx") && !strings.Contains(strings.ToLower(repo), "gguf") {
-		if p == "hub/download" {
-			r.Header.Set("X-BQ-Studio", "1")
+		response := M{"downloads": out, "native_models": true}
+		if v.Get("history") == "true" {
+			s.historyMu.Lock()
+			defer s.historyMu.Unlock()
+			rows, e := s.db.Query("SELECT details FROM bq_download_history ORDER BY generation DESC LIMIT 100")
+			if e != nil {
+				return nil, e
+			}
+			defer rows.Close()
+			history := []json.RawMessage{}
+			for rows.Next() {
+				var raw string
+				if e = rows.Scan(&raw); e != nil {
+					return nil, e
+				}
+				if json.Valid([]byte(raw)) {
+					history = append(history, json.RawMessage(raw))
+				}
+			}
+			if e = rows.Err(); e != nil {
+				return nil, e
+			}
+			response["history"] = history
 		}
-		return nil, pass
+		return response, nil
 	}
-	if p == "hub/download" && r.Method == "POST" {
-		token, e := s.auth(r)
+	if p == "hub/download" {
+		if r.Method != "POST" {
+			return nil, errors.New("请使用 POST 启动下载")
+		}
+		for _, k := range []string{"repo_id", "transport_mode", "gguf_variant", "engram_precision", "scope_id", "download_dir", "update_cache_path", "hub_source", "revision"} {
+			if _, ok := m[k].(string); !ok && m[k] != nil {
+				return nil, errors.New("下载参数类型不正确")
+			}
+		}
+		if files, ok := m["files"].([]any); m["files"] != nil && (!ok || len(files) == 0) {
+			return nil, errors.New("无效的文件下载范围")
+		}
+		mode := str(m, "transport_mode")
+		if mode == "xet" || mode == "" && m["use_xet"] == true {
+			return nil, errors.New("本机不支持原生 Xet 协议，请选择 HTTP 或自动，Xet 托管的文件也可通过 HTTP 获取")
+		}
+		if mode != "" && mode != "auto" && mode != "http" {
+			return nil, errors.New("无效的传输方式")
+		}
+		q, files, e := scopeInput(m)
 		if e != nil {
 			return nil, e
 		}
-		d, attached, e := s.startDownload(repo, q, token, str(m, "download_dir"), str(m, "update_cache_path"), "hub", str(m, "engram_precision"))
+		o, e := s.modelOrigin(r, repo, str(m, "hub_source"))
+		if e != nil {
+			return nil, e
+		}
+		d, attached, e := s.startDownload(o, repo, q, str(m, "download_dir"), str(m, "update_cache_path"), "hub", str(m, "engram_precision"), str(m, "revision"), files)
 		if e != nil {
 			return nil, e
 		}
@@ -477,40 +537,20 @@ func (s *Service) transfer(r *http.Request, p string, m M, c *studio.Client) (an
 		out["attached"] = attached
 		return out, nil
 	}
-	if p == "hub/transport-status" {
-		partial := false
-		if validRepo(repo) {
-			dir := join(s.cache(), "models--"+strings.ReplaceAll(repo, "/", "--"), ".bq-part")
-			files, _ := os.ReadDir(dir)
-			for _, f := range files {
-				if inf, e := f.Info(); e == nil && inf.Size() > 0 {
-					partial = true
-					break
-				}
-			}
-			if !partial {
-				files, _ := os.ReadDir(join(filepath.Dir(dir), "blobs"))
-				for _, f := range files {
-					if strings.HasSuffix(f.Name(), ".incomplete") {
-						partial = true
-						break
-					}
-				}
-			}
-		}
-		return M{"has_partial": partial, "resumable": partial, "last_transport": "http"}, nil
+	if p == "hub/transport-status" || p == "hub/checkpoint-update" {
+		return s.preflight(r, repo, q, p == "hub/checkpoint-update")
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	d := s.jobs[repo+":"+q]
 	if d == nil {
-		if c != nil {
-			return nil, pass
+		if p == "hub/download/cancel" {
+			return nil, errors.New("未找到下载任务")
 		}
 		return M{"generation": 0, "state": "idle", "downloaded_bytes": 0, "expected_bytes": 0}, nil
 	}
 	if p == "hub/download/cancel" && r.Method == "POST" {
-		if int64(num(m, "generation")) != d.generation {
+		if m["generation"] != float64(d.generation) {
 			return nil, errors.New("下载任务已变更")
 		}
 		if d.working() {
@@ -521,39 +561,42 @@ func (s *Service) transfer(r *http.Request, p string, m M, c *studio.Client) (an
 	return d.status(), nil
 }
 
-func (s *Service) fetch(ctx context.Context, d *download, endpoint, token, folder string) (string, error) {
-	x, e := metadata(ctx, endpoint, d.repo, token)
+func (s *Service) fetch(ctx context.Context, d *download, o modelOrigin, folder string) (string, error) {
+	lock := s.fileLocks[sha256.Sum256([]byte(strings.ToLower(folder)))[0]%byte(len(s.fileLocks))]
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case lock <- struct{}{}:
+	}
+	defer func() { <-lock }()
+	x, e := o.manifest(ctx)
 	if e != nil {
 		return "", e
 	}
-	if !revision.MatchString(x.SHA) {
-		return "", errors.New("仓库缺少可验证的提交版本")
+	if d.revision != "" && d.revision != x.SHA {
+		return "", errors.New("仓库版本已变更，请重新打开下载窗口")
 	}
-	files := x.plans()[d.q]
-	if d.engram != "" && len(files) > 0 {
-		found := false
-		for _, f := range x.Siblings {
-			if strings.EqualFold(engramPrecision(f.Name), d.engram) {
-				if f.Size == 0 {
-					f.Size = f.LFS.Size
-				}
-				files = append(files, f)
-				found = true
-				break
-			}
+	whisper := d.owner == "stt" && len(d.files) == 0
+	if whisper {
+		names, err := x.whisperFiles()
+		if err != nil {
+			return "", err
 		}
-		if !found {
-			return "", errors.New("仓库没有所选 Engram 表")
-		}
+		s.mu.Lock()
+		d.files = names
+		s.mu.Unlock()
 	}
-	if e = validatePlan(files); e != nil {
+	files, e := x.plan(d.q, d.engram, d.files)
+	if e != nil {
 		return "", e
 	}
 	s.mu.Lock()
-	for _, f := range files {
-		d.total += f.Size
-	}
+	d.total = planSize(files)
+	d.revision = x.SHA
 	s.mu.Unlock()
+	if stat, err := os.Lstat(d.base); err == nil && !stat.IsDir() {
+		return "", errors.New("缓存目录不能是链接或文件")
+	}
 	if e = os.MkdirAll(d.base, 0700); e != nil {
 		return "", e
 	}
@@ -569,22 +612,45 @@ func (s *Service) fetch(ctx context.Context, d *download, endpoint, token, folde
 		return "", e
 	}
 	snap := join(folder, "snapshots", x.SHA)
-	// Publish the first shard last, after verifying all companions and other shards.
-	for i := len(files) - 1; i >= 0; i-- {
-		f := files[i]
-		// Concurrent quantizations may share the same projector and draft weights.
-		hash := sha256.Sum256([]byte(folder + "/" + x.SHA + "/" + f.Name))
-		lock := s.fileLocks[int(hash[0])%len(s.fileLocks)]
-		select {
-		case lock <- struct{}{}:
-		case <-ctx.Done():
-			return "", ctx.Err()
+	// No file becomes visible in snapshots until every member has passed
+	// its own digest and the index agrees with the complete pinned manifest.
+	d.staged = map[string]string{}
+	if whisper {
+		for _, meta := range files {
+			if meta.Name != "config.json" {
+				continue
+			}
+			if meta.Size > 2<<20 {
+				return "", errors.New("转写模型配置过大")
+			}
+			if e = s.fetchFile(ctx, d, root, o.endpoint, o.token, x.SHA, folder, meta); e != nil {
+				return "", e
+			}
+			name := join(snap, meta.Name)
+			if tmp := d.staged[name]; tmp != "" {
+				name = tmp
+			}
+			if e = checkWhisper(root, name); e != nil {
+				return "", e
+			}
 		}
-		e = s.fetchFile(ctx, d, root, endpoint, token, x.SHA, folder, f)
-		<-lock
-		if e != nil {
+	}
+	for i := len(files) - 1; i >= 0; i-- {
+		if e = ctx.Err(); e != nil {
 			return "", e
 		}
+		if whisper && files[i].Name == "config.json" {
+			continue
+		}
+		if e = s.fetchFile(ctx, d, root, o.endpoint, o.token, x.SHA, folder, files[i]); e != nil {
+			return "", e
+		}
+	}
+	if e = validateIndices(root, folder, x.SHA, files, d.staged); e != nil {
+		return "", e
+	}
+	if e = ctx.Err(); e != nil {
+		return "", e
 	}
 	if e = cacheDir(root, join(folder, "refs")); e != nil {
 		return "", e
@@ -615,10 +681,46 @@ func (s *Service) fetch(ctx context.Context, d *download, endpoint, token, folde
 		if e != nil || !revision.MatchString(strings.TrimSpace(string(data))) {
 			return "", errors.New("已有 main 文件格式异常，保留原文件")
 		}
+	} else if !os.IsNotExist(e) {
+		return "", e
+	}
+	// Roll back only entries still linked to this transfer if publication
+	// fails. Never remove unrelated files in an existing snapshot.
+	s.scanMu.Lock()
+	defer s.scanMu.Unlock()
+	published := []string{}
+	committed := false
+	defer func() {
+		for _, name := range published {
+			part := d.staged[name]
+			if committed {
+				root.Remove(part)
+				continue
+			}
+			a, e := root.Lstat(name)
+			b, err := root.Lstat(part)
+			if e == nil && err == nil && os.SameFile(a, b) {
+				root.Remove(name)
+			}
+		}
+		d.staged = nil
+	}()
+	for i := len(files) - 1; i >= 0; i-- {
+		if e = ctx.Err(); e != nil {
+			return "", e
+		}
+		final := join(snap, files[i].Name)
+		if part := d.staged[final]; part != "" {
+			if e = root.Link(part, final); e != nil {
+				return "", e
+			}
+			published = append(published, final)
+		}
 	}
 	if e = root.Rename(tmp, ref); e != nil {
 		return "", e
 	}
+	committed = true
 	return join(d.base, snap, files[0].Name), nil
 }
 
@@ -628,7 +730,10 @@ func verify(ctx context.Context, f *os.File, meta file) error {
 	}
 	var h hash.Hash = sha256.New()
 	expected := meta.LFS.SHA256
-	if expected == "" && len(meta.BlobID) == 40 {
+	if expected == "" && hashRE.MatchString(meta.BlobID) {
+		expected = meta.BlobID
+	}
+	if expected == "" && gitBlob.MatchString(meta.BlobID) {
 		// Small, non-LFS Hub entries carry Git's blob object id.
 		h = sha1.New()
 		fmt.Fprintf(h, "blob %d\x00", meta.Size)
@@ -642,7 +747,7 @@ func verify(ctx context.Context, f *os.File, meta file) error {
 		}
 		n, e := f.Read(buf)
 		if n > 0 {
-			if size == 0 && (n < 4 || string(buf[:4]) != "GGUF") {
+			if size == 0 && (gguf(meta.Name) || engramPrecision(meta.Name) != "") && (n < 4 || string(buf[:4]) != "GGUF") {
 				return errors.New("无效的 GGUF 文件头")
 			}
 			h.Write(buf[:n])
@@ -655,7 +760,10 @@ func verify(ctx context.Context, f *os.File, meta file) error {
 			return e
 		}
 	}
-	if size != meta.Size || expected != "" && !strings.EqualFold(fmt.Sprintf("%x", h.Sum(nil)), expected) {
+	if expected == "" {
+		return errors.New("文件清单缺少可验证的摘要")
+	}
+	if size != meta.Size || !strings.EqualFold(fmt.Sprintf("%x", h.Sum(nil)), expected) {
 		return errors.New("权重长度或 SHA-256 校验失败")
 	}
 	return nil
@@ -667,7 +775,15 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 		return e
 	}
 	progress := func(n int64) { s.mu.Lock(); d.bytes += n; s.mu.Unlock() }
-	if old, e := root.Open(final); e == nil {
+	if _, e := root.Lstat(final); e == nil {
+		st, err := root.Stat(final)
+		if err != nil || !st.Mode().IsRegular() {
+			return errors.New("已有缓存文件异常，已保留原文件")
+		}
+		old, err := root.Open(final)
+		if err != nil {
+			return err
+		}
 		defer old.Close()
 		if e = verify(ctx, old, meta); e != nil {
 			return e
@@ -677,7 +793,7 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 	} else if !os.IsNotExist(e) {
 		return e
 	}
-	part := join(folder, ".bq-part", fmt.Sprintf("%x", sha256.Sum256([]byte(endpoint+"|"+rev+"|"+meta.Name+"|"+meta.LFS.SHA256))))
+	part := join(folder, ".bq-part", partialName(endpoint, rev, meta))
 	info, statErr := root.Lstat(part)
 	if statErr == nil && !info.Mode().IsRegular() {
 		return errors.New("临时下载文件异常")
@@ -704,8 +820,15 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 		return errors.New("临时文件过大，请重试")
 	}
 	if off < meta.Size {
-		u := url.URL{Path: "/" + d.repo + "/resolve/" + rev + "/" + meta.Name}
-		res, e := hfGet(ctx, endpoint, u.EscapedPath(), token, off)
+		o := modelOrigin{source: d.source, endpoint: endpoint, token: token, repo: d.repo}
+		if d.source == "modelscope" {
+			o.repo = msUpstream("models", d.repo)
+		}
+		transferCtx, stop := context.WithCancel(ctx)
+		defer stop()
+		timeout := time.AfterFunc(90*time.Second, stop)
+		defer timeout.Stop()
+		res, e := o.open(transferCtx, rev, meta.Name, off)
 		if e != nil {
 			return e
 		}
@@ -745,7 +868,9 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 		var written int64
 		rd := io.LimitReader(res.Body, meta.Size-off+1)
 		for {
+			timeout.Reset(90 * time.Second)
 			n, err := rd.Read(buf)
+			timeout.Stop()
 			if n > 0 {
 				if _, e = f.Write(buf[:n]); e != nil {
 					return e
@@ -767,7 +892,10 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 				break
 			}
 			if err != nil {
-				return err
+				if transferCtx.Err() != nil {
+					return transferCtx.Err()
+				}
+				return errors.New("模型文件传输中断，请重试续传")
 			}
 		}
 		if written+off != meta.Size {
@@ -794,8 +922,16 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 	if e = f.Close(); e != nil {
 		return e
 	}
+	if d.staged != nil {
+		d.staged[final] = part
+		return nil
+	}
 	if e = root.Link(part, final); e != nil {
 		return e
 	}
 	return root.Remove(part)
+}
+
+func partialName(endpoint, rev string, meta file) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(endpoint+"|"+rev+"|"+meta.Name+"|"+meta.LFS.SHA256)))
 }

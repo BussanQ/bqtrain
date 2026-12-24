@@ -76,6 +76,7 @@ type Service struct {
 	wg                           sync.WaitGroup
 	closing                      bool
 	settingsMu, scanMu, engineMu sync.Mutex
+	historyMu                    sync.Mutex
 	latest                       studio.Release
 	releaseCheck                 *releaseCheck
 	fetchLatest                  func(context.Context) (studio.Release, error)
@@ -144,6 +145,13 @@ func New(parent context.Context, root string, cfg studio.Config, log func(string
 		generation: now(),
 		update:     M{"state": "idle"},
 	}
+	var last int64
+	if err := db.QueryRow("SELECT COALESCE(MAX(generation),0) FROM bq_download_history").Scan(&last); err != nil {
+		db.Close()
+		cancel()
+		return nil, err
+	}
+	s.generation = max(last, s.generation)
 	for i := range s.fileLocks {
 		s.fileLocks[i] = make(chan struct{}, 1)
 	}
@@ -214,7 +222,7 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 		}
 		r.Body = io.NopCloser(bytes.NewReader(b))
 		if len(b) > 0 && (json.Unmarshal(b, &m) != nil || m == nil) {
-			if strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") {
+			if ModelTransfer(p) || strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") {
 				http.Error(w, "无效 JSON 请求", 400)
 				return true
 			}
@@ -237,6 +245,8 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 
 func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c *studio.Client, pid int) (any, error) {
 	switch p {
+	case sttRoute, sttRoute + "/cancel", sttRoute + "-status":
+		return s.speechTransfer(r, p, m)
 	case "system", "system/live", "system/hardware":
 		if c != nil && r.Header.Get("X-BQ-Studio") == "1" && p == "system/hardware" {
 			return nil, pass

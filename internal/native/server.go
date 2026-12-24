@@ -221,7 +221,7 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		}
 		isRepo := validRepo(id)
 		_, localGGUF := s.find(id, q)
-		if !localGGUF && !gguf(id) && (!isRepo || q == "" && !strings.Contains(strings.ToLower(id), "gguf") || s.source() == "modelscope" || strings.Contains(strings.ToLower(id), "mlx") && !strings.Contains(strings.ToLower(id), "gguf")) {
+		if !localGGUF && !gguf(id) && (!isRepo || q == "" && !strings.Contains(strings.ToLower(id), "gguf") || strings.Contains(strings.ToLower(id), "mlx") && !strings.Contains(strings.ToLower(id), "gguf")) {
 			// Route only a deliberate non-GGUF selection to Studio. A missing
 			// path or a stale status/request identifier must not launch it.
 			if isRepo || m["is_lora"] == true || strings.HasSuffix(id, ".safetensors") {
@@ -272,11 +272,11 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 }
 
 func (s *Service) variantsForRepo(r *http.Request, id, q string) (int64, error) {
-	token, e := s.auth(r)
+	o, e := s.modelOrigin(r, id, "")
 	if e != nil {
 		return 0, e
 	}
-	x, e := metadata(r.Context(), s.endpoint(), id, token)
+	x, e := o.manifest(r.Context())
 	if e != nil {
 		return 0, e
 	}
@@ -321,12 +321,12 @@ func (s *Service) load(r *http.Request, id, q string, m M) (any, error) {
 		if m["task_local_only"] == true {
 			return nil, errors.New("定时任务仅允许加载已有权重")
 		}
-		token, e := s.auth(r)
+		o, e := s.modelOrigin(r, id, "")
 		if e != nil {
 			return nil, e
 		}
 		if q == "" {
-			x, e := metadata(ctx, s.endpoint(), id, token)
+			x, e := o.manifest(ctx)
 			if e != nil {
 				return nil, e
 			}
@@ -341,7 +341,7 @@ func (s *Service) load(r *http.Request, id, q string, m M) (any, error) {
 				return nil, errors.New("请在模型库选择量化版本")
 			}
 		}
-		d, attached, e := s.startDownload(id, q, token, "", "", "load", str(m, "engram_precision"))
+		d, attached, e := s.startDownload(o, id, q, "", "", "load", str(m, "engram_precision"), "", nil)
 		if e != nil {
 			return nil, e
 		}

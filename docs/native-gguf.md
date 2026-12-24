@@ -24,7 +24,7 @@
 
 - 本地启动创建带随机会话路径的回环 Go 网关。默认模式下，状态、聊天列表、模型库、GGUF 操作和监控由 Go 响应。未识别的请求、无匹配的取消请求和被动状态探测不会启动 Studio。训练等页面等待用户明确点击启动，Studio 就绪后才挂载。内部请求头只对已连接的服务起路由提示作用。进程属于当前应用时由应用回收。
 - 现有本机工作区使用 `studio/studio.db`、`studio/auth/auth.db` 和已有设置键。Go 读写聊天记录、扫描目录、加载偏好和 HF 凭据。只创建过令牌的新工作区仍能初始化 Studio。已有账户缺少托管密钥时需要手工登录，成员会话由 Studio 处理。远程连接沿用原身份验证与流式转发，不初始化本机聊天库。
-- 本地 Hugging Face 请求由 Go 发出，遵循工作区模型源和缓存设置。自定义端点可收到所配置的凭据，跨主机重定向去掉授权头。按仓库提交锁定下载，校验路径、分片集合、长度、文件头和可用的 LFS SHA-256 或 Git blob ID。无摘要的镜像只能校验长度和文件头。复用旧 `blobs/*.incomplete` 时复制到私有临时文件并校验完整摘要。取消时保留 `.bq-part`，重试相同版本会续传。先发布配套文件和后续分片，最后发布主分片及 refs。
+- 本机模型下载由 Go 处理，遵循工作区模型源和缓存设置。请只配置可信的 Hugging Face 镜像，镜像会收到授权。跨主机重定向去掉授权头。ModelScope 采用独立的公开清单和下载地址，不使用 HF 令牌。
 - 模型删除重新扫描并校对物理副本。删除前检查加载、下载和依赖，不递归删目录。HF 符号链接只移除快照入口，共用 blob 保留，因此实际释放空间可能比权重大小小。Ollama 只读。移除扫描目录不删除原始文件。
 - 安装优先采用 GitHub 官方 release 的平台文件与摘要。匿名 API 限流时读取同一仓库的发布页及官方附件摘要。临时解包后验证可执行文件，升级在独立版本目录发布，最后切换 `llama-active`。旧版本保留，需重新加载模型才更换在用进程。明确选定的外部目录不自动覆盖。
 - Studio 专属能力需手动启动。兼容模式仅在 Studio 运行时生效，已有原生模型继续由 Go 管理。外部客户端使用的固定端口、API 密钥、模型别名和自动切换仍由 Studio 提供。桌面 GGUF 工具调用经用户确认启动 Studio，无需启用该模式。原生子进程使用临时端口和独立密钥。
@@ -93,9 +93,22 @@ go test -race -count=1 -v . ./internal/native ./internal/studio ./internal/gatew
 - 界面涉及 `frontend/src/{App.vue,api.ts,preferences.ts,chat/ModelChooser.vue}`、`frontend/src/models/{Engines.vue,ModelLauncher.vue,Models.vue,catalog.ts,hub.ts}` 和 `frontend/src/workspace/{Activity.vue,InferenceSettings.vue,Runtime.vue,settings.ts}`。
 - 验证与发行涉及 `gguf_test.go`、`native_test.go`、`native_tools_test.go`、`local_login_test.go`、`frontend/src/chat/protocol.test.mjs`、`internal/native/{native,regression}_test.go`、`internal/studio/llama_test.go`、`scripts/{smoke_gguf.py,smoke_native.cjs,distribution.py}`、`go.mod`、`go.sum`、`frontend/public/third-party.txt`、`README.md`、`docs/catalog.md`、本文件。
 
+### 本机模型下载
+
+在模型库选定来源后打开下载窗口，核对来源、文件数、大小和保存位置。普通模型按仓库清单下载配置、分词器、索引和权重，跳过有对应权重的冗余导出。MLX 可选精度目录，GGUF 可选量化版本及配套文件。下载不需要 Python 和 Studio。非 GGUF 模型的加载、训练、转写以及图像兼容性检查仍使用原运行环境。远程连接及本机成员会话沿用 Studio 的权限和下载接口。
+
+- 本机的自动和 HTTP 均用 HTTP 传输，可获取供应商通过 HTTP 提供的 Xet 托管文件。没有原生 Xet 加速。显式请求 Xet 会提示改选 HTTP 或自动。
+- 模型源和提交版本在预检时确认，版本或来源发生变化时重新打开下载窗口。校验相对路径、分片集合、长度、GGUF 文件头、索引引用以及 SHA-256 或 Git blob ID。摘要缺失或校验失败不会发布。已有不同内容的文件会保留。
+- 复用旧 `blobs/*.incomplete` 时先复制到独立临时文件。取消后保留 `.bq-part`，同来源、版本和目录可重试续传。服务端忽略 Range 时只重建临时文件。所有文件通过校验后才写快照和 `refs/main`。自定义保存目录使用其下的 `hub`，并加入本机缓存扫描。
+- 工作区保留每个仓库和规格最近一次的结果。下载记录最多显示最近 100 条历史，清除记录不会删除模型。退出时未完成的下载需手动重试。
+
+验证使用临时工作区。两种来源各自通过 `TestLocalSnapshotMatrix` 完整下载合成的普通模型、两片 Safetensors 与索引、MLX 4-bit、GGUF Q4_K_M 与 mmproj、适配器和 Diffusers，逐文件检查内容、版本指针和本地识别。另测取消后重启续传。`TestSnapshotBrowser` 使用真实 Vue、Chromium 和 Go 网关，桌面桥和两种模型源模拟，覆盖下载弹窗、取消、重试、续传和本地列表。`TestSnapshotRouting` 使用模拟认证服务检查托管、本机成员和远程分流。
+
+公网测试仅在设置 `BQ_PUBLIC_SNAPSHOT=1` 后运行 `TestPublicSnapshotConfig`。分别从 Hugging Face 和 ModelScope 读取 `Qwen/Qwen3.5-0.8B` 的实际清单并下载 config.json，加设 `BQ_PUBLIC_VOCAB=1` 会下载 vocab.json。两侧词表各 6,722,759 字节，摘要相同。未下载公网模型权重，未实测真实私有仓库或用这些合成文件运行训练。
+
 ### 未证明的相同行为
 
-当前证据覆盖上述桌面主流程，无法保证所有旧版场景完全一致。完整工具代理、Xet、ModelScope、特殊媒体、管理 API 与部分复杂模型依赖 Studio。原生附加参数使用允许列表，缺少一部分 Studio 支持的参数。多 GPU、真实大模型、特殊量化与多模态组合、Windows 和 Linux 包未实机验证。混用两个推理后端时各自持有进程与内存，跨后端切换和极端资源压力尚未完整验证。升级保留原文件，未提供自动清理旧版本的入口。
+当前证据覆盖上述桌面主流程，无法保证所有旧版场景完全一致。完整工具代理、特殊媒体推理、管理 API 与部分复杂模型依赖 Studio。原生附加参数使用允许列表，缺少一部分 Studio 支持的参数。多 GPU、真实大模型、特殊量化与多模态组合、Windows 和 Linux 包未实机验证。混用两个推理后端时各自持有进程与内存，跨后端切换和极端资源压力尚未完整验证。升级保留原文件，未提供自动清理旧版本的入口。
 
 ### 9a04186 之后的本机服务与定时任务
 

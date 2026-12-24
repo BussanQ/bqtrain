@@ -47,7 +47,7 @@ async function verify() {
     }
   }, state)
   try {
-    if (process.argv[2] === 'modelscope')
+    if (['modelscope', 'snapshot'].includes(process.argv[2]))
       await page.route('**/*', (route) => {
         const url = route.request().url()
         if (url.startsWith(state.base + '/') || url.startsWith('http://localhost:34115/')) return route.continue()
@@ -101,6 +101,37 @@ async function verify() {
       return
     }
     await page.locator('button[title="模型库"]').click()
+    if (process.argv[2] === 'snapshot') {
+      await page.getByText('在线目录', { exact: true }).click()
+      await page.locator('button.repo[title="Qwen/Qwen3.5-0.8B"]').click()
+      const dialog = page.getByRole('dialog')
+      await dialog.getByRole('button', { name: /^下载/ }).click()
+      await dialog.getByText(/(ModelScope|Hugging Face) · 7 个文件/).waitFor()
+      assert.doesNotMatch(await dialog.innerText(), /大小待确认|此功能需要 Studio/)
+      assert.equal(await dialog.locator('option[value=xet]').evaluate(option => option.disabled), true)
+      const started = page.waitForRequest(r => r.url() === state.base + '/api/hub/download')
+      const partial = page.waitForResponse(async r => r.url().includes('/api/hub/download-progress?') && (await r.json()).downloaded_bytes >= 65536)
+      await dialog.getByRole('button', { name: '开始下载' }).click()
+      const input = (await started).postDataJSON()
+      assert.equal(input.repo_id, 'Qwen/Qwen3.5-0.8B')
+      assert.equal(input.transport_mode, 'auto')
+      assert.ok(!input.gguf_variant && input.revision && input.hub_source)
+      await partial
+      await page.getByRole('button', { name: '取消', exact: true }).click()
+      await page.getByText('已取消', { exact: true }).waitFor()
+      const retry = page.waitForRequest(r => r.url() === state.base + '/api/hub/download')
+      await page.getByRole('button', { name: '重新下载' }).click()
+      assert.deepEqual((await retry).postDataJSON(), input)
+      assert.ok(requests.has('/api/hub/download/cancel'))
+      await page.getByText('已完成', { exact: true }).waitFor()
+      await page.getByText('本地模型', { exact: true }).click()
+      await page.locator('.entry button.title').filter({ hasText: 'Qwen3.5-0.8B' }).waitFor()
+      for (const endpoint of ['transport-status', 'models-folder', 'download', 'download-status', 'download-progress', 'cached-models'])
+        assert.ok(requests.has('/api/hub/' + endpoint), endpoint)
+      assert.deepEqual(errors, [])
+      console.log(input.hub_source + ': Vue → gateway → snapshot → cancel → resume → completed → local Qwen entry passed')
+      return
+    }
     if (process.argv[2] === 'modelscope') {
       const catalog = '/api/hub/modelscope/api/models'
       await page.getByText('在线目录', { exact: true }).click()

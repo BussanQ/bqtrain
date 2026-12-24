@@ -199,29 +199,13 @@ func (s *Service) inventory() []weight {
 					out = append(out, v)
 					seen[v.path] = true
 				}
-			} else if d.Name() == "config.json" || d.Name() == "adapter_config.json" || d.Name() == "model_index.json" {
+			} else if d.Name() == "config.json" || d.Name() == "adapter_config.json" || d.Name() == "model_index.json" || d.Name() == "modular_model_index.json" || cache != "" && modelWeightExt(d.Name()) != "" {
 				base := filepath.Dir(path)
-				if seen[base] {
-					return nil
-				}
-				format := "safetensors"
-				if d.Name() == "adapter_config.json" {
-					format = "adapter"
-				} else if d.Name() == "model_index.json" {
-					format = "diffusers"
-				}
-				files, _ := os.ReadDir(base)
-				var n int64
-				for _, f := range files {
-					if strings.HasSuffix(f.Name(), ".safetensors") || strings.HasSuffix(f.Name(), ".bin") {
-						if inf, e := os.Stat(join(base, f.Name())); e == nil {
-							n += inf.Size()
-						}
+				if !seen[base] {
+					if row, ok := checkpointWeight(base, source, repo, cache); ok {
+						out = append(out, row)
+						seen[base] = true
 					}
-				}
-				if n > 0 || format == "diffusers" {
-					out = append(out, weight{path: base, format: format, repo: repo, cache: cache, source: source, size: n})
-					seen[base] = true
 				}
 			}
 			return nil
@@ -352,7 +336,7 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M, c *
 		}
 		return M{"needles": []string{"mmproj", "ggml-vocab", "embedding", "whisper"}, "exact_ids": []string{}, "exact_paths": []string{}}, nil
 	case "hub/local", "hub/unsloth-models", "hub/cached-gguf", "hub/cached-models", "hub/cached-lora-adapters", "hub/orphan-companions":
-		if c != nil && (p == "hub/cached-models" || p == "hub/orphan-companions") {
+		if c != nil && p == "hub/orphan-companions" {
 			return nil, pass
 		}
 		key := "models"
@@ -382,7 +366,7 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M, c *
 				}
 				continue
 			}
-			if part != "" || c != nil && v.format != "gguf" {
+			if part != "" && v.format == "gguf" || c != nil && v.format != "gguf" && key == "models" {
 				continue
 			}
 			if p == "hub/local" && v.cache == "" && v.source != "unsloth" || p == "hub/unsloth-models" && v.source == "unsloth" || key == "cached" && v.cache != "" && (p == "hub/cached-gguf") == (v.format == "gguf") {
@@ -403,17 +387,13 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M, c *
 		return s.removeEngram(r, m)
 	case "hub/gguf-variants":
 		if s.source() == "modelscope" && !filepath.IsAbs(q.Get("repo_id")) {
-			// A running Studio also resolves its own cached MLX checkpoints.
-			if c != nil {
-				return nil, pass
-			}
 			if q.Get("offline") != "true" {
 				return s.msCatalog(w, r, p)
 			}
 		}
 		return s.variants(r, nil)
-	case "hub/download", "hub/active-downloads", "hub/transport-status", "hub/download-status", "hub/download/cancel", "hub/gguf-download-progress", "hub/download-progress":
-		return s.transfer(r, p, m, c)
+	case "hub/download-history", "hub/checkpoint-update", "models/download-progress", "hub/download", "hub/active-downloads", "hub/transport-status", "hub/download-status", "hub/download/cancel", "hub/gguf-download-progress", "hub/download-progress":
+		return s.transfer(r, p, m)
 	}
 	return nil, pass
 }
@@ -646,4 +626,77 @@ func (s *Service) removeEngram(r *http.Request, m M) (any, error) {
 		return M{"deleted": true}, os.Remove(path)
 	}
 	return nil, errors.New("未找到独立表")
+}
+
+func modelWeightExt(name string) string {
+	switch ext := strings.ToLower(filepath.Ext(name)); ext {
+	case ".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".h5", ".msgpack", ".npz", ".onnx", ".ot", ".ggml":
+		return ext[1:]
+	}
+	return ""
+}
+
+func checkpointWeight(base, source, repo, cache string) (weight, bool) {
+	w := weight{path: base, source: source, repo: repo, cache: cache}
+	if cache != "" {
+		snap := snapshotRoot(join(base, "config.json"))
+		if snap != "" && snap != base {
+			for _, name := range []string{"model_index.json", "modular_model_index.json"} {
+				if st, err := os.Stat(join(snap, name)); err == nil && st.Mode().IsRegular() {
+					return w, false
+				}
+			}
+		}
+	}
+	files, _ := os.ReadDir(base)
+	config, adapter, pipeline := false, false, false
+	for _, f := range files {
+		switch f.Name() {
+		case "config.json":
+			config = true
+		case "adapter_config.json":
+			adapter = true
+		case "model_index.json", "modular_model_index.json":
+			pipeline = true
+		}
+		if ext := modelWeightExt(f.Name()); ext != "" {
+			if info, e := os.Stat(join(base, f.Name())); e == nil && info.Mode().IsRegular() {
+				w.size += info.Size()
+				w.updated = max(w.updated, info.ModTime().Unix())
+				if w.format == "" || ext == "safetensors" {
+					w.format = ext
+				}
+			}
+		}
+	}
+	switch {
+	case pipeline:
+		// A Diffusers pipeline lives at the root. Component directories
+		// are not separate cached models.
+		w.format = "diffusers"
+		filepath.WalkDir(base, func(p string, entry fs.DirEntry, err error) error {
+			if err == nil && !entry.IsDir() && filepath.Dir(p) != base && modelWeightExt(p) != "" {
+				if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
+					w.size += info.Size()
+					w.updated = max(w.updated, info.ModTime().Unix())
+				}
+			}
+			return nil
+		})
+		if w.size == 0 {
+			return w, false
+		}
+	case w.size == 0:
+		return w, false
+	case adapter:
+		w.format = "adapter"
+	case config && msPrecision.MatchString(filepath.Base(base)):
+		w.format = "mlx"
+		w.q = filepath.Base(base)
+	case config && strings.Contains(strings.ToLower(repo), "mlx"):
+		w.format = "mlx"
+	case !config && cache == "":
+		return w, false
+	}
+	return w, true
 }

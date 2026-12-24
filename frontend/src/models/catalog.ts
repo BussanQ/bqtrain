@@ -5,6 +5,8 @@ export type TransferMode = 'auto' | 'http' | 'xet'
 export type TransferState = 'idle' | 'running' | 'cancelling' | 'cancelled' | 'complete' | 'error'
 export interface DownloadInput {
   repo_id: string
+  hub_source?: string
+  revision?: string
   transport_mode?: TransferMode
   gguf_variant?: string
   engram_precision?: string
@@ -32,6 +34,7 @@ export interface DownloadJob {
   pending?: boolean
 }
 export interface TransferOptions {
+  native_models?: boolean
   mode: TransferMode
   xet_available: boolean
   xet_unavailable_reason?: string
@@ -39,6 +42,8 @@ export interface TransferOptions {
   auto_reason?: string
 }
 export interface HubRecord {
+  sha?: string
+  nativeSource?: string
   id: string
   author?: string
   modelId?: string
@@ -92,6 +97,7 @@ export interface LocalModel {
 }
 export interface CachedModel extends Omit<LocalModel, 'id' | 'source' | 'display_name' | 'path'> {
   repo_id: string
+  path?: string
   last_modified?: number
   library_name?: string
   pipeline_tag?: string
@@ -300,7 +306,9 @@ export function mergeInventory(rows: LocalModel[], caches: CachedModel[]): Local
     }
     const row: LocalModel = {
       ...cache,
-      path: cachePath || '',
+      // The native inventory supplies the actual checkpoint directory for
+      // training separately from the cache handle used by updates/deletion.
+      path: cache.path && cache.path === cache.load_id ? cache.path : cachePath || '',
       id: cache.repo_id,
       model_id: cache.repo_id,
       display_name: cache.repo_id,

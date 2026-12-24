@@ -153,7 +153,8 @@ export function useAudio() {
   const transcript = ref<Transcript>()
   const partial = ref('')
   const plan = ref<Plan>()
-  const download = computed(() => current.value?.download)
+  const nativeProgress = ref<SttEngine['download']>()
+  const download = computed(() => nativeProgress.value ?? current.value?.download)
   const progress = computed(() => {
     const d = download.value
     if (working.value === 'download' && d?.bytes_total && d.bytes_done) return d.bytes_done / d.bytes_total
@@ -348,7 +349,7 @@ export function useAudio() {
       controller = undefined
       stopping.value = false
       percentage.value = 0
-      if (!disposed) void updateStatus().catch(alertError)
+      if (!disposed && name !== 'download') void updateStatus().catch(alertError)
     }
   }
   function fetchProvider(listVoices = false) {
@@ -368,8 +369,32 @@ export function useAudio() {
       })
     return perform('download', async () => {
       const payload = sttPayload()
+      operationId = ''
       const data = await api(root + '/stt/download', payload)
       operationId = data.download_id || ''
+      if (stopping.value) {
+        await api(root + '/stt/download/cancel', { ...payload, download_id: operationId || undefined })
+        return
+      }
+      if (data.native_models) {
+        try {
+          nativeProgress.value = data
+          while (!disposed && !stopping.value && nativeProgress.value?.downloading) {
+            await wait(1050)
+            if (disposed || stopping.value) return
+            nativeProgress.value = await api(root + '/stt/download-status?download_id=' + enc(operationId))
+          }
+          if (nativeProgress.value?.error) throw new Error(nativeProgress.value.error)
+          if (!disposed && !stopping.value && !nativeProgress.value?.cancelled) {
+            const target = engines.value[payload.engine]
+            if (target) target.downloaded_models = Array.from(new Set([...(target.downloaded_models || []), payload.model]))
+            notify('转写模型已下载')
+          }
+        } finally {
+          nativeProgress.value = undefined
+        }
+        return
+      }
       do {
         await wait(1050)
         if (disposed || stopping.value) return
@@ -422,7 +447,7 @@ export function useAudio() {
       if (controller) controller.abort()
       else if (working.value === 'load')
         await api('/api/inference/unload', { model_path: selected.value, cancel_load_request_id: operationId })
-      else if (working.value === 'download')
+      else if (working.value === 'download' && operationId)
         await api(root + '/stt/download/cancel', { ...sttPayload(), download_id: operationId || undefined })
       else if (working.value === 'run') await api(root + '/cancel', { cancel_id: operationId })
     } catch (e) {

@@ -48,6 +48,7 @@ async function read() {
       api<TransferOptions>('/api/settings/download-transport'),
       api<{ mbps?: number }>('/api/settings/download-speed-limit'),
     ])
+    if (pref.native_models && !pref.xet_available && pref.mode === 'xet') pref.mode = 'auto'
     transport.value = pref
     speed.value = limit.mbps || ''
   } catch (e) {
@@ -148,6 +149,7 @@ onMounted(() => {
             </span>
             <span v-if="job.input.gguf_variant">{{ job.input.gguf_variant }}</span>
             <span v-if="job.input.scope_id">{{ job.input.scope_id }}</span>
+            <span v-if="job.input.hub_source">{{ job.input.hub_source === 'modelscope' ? 'ModelScope' : 'Hugging Face' }}</span>
             <span v-if="job.transport">{{ job.transport.toUpperCase() }}</span>
             <span v-if="job.attempt && job.attempt > 1">第 {{ job.attempt }} 次尝试</span>
             <span v-if="job.attached">模型正在使用</span>

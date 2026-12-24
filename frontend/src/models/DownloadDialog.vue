@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ArrowDownToLine, FolderOpen, LoaderCircle, AlertCircle } from 'lucide-vue-next'
 import { api, pick, notify, engine } from '../api'
 import {
@@ -35,19 +35,46 @@ async function choose() {
   }
   try {
     const next = await pick('directory', '选择模型保存目录')
-    if (next) override.value = next
+    if (next) {
+      override.value = next
+      void prepare()
+    }
   } catch (e) {
     notify(errorText(e), 'error')
   }
 }
-onMounted(async () => {
-  const { repo_id, gguf_variant, update_cache_path } = props.input
+const plan = ref<{ expected_bytes: number; file_count: number; hub_source: string; revision: string }>()
+const planning = ref(false)
+const planError = ref('')
+let request: AbortController | undefined
+const amount = computed(() => plan.value?.expected_bytes ?? props.bytes)
+async function prepare() {
+  request?.abort()
+  const controller = (request = new AbortController())
+  plan.value = undefined
+  planError.value = ''
+  partial.value = undefined
+  const { repo_id, gguf_variant, update_cache_path, engram_precision, hub_source, revision } = props.input
   const base = isModel.value ? '/api/hub' : '/api/hub/datasets'
-  void api<{ has_partial: boolean; last_transport?: string; resumable: boolean }>(
-    base + '/transport-status?' + query({ repo_id, gguf_variant, update_cache_path })
-  )
-    .then((value) => (partial.value = value))
-    .catch(() => {})
+  const native = !!(isModel.value && current.value?.native_models && !engine.value?.config.remote)
+  planning.value = native
+  const params = query({
+    repo_id, gguf_variant, update_cache_path,
+    ...(native ? { plan: true, engram_precision, hub_source, revision, download_dir: override.value } : {}),
+  })
+  try {
+    const result = await api(base + '/transport-status?' + params, undefined, 'GET', undefined, controller.signal)
+    if (controller.signal.aborted) return
+    partial.value = result
+    if (native) plan.value = result
+  } catch (e) {
+    if (native && !controller.signal.aborted) planError.value = errorText(e)
+  } finally {
+    if (!controller.signal.aborted) planning.value = false
+  }
+}
+onBeforeUnmount(() => request?.abort())
+onMounted(async () => {
   if (isModel.value)
     void api<{ path: string }>('/api/hub/models-folder')
       .then((data) => (folder.value = data.path))
@@ -58,12 +85,18 @@ onMounted(async () => {
   } catch (e) {
     optionsError.value = errorText(e)
   }
+  void prepare()
   ready.value = true
 })
 async function start() {
+  if (planning.value || planError.value || isBusy.value) return
   const input: DownloadInput = { ...props.input, transport_mode: mode.value }
+  if (plan.value) {
+    input.hub_source = plan.value.hub_source
+    input.revision = plan.value.revision
+  }
   if (override.value && !updating.value) input.download_dir = override.value
-  if (await props.queue.start(input, props.bytes)) emit('started')
+  if (await props.queue.start(input, amount.value)) emit('started')
 }
 </script>
 <template>
@@ -81,7 +114,8 @@ async function start() {
           <div class="meta">
             <span v-if="input.gguf_variant">{{ input.gguf_variant }}</span>
             <span v-if="input.engram_precision">Engram {{ input.engram_precision }}</span>
-            <span>{{ bytes ? size(bytes) : '大小待确认' }}</span>
+            <span v-if="plan">{{ plan.hub_source === 'modelscope' ? 'ModelScope' : 'Hugging Face' }} · {{ plan.file_count }} 个文件</span>
+            <span>{{ planning ? '正在核对文件清单…' : amount ? size(amount) : '大小待确认' }}</span>
           </div>
         </div>
       </div>
@@ -89,7 +123,12 @@ async function start() {
         <AlertCircle :size="15" />
         {{ optionsError }}
       </div>
-      <div v-if="partial?.has_partial && !override" class="note">
+      <div v-if="planError" class="error-box">
+        <AlertCircle :size="15" />
+        <span class="push">{{ planError }}</span>
+        <button class="link" @click="prepare">重试</button>
+      </div>
+      <div v-if="partial?.has_partial && (!override || plan)" class="note">
         检测到未完成的 {{ partial.last_transport?.toUpperCase() }} 文件。{{
           partial.resumable ? '沿用原传输方式可续传。' : '此传输可能需要重新下载部分文件。'
         }}
@@ -104,11 +143,14 @@ async function start() {
           <option value="xet" :disabled="!current?.xet_available">Xet</option>
         </select>
       </label>
+      <p v-if="isModel && current?.native_models" class="hint">
+        {{ current.xet_unavailable_reason }}
+      </p>
       <div v-if="isModel" class="field">
         <div class="row">
           保存位置
           <span class="push" />
-          <button v-if="override" class="link" @click="override = ''">恢复默认</button>
+          <button v-if="override" class="link" @click="override = ''; prepare()">恢复默认</button>
           <button v-if="!updating" class="link" @click="choose">
             <FolderOpen :size="14" />
             选择目录
@@ -127,6 +169,7 @@ async function start() {
         @select="
           ($event) => {
             override = $event
+            prepare()
             browse = false
           }
         "
@@ -135,7 +178,7 @@ async function start() {
     </div>
     <template #footer>
       <button :disabled="isBusy" @click="emit('close')">取消</button>
-      <button class="primary" :disabled="!ready || isBusy || browse" @click="start">
+      <button class="primary" :disabled="!ready || isBusy || browse || planning || !!planError" @click="start">
         <LoaderCircle v-if="isBusy" :size="15" class="spin" />
         <ArrowDownToLine v-else :size="15" />
         {{ updating ? '确认更新' : '开始下载' }}

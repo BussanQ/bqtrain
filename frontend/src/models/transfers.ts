@@ -1,5 +1,5 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
-import { api, confirmAction, notify } from '../api'
+import { api, confirmAction, notify, engine } from '../api'
 import {
   activeJob,
   errorText,
@@ -13,6 +13,13 @@ import {
 } from './catalog'
 
 interface TransferRef {
+  download_dir?: string
+  update_cache_path?: string
+  revision?: string
+  hub_source?: string
+  downloaded_bytes?: number
+  expected_bytes?: number
+  error?: string
   repo_id: string
   state: TransferState
   generation: number
@@ -43,6 +50,8 @@ export function useTransfers(kind: Kind, completed: () => void) {
   const error = ref('')
   let timer: number | undefined
   let active = false
+  let nativeHistory = false
+  let historyLoaded = false
   let polling = false
   let generation = 0
   async function read(job: DownloadJob) {
@@ -50,10 +59,12 @@ export function useTransfers(kind: Kind, completed: () => void) {
     const urls = transferEndpoints(kind, job.input, job.total)
     const turn = generation
     try {
-      const [state, progress] = await Promise.all([
-        api<{ generation: number; state: TransferState; error?: string; attempt?: number }>(urls.status),
+      const [state, reading] = await Promise.all([
+        api<TransferRef & { attempt?: number }>(urls.status),
         urls.progress ? api<Reading>(urls.progress).catch(() => undefined) : undefined,
       ])
+      const progress = reading ?? (state.downloaded_bytes != null && state.expected_bytes != null
+        ? state as Reading : undefined)
       if (turn !== generation || !jobs.value.includes(job) || !active || job.pending) return
       if (state.generation !== job.generation) {
         // A restart or a newer request superseded this exact transfer. Never
@@ -70,12 +81,14 @@ export function useTransfers(kind: Kind, completed: () => void) {
       }
       job.attempt = state.attempt
       job.state = state.state
-      job.note = !urls.progress
+      job.note = !urls.progress && !progress
         ? '正在下载所选文件'
         : !progress || progress.cache_measured === false
           ? '暂时无法读取文件大小'
           : ''
       job.error = state.error
+      if (state.revision) job.input.revision = state.revision
+      if (state.files) job.input.files = state.files
       if (progress && progress.cache_measured !== false) {
         const now = Date.now()
         if (job.measured && progress.downloaded_bytes >= job.bytes && now > job.measured) {
@@ -106,14 +119,25 @@ export function useTransfers(kind: Kind, completed: () => void) {
     polling = true
     const turn = generation
     try {
-      const data = await api<{ downloads: TransferRef[] }>(base + '/active-downloads')
+      const history = kind === 'models' && !engine.value?.config.remote && !historyLoaded
+      const data = await api<{ downloads: TransferRef[]; history?: TransferRef[]; native_models?: boolean }>(
+        base + '/active-downloads' + (history ? '?history=true' : '')
+      )
       if (turn !== generation) return
       error.value = ''
-      for (const row of data.downloads) {
+      nativeHistory = !!data.native_models && !engine.value?.config.remote
+      if (nativeHistory && history) historyLoaded = true
+      for (const row of [...(nativeHistory && history ? data.history || [] : []).reverse(), ...data.downloads]) {
         if (!row.repo_id) continue
         const scoped = row.variant?.startsWith('@')
         const input: DownloadInput = {
           repo_id: row.repo_id,
+          ...(nativeHistory ? {
+            download_dir: row.download_dir || undefined,
+            update_cache_path: row.update_cache_path || undefined,
+            hub_source: row.hub_source,
+            revision: row.revision || undefined,
+          } : {}),
           gguf_variant: scoped ? undefined : row.variant || undefined,
           scope_id: scoped ? row.variant?.slice(1) : undefined,
           files: row.files || undefined,
@@ -121,6 +145,7 @@ export function useTransfers(kind: Kind, completed: () => void) {
         }
         const key = jobKey(input)
         const prev = jobs.value.find((j) => jobKey(j.input) === key)
+        if (prev && prev.generation > row.generation && nativeHistory) continue
         if (prev && prev.generation === row.generation) {
           prev.owner = row.owner
           prev.attached = row.load_attached
@@ -133,8 +158,9 @@ export function useTransfers(kind: Kind, completed: () => void) {
           state: row.state,
           generation: row.generation,
           transport: row.transport,
-          bytes: 0,
-          total: 0,
+          bytes: row.downloaded_bytes || 0,
+          total: row.expected_bytes || 0,
+          error: row.error,
           owner: row.owner,
           resumed: true,
           attached: row.load_attached,
@@ -156,9 +182,10 @@ export function useTransfers(kind: Kind, completed: () => void) {
       if (!result.accepted && !result.attached) throw new Error('下载未启动，请稍后重新尝试。')
       jobs.value = jobs.value.filter((j) => jobKey(j.input) !== jobKey(input))
       jobs.value.unshift({
-        input: { ...input },
-        bytes: 0,
-        total,
+        input: { ...input, hub_source: result.hub_source || input.hub_source, revision: result.revision || input.revision },
+        bytes: result.downloaded_bytes || 0,
+        total: result.expected_bytes || total,
+        error: result.error,
         state: result.state,
         generation: result.generation,
         transport: result.transport,
@@ -197,7 +224,15 @@ export function useTransfers(kind: Kind, completed: () => void) {
       job.pending = false
     }
   }
-  function clear() {
+  async function clear() {
+    if (nativeHistory) {
+      try {
+        await api(base + '/download-history', undefined, 'DELETE')
+      } catch (e) {
+        notify(errorText(e), 'error')
+        return
+      }
+    }
     jobs.value = working.value
   }
   function activate() {
@@ -208,6 +243,7 @@ export function useTransfers(kind: Kind, completed: () => void) {
   function deactivate() {
     generation++
     active = false
+    historyLoaded = false
     clearTimeout(timer)
   }
   onMounted(activate)

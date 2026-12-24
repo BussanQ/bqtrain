@@ -185,6 +185,8 @@ async function startDownload() {
     return
   request.value = {
     repo_id: repo,
+    hub_source: remote.value?.nativeSource,
+    revision: remote.value?.nativeSource ? remote.value.sha : undefined,
     gguf_variant: quant.value || undefined,
     engram_precision: engram.value || undefined,
     update_cache_path: cached && (update.value || selected.value?.update_available) ? cache : undefined,
@@ -250,6 +252,7 @@ async function read() {
       requireVariant.value ||
       /[-/]mlx(?:-|$)/i.test(repo) ||
       remote.value?.library_name === 'mlx' ||
+      remote.value?.siblings?.some((s) => /^(mlx[-_]?)?([0-9]{1,2}[-_]?bits?([-_][a-z0-9]+)*|bf16|fp16|f16|fp32|f32|fp8|mxfp4|nvfp4)\/config\.json$/i.test(s.rfilename)) ||
       remote.value?.siblings?.some((s) => s.rfilename?.toLowerCase().endsWith('.gguf'))
     if (possibleVariant) await variantsFor()
     else quant.value = ''

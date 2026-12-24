@@ -68,6 +68,15 @@ test('cache inventory stays scoped to a physical copy and keeps opaque load IDs'
   assert.equal(infrastructure(a, { exact_ids: ['other/model'], needles: [], exact_paths: [] }), false)
 })
 
+test('training receives the cached checkpoint path, updates retain the repository cache root', () => {
+  const root = '/cache/hub/models--org--demo'
+  const path = root + '/snapshots/deadbeef/4-bit'
+  const [row] = mergeInventory([], [{ repo_id: 'org/demo', path, load_id: path, cache_path: root, model_format: 'mlx' }])
+  assert.equal(row.path, path)
+  assert.equal(row.cache_path, root)
+  assert.equal(row.model_format, 'mlx')
+})
+
 test('download generations use distinct keys and progress channels for GGUF, MLX and subset transfers', () => {
   const repo_id = 'org/name'
   const mlx = { repo_id, scope_id: 'mlx' }

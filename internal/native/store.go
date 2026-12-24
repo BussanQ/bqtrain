@@ -20,6 +20,7 @@ import (
 // Same owner workspace and columns used by Studio. Never replace an existing
 // table. Studio remains responsible for its additional migrations and indexes.
 const schema = `
+CREATE TABLE IF NOT EXISTS bq_download_history(job TEXT PRIMARY KEY,generation INTEGER NOT NULL,details TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS app_settings(key TEXT PRIMARY KEY,value_json TEXT NOT NULL,updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chat_settings(key TEXT PRIMARY KEY,value_json TEXT NOT NULL,updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS scan_folders(id INTEGER PRIMARY KEY AUTOINCREMENT,path TEXT NOT NULL UNIQUE,created_at TEXT NOT NULL,recursive INTEGER NOT NULL DEFAULT 0);
@@ -153,7 +154,7 @@ func (s *Service) override(id, q string) (M, string) {
 func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (any, error) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	if c != nil && p != "settings/download-transport" && p != "settings/llama-cpp-path" {
+	if c != nil && p != "settings/download-transport" && p != "settings/download-speed-limit" && p != "settings/llama-cpp-path" {
 		return nil, pass
 	}
 	put := r.Method == "PUT"
@@ -263,6 +264,9 @@ func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (an
 	case "settings/pinned-models":
 		key, field, def = "model_picker_pinned", "pinned", []string{}
 	case "settings/download-transport":
+		if put && m["mode"] == "xet" {
+			return nil, errors.New("本机不支持原生 Xet 协议，请选择 HTTP 或自动")
+		}
 		key, field, def = "download_transport_mode", "mode", "auto"
 	case "settings/download-speed-limit":
 		key, field = "download_speed_limit_mbps", "mbps"
@@ -320,9 +324,10 @@ func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (an
 		out["is_stored"] = s.get(key, nil) != nil
 	}
 	if key == "download_transport_mode" {
+		out["native_models"] = true
 		out["xet_available"] = false
 		out["auto_resolves_to"] = "http"
-		out["xet_unavailable_reason"] = "本地 GGUF 使用可续传的 HTTP 下载。"
+		out["xet_unavailable_reason"] = "本机通过 HTTP 下载，包括 Xet 托管文件，不使用原生 Xet 加速。"
 	}
 	return out, nil
 }
