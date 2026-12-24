@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"reflect"
 	"regexp"
@@ -100,12 +101,13 @@ func taskSchema(db *sql.DB) error {
 	return tx.Commit()
 }
 
-func taskRows(tx *sql.Tx, where string, args ...any) ([]M, error) {
-	sel := `SELECT id,next_run_at nextRunAt,created_at createdAt,updated_at updatedAt,
- EXISTS(SELECT 1 FROM app_settings WHERE key='learned_memory_enabled' AND value_json='true') AS learnedMemory,
+const taskStudioContext = `EXISTS(SELECT 1 FROM app_settings WHERE key='learned_memory_enabled' AND value_json='true') OR
  EXISTS(SELECT 1 FROM chat_projects p WHERE p.id IN (scheduled_tasks.project_id,
  (SELECT project_id FROM chat_threads WHERE id=scheduled_tasks.thread_id AND pair_id IS NULL))
- AND coalesce(p.root_path,'')<>'') AS folderContext`
+ AND coalesce(p.root_path,'')<>'')`
+
+func taskRows(tx *sql.Tx, where string, args ...any) ([]M, error) {
+	sel := `SELECT id,next_run_at nextRunAt,created_at createdAt,updated_at updatedAt, ` + taskStudioContext + ` AS studioContext`
 	for _, f := range taskFields {
 		key := f.key
 		if strings.HasSuffix(f.col, "_json") {
@@ -124,9 +126,7 @@ func taskRows(tx *sql.Tx, where string, args ...any) ([]M, error) {
 		} else if t["nextRunAt"] == nil {
 			t["status"] = "completed"
 		}
-		t["studioContext"] = num(t, "learnedMemory") == 1 || num(t, "folderContext") == 1
-		delete(t, "learnedMemory")
-		delete(t, "folderContext")
+		t["studioContext"] = num(t, "studioContext") == 1
 		if t["threadId"] != nil {
 			var found bool
 			if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM chat_threads WHERE id=? AND pair_id IS NULL)", t["threadId"]).Scan(&found); e != nil {
@@ -148,12 +148,19 @@ func (s *Service) taskSummary(tx *sql.Tx, t M) error {
 	if len(rr) > 0 {
 		t["lastRun"] = rr[0]
 	}
-	t["requiresStudio"] = s.needsStudio(t)
-	if s.taskBlocked(t) {
-		t["blockedReason"] = "当前运行环境禁用了工具，请开启工具或编辑任务移除工具与技能。"
-	}
+	maps.Copy(t, s.taskRequirements(t))
 	return nil
 }
+
+func (s *Service) taskRequirements(t M) M {
+	reason := s.taskStudioReason(t)
+	result := M{"requiresStudio": reason != "", "studioReason": reason}
+	if s.taskBlocked(t) {
+		result["blockedReason"] = "当前运行环境禁用了工具，请开启工具或移除工具、技能与连接器。"
+	}
+	return result
+}
+
 func taskActivity(tx *sql.Tx, q string) (M, error) {
 	state, e := one(tx, `SELECT (SELECT COUNT(*) FROM scheduled_task_runs WHERE `+activeRun+`) activeRuns,MIN(next_run_at) nextRunAt FROM scheduled_tasks WHERE enabled=1`)
 	if e != nil {
@@ -304,10 +311,6 @@ func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string,
 		fail(w, 503, errors.New("任务服务不可用"))
 		return true
 	}
-	if e := s.scheduler.ready(); e != nil {
-		fail(w, 500, e)
-		return true
-	}
 	payload := M{}
 	if r.Body != nil && r.Method != "GET" {
 		data, e := io.ReadAll(io.LimitReader(r.Body, 1<<20+1))
@@ -316,6 +319,25 @@ func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string,
 			return true
 		}
 		r.Body = io.NopCloser(bytes.NewReader(data))
+	}
+	if path == "/requirements" && r.Method == "POST" {
+		// Read-only draft preview. Never grant permissions, persist the
+		// draft, wake the scheduler or forward it to Studio.
+		var required bool
+		err := s.db.QueryRowContext(r.Context(), "SELECT "+taskStudioContext+
+			" FROM (SELECT ? AS project_id, ? AS thread_id) scheduled_tasks",
+			str(payload, "projectId"), str(payload, "threadId")).Scan(&required)
+		if err != nil {
+			fail(w, 500, err)
+			return true
+		}
+		payload["studioContext"] = required
+		respond(w, 200, s.taskRequirements(payload))
+		return true
+	}
+	if e := s.scheduler.ready(); e != nil {
+		fail(w, 500, e)
+		return true
 	}
 	// Studio alone authorizes Full access and computer control.
 	if payload["access"] == "full" || slices.Contains(list(payload["tools"]), any("computer")) {

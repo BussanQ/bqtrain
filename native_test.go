@@ -515,12 +515,12 @@ func TestNativeRemote(t *testing.T) {
 	defer remote.Close()
 	root := t.TempDir()
 	a := remoteApp(t, root, remote.URL, "user", "mock")
-	for _, p := range []string{"inference/status", "hub/local", "system", "train/status", "export/status", "scheduled-tasks", "scheduled-tasks/runs"} {
+	for _, p := range []string{"inference/status", "hub/local", "system", "train/status", "export/status", "scheduled-tasks", "scheduled-tasks/runs", "hub/modelscope/api/models?search=test", "hub/modelscope/api/models/test/demo?blobs=true"} {
 		if raw := call(t, a, "/api/"+p, "GET", nil); !strings.Contains(raw, "remote") {
 			t.Fatal(raw)
 		}
 	}
-	if calls.Load() != 7 {
+	if calls.Load() != 9 {
 		t.Fatal(calls.Load())
 	}
 	if _, e := os.Stat(filepath.Join(root, "studio")); !os.IsNotExist(e) {

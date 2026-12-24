@@ -1,4 +1,4 @@
-// Run only via TestServiceBrowser. A pipe substitutes the desktop bridge;
+// Run only via TestServiceBrowser or TestTaskStudioBrowser. A pipe substitutes the desktop bridge;
 // only traffic to this test's disposable loopback gateway is allowed.
 const { chromium } = require(process.env.BQ_NATIVE_PLAYWRIGHT)
 const assert = require('node:assert/strict')
@@ -10,6 +10,95 @@ const bridge = (action) => new Promise((resolve) => {
   pending.push(resolve)
   process.stdout.write(action + '\n')
 })
+async function taskStudio(page, origin, requests, nav, button) {
+  const row = title => page.locator('.task').filter({ has: page.getByRole('heading', { name: title, exact: true }) })
+  const form = page.getByRole('dialog')
+  const start = form.getByRole('button', { name: '启动 Studio', exact: true })
+  const rowStart = row('external').getByRole('button', { name: '启动 Studio', exact: true })
+  const title = form.locator('input[maxlength="120"]')
+  const access = form.locator('select:has(option[value="full"])')
+  const preview = '/api/scheduled-tasks/requirements'
+  const started = () => page.evaluate(() => window.startCalls)
+  const refreshed = () => page.waitForResponse(r => r.url().endsWith('/api/scheduled-tasks') && r.ok())
+  const hidden = { state: 'hidden' }
+  await page.goto(origin + '/?tasks#online')
+  await row('external').waitFor()
+  await row('external').locator('button[title="编辑"]').click()
+  await title.waitFor()
+  await form.locator('summary').click()
+  await access.selectOption('full')
+  assert.equal(await button('启动 Studio').count(), 0)
+  assert(!requests.includes(preview))
+  assert.equal(await started(), 0)
+  await page.goto(origin + '/?tasks-login#login')
+  await row('external').getByText(/登录或重设密码/).waitFor()
+  assert.equal(await button('启动 Studio').count(), 0)
+  await page.goto(origin + '/?tasks-stopping#stopping')
+  assert(await row('external').getByRole('button', { name: '正在停止' }).isDisabled())
+  await page.goto(origin + '/?tasks-native#native')
+  await row('external').locator('button[title="编辑"]').click()
+  await title.fill('unsaved')
+  await form.getByRole('button', { name: '运行环境' }).click()
+  await nav('定时任务')
+  assert.equal(await title.inputValue(), 'unsaved')
+  assert.equal(await started(), 0)
+
+  await page.goto(origin + '/?tasks-local')
+  await rowStart.waitFor()
+  assert.equal(await button('启动 Studio').count(), 1)
+  assert.equal(await page.locator('.page-head').getByText(/Studio/).count(), 0)
+  await row('blocked').getByText(/禁用了工具/).waitFor()
+  await button('新建任务').first().click()
+  await form.locator('summary').click()
+  await access.selectOption('full')
+  await start.waitFor()
+  await access.selectOption('sandboxed')
+  await start.waitFor(hidden)
+  const tool = form.locator('input[value="web_search"]')
+  await tool.check()
+  await form.getByText(/禁用了工具/).waitFor()
+  assert.equal(await start.count(), 0)
+  await tool.uncheck()
+  await form.getByText(/禁用了工具/).waitFor(hidden)
+  await button('取消').click()
+  await row('external').locator('button[title="编辑"]').click()
+  await start.waitFor()
+  const model = form.locator('select:has(option[value="external::fixture"])')
+  await model.selectOption('')
+  await start.waitFor(hidden)
+  await title.fill('edited')
+  await form.locator('textarea').fill('draft prompt')
+  await form.locator('summary').click()
+  await access.selectOption('full')
+  await start.waitFor()
+  // Observe a full polling cycle before the first explicit action.
+  await page.waitForResponse(r => r.url().endsWith('/api/scheduled-tasks'), { timeout: 13000 })
+  assert.equal(await started(), 0)
+  assert.equal((await bridge('state')).pid, 0)
+  await start.click()
+  assert(await form.getByRole('button', { name: '正在启动' }).isDisabled())
+  await start.waitFor()
+  assert.equal(await started(), 1)
+  await Promise.all([refreshed(), start.click()])
+  await start.waitFor(hidden)
+  assert.equal(await started(), 2)
+  assert.equal(await title.inputValue(), 'edited')
+  assert.equal(await form.locator('textarea').inputValue(), 'draft prompt')
+  assert.equal(await access.inputValue(), 'full')
+  assert((await bridge('state')).pid > 0)
+  await button('取消').click()
+  await page.locator('.connection').click()
+  await button('停止 Studio').click()
+  await button('启动 Studio').waitFor()
+  await nav('定时任务')
+  await rowStart.waitFor()
+  await Promise.all([refreshed(), rowStart.click()])
+  await rowStart.waitFor(hidden)
+  assert.equal(await started(), 3)
+  assert((await bridge('state')).pid > 0)
+  assert(!requests.some(p => p.endsWith('/run')))
+  console.error('Task requirements, offline editor, login, remote, polling, explicit retry, retained draft and row startup passed')
+}
 async function test() {
   const initial = await bridge('state')
   const browser = await chromium.launch({ executablePath: process.env.BQ_NATIVE_CHROMIUM })
@@ -20,16 +109,24 @@ async function test() {
   const requests = []
   page.on('pageerror', (e) => errors.push(e.message))
   await page.exposeFunction('callDesktop', bridge)
-  await page.addInitScript(() => {
+  const hints = process.argv[2] === 'task-studio'
+  const bases = [initial.base]
+  if (hints) bases.push((await bridge('remote')).base)
+  await page.addInitScript((hints) => {
     localStorage.setItem('bq-prefs', JSON.stringify({ landing: 'tasks' }))
+    window.startCalls = 0
     const noop = async () => {}
     window.go = { main: { App: {
       State: async () => {
-        const state = await window.callDesktop('state')
+        const state = await window.callDesktop(location.hash === '#online' ? 'remote' : 'state')
         if (location.hash === '#remote') {
           state.phase = 'stopped'
           state.base = ''
           state.config.remote = 'https://example.invalid'
+        } else if (location.hash === '#login') {
+          state.studioLogin = true
+        } else if (location.hash === '#stopping') {
+          state.studioStopping = true
         } else if (location.hash === '#native') {
           state.python = ''
           state.config.python = ''
@@ -37,12 +134,18 @@ async function test() {
         }
         return state
       },
-      StartStudio: () => window.callDesktop('start'),
+      StartStudio: async () => {
+        if (hints && ++window.startCalls === 1) {
+          await new Promise(resolve => setTimeout(resolve, 350))
+          throw new Error('synthetic launch failure')
+        }
+        return window.callDesktop('start')
+      },
       StopStudio: () => window.callDesktop('stop'),
       Logs: async () => [], Confirm: async () => true,
       SetMenuBar: noop, NotificationCount: noop, NavigationReady: noop,
     } } }
-  })
+  }, hints)
   await page.route('**/*', async (route) => {
     const req = route.request()
     const url = new URL(req.url())
@@ -50,9 +153,14 @@ async function test() {
       const file = url.pathname === '/' ? 'index.html' : url.pathname
       return route.fulfill({ path: path.join(process.env.BQ_SERVICE_UI, file) }).catch(() => route.abort())
     }
-    if (!req.url().startsWith(initial.base + '/api/')) return route.abort()
-    const endpoint = req.url().slice(initial.base.length)
+    const base = bases.find(b => req.url().startsWith(b + '/api/'))
+    if (!base) return route.abort()
+    const endpoint = req.url().slice(base.length)
     requests.push(endpoint)
+    if (hints && req.method() !== 'GET' && endpoint !== '/api/scheduled-tasks/requirements') {
+      errors.push(req.method() + ' ' + endpoint)
+      return route.abort()
+    }
     const response = await route.fetch({ headers: { ...req.headers(), origin }, maxRedirects: 0 })
     if (response.status() === 503) errors.push(endpoint)
     return route.fulfill({ response }).catch(() => {})
@@ -60,6 +168,11 @@ async function test() {
   const nav = (title) => page.locator('.nav-btn[title="' + title + '"]').click()
   const button = (name) => page.getByRole('button', { name, exact: true })
   try {
+    if (hints) {
+      await taskStudio(page, origin, requests, nav, button)
+      assert.deepEqual(errors, [])
+      return
+    }
     await page.goto(origin + '/#remote')
     for (const title of ['模型库', '对话', '定时任务', '设置']) {
       await nav(title)

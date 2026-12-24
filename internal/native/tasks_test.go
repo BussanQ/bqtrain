@@ -91,6 +91,66 @@ func taskAPI(t *testing.T, s *Service, method, path string, body M, want int) M 
 	return v
 }
 
+func TestTaskRequirements(t *testing.T) {
+	s := testService(t)
+	s.cfg.Tools = true
+	q := &taskScheduler{service: s, wake: make(chan struct{}, 1)}
+	s.scheduler = q
+	if _, err := s.db.Exec(`INSERT INTO chat_projects(id,name,root_path,created_at,updated_at)
+ VALUES('folder','test','synthetic',1,1),('plain','plain',NULL,1,1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := putThread(s.db, M{"id": "thread", "title": "test", "modelType": "base", "projectId": "folder", "createdAt": 1}); err != nil {
+		t.Fatal(err)
+	}
+	check := func(draft M, studio, blocked bool) M {
+		t.Helper()
+		info := taskAPI(t, s, "POST", "/requirements", draft, 200)
+		if info["requiresStudio"] != studio || (str(info, "studioReason") != "") != studio ||
+			(str(info, "blockedReason") != "") != blocked || len(q.wake) != 0 {
+			t.Fatal(draft, info)
+		}
+		return info
+	}
+	for _, draft := range []M{{}, {"model": "tiny.gguf"}, {"model": "repo/model:Q4_K_M"}, {"projectId": "plain"}, {"studioContext": true}} {
+		check(draft, false, false)
+	}
+	for _, draft := range []M{{"model": "external::test"}, {"model": "repo/adapter"}, {"projectId": "folder"}, {"threadId": "thread"},
+		{"tools": []string{"code"}}, {"skills": "*"}, {"mcpServerIds": []string{"test"}}, {"access": "full", "tools": []string{"computer"}}} {
+		check(draft, true, false)
+	}
+	s.cfg.StudioInference = true
+	check(M{}, true, false)
+	s.models = []*server{{id: "resident"}}
+	check(M{}, false, false)
+	check(M{"model": "resident"}, false, false)
+	if err := s.set("learned_memory_enabled", true); err != nil {
+		t.Fatal(err)
+	}
+	check(M{"model": "tiny.gguf"}, true, false)
+	if err := s.set("learned_memory_enabled", false); err != nil {
+		t.Fatal(err)
+	}
+	s.cfg.Tools = false
+	check(M{"skills": "*"}, true, true)
+	check(M{"mcpServerIds": []string{"test"}}, true, true)
+	info := check(M{"tools": []string{"web_search"}}, true, true)
+	if q.initialized {
+		t.Fatal("preview initialized task storage")
+	}
+	taskAPI(t, s, "POST", "", M{"access": "full"}, 403)
+	if got := taskAPI(t, s, "GET", "", nil, 200); len(list(got["tasks"])) != 0 {
+		t.Fatal("preview saved tasks")
+	}
+	saved := taskAPI(t, s, "POST", "", M{"title": "test", "prompt": "test", "notify": "none", "timezone": "UTC",
+		"schedule": M{"kind": "hourly", "hours": 1}, "tools": []string{"web_search"}}, 201)
+	for k, v := range info {
+		if saved[k] != v {
+			t.Fatal(saved, info)
+		}
+	}
+}
+
 func TestTaskLifecycle(t *testing.T) {
 	s := testService(t)
 	var calls atomic.Int32

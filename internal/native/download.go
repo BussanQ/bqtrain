@@ -205,7 +205,7 @@ func validatePlan(files []file) error {
 	return nil
 }
 
-func (s *Service) variants(r *http.Request) (any, error) {
+func (s *Service) variants(r *http.Request, online *manifest) (any, error) {
 	query := r.URL.Query()
 	id := query.Get("repo_id")
 	rows := []M{}
@@ -230,17 +230,22 @@ func (s *Service) variants(r *http.Request) (any, error) {
 			return nil, pass
 		}
 	} else {
-		if strings.Contains(strings.ToLower(id), "mlx") && !strings.Contains(strings.ToLower(id), "gguf") {
-			r.Header.Set("X-BQ-Studio", "1")
-			return nil, pass
-		}
-		token, e := s.auth(r)
-		if e != nil {
-			return nil, e
-		}
-		x, e := metadata(r.Context(), s.endpoint(), id, token)
-		if e != nil {
-			return nil, e
+		var x manifest
+		if online != nil {
+			x = *online
+		} else {
+			if strings.Contains(strings.ToLower(id), "mlx") && !strings.Contains(strings.ToLower(id), "gguf") {
+				r.Header.Set("X-BQ-Studio", "1")
+				return nil, pass
+			}
+			token, e := s.auth(r)
+			if e != nil {
+				return nil, e
+			}
+			x, e = metadata(r.Context(), s.endpoint(), id, token)
+			if e != nil {
+				return nil, e
+			}
 		}
 		for _, f := range x.Siblings {
 			if precision := engramPrecision(f.Name); precision != "" && safeFile(f.Name) {

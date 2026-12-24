@@ -36,7 +36,7 @@ import {
   type ModelInfo,
   type Variants,
 } from './catalog'
-import { hubDetail, viewRepo } from './hub'
+import { catalogError, hubDetail, viewRepo } from './hub'
 import type { Transfers } from './transfers'
 import CatalogDialog from './CatalogDialog.vue'
 import DownloadDialog from './DownloadDialog.vue'
@@ -215,7 +215,10 @@ async function variantsFor(online = false) {
       : { repo_id: repo, local_path: cached ? local?.path : undefined }
   const result = await api<Variants>(
     '/api/hub/gguf-variants?' + query({ ...parameters, include_cache_locations: true })
-  )
+  ).catch((e) => {
+    if (local && !online) throw e
+    throw catalogError(e)
+  })
   variants.value = result
   quant.value = selectedVariant(result, quant.value || local?.format_variant)
 }

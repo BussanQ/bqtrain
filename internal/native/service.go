@@ -64,6 +64,7 @@ var pass = errors.New("Studio route")
 var sent = errors.New("stream handled")
 
 type Service struct {
+	msDetail                     msSnapshot
 	scheduler                    *taskScheduler
 	ctx                          context.Context
 	cancel                       context.CancelFunc
@@ -245,10 +246,11 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c
 		if r.URL.Query().Get("detect_hardware") == "true" || r.Header.Get("X-BQ-Studio") == "1" {
 			return nil, pass
 		}
-		if c != nil && s.source() == "modelscope" {
-			return nil, pass
+		source := s.source()
+		if source == "modelscope" {
+			return M{"status": "ok", "hub_source": "modelscope", "native": true, "modelscope_pages": msPages}, nil
 		}
-		return M{"status": "ok", "hub_source": s.source(), "hub_proxy": "/api/hub/proxy/native", "native": true, "mirror": s.endpoint() != "https://huggingface.co"}, nil
+		return M{"status": "ok", "hub_source": source, "hub_proxy": "/api/hub/proxy/native", "native": true, "mirror": s.endpoint() != "https://huggingface.co"}, nil
 	case "providers/", "rag/knowledge-bases", "mcp/servers/":
 		if c != nil || r.Header.Get("X-BQ-Studio") != "" || r.Method != "GET" {
 			return nil, pass

@@ -117,27 +117,45 @@ func taskModel(t M) (string, string) {
 	}
 	return model, ""
 }
-func (s *Service) taskBlocked(t M) bool {
-	return !s.cfg.Tools && (len(list(t["tools"])) > 0 || len(list(t["mcpServerIds"])) > 0 || t["skills"] != nil)
+func taskUsesTools(t M) bool {
+	return len(list(t["tools"])) > 0 || len(list(t["mcpServerIds"])) > 0 || t["skills"] != nil
 }
 
-func (s *Service) needsStudio(t M) bool {
-	if t["studioContext"] == true || len(list(t["tools"])) > 0 || len(list(t["mcpServerIds"])) > 0 || t["skills"] != nil || t["access"] == "full" || strings.HasPrefix(str(t, "model"), "external::") {
-		return true
+func (s *Service) taskBlocked(t M) bool {
+	return !s.cfg.Tools && taskUsesTools(t)
+}
+
+// Use the same decision for dispatch, saved tasks and unsaved drafts.
+func (s *Service) taskStudioReason(t M) string {
+	switch {
+	case t["access"] == "full":
+		return "完全访问需由 Studio 验证权限。"
+	case taskUsesTools(t):
+		return "所选工具、技能或连接器需要 Studio 执行。"
+	case t["studioContext"] == true:
+		return "学习记忆或项目目录上下文需要 Studio 处理。"
+	case strings.HasPrefix(str(t, "model"), "external::"):
+		return "外部模型由 Studio 连接。"
 	}
 	id, q := taskModel(t)
 	s.mu.Lock()
 	loaded := s.resident(str(t, "model")) != nil
 	s.mu.Unlock()
 	if loaded {
-		return false
+		return ""
 	}
 	// Explicit GGUF targets always work with the native backend, even if
 	// compatibility mode was previously selected for a different model.
 	if id == "" {
-		return s.cfg.StudioInference
+		if s.cfg.StudioInference {
+			return "当前推理配置需要 Studio 提供模型。"
+		}
+		return ""
 	}
-	return !gguf(id) && q == "" && !strings.Contains(strings.ToLower(id), "gguf")
+	if !gguf(id) && q == "" && !strings.Contains(strings.ToLower(id), "gguf") {
+		return "所选模型需要 Studio 推理。"
+	}
+	return ""
 }
 
 // BEGIN IMMEDIATE serializes manual and timed claims across all desktop
@@ -170,7 +188,7 @@ func (q *taskScheduler) claim(ts int64, studioWorker string) (M, M, error) {
 		return nil, nil, e
 	}
 	for _, t := range candidates {
-		delegate := q.service.needsStudio(t)
+		delegate := q.service.taskStudioReason(t) != ""
 		if studioWorker != "" && str(t, "model") == "" {
 			count, _ := q.service.ModelState()
 			delegate = delegate || count == 0

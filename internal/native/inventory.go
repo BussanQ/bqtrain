@@ -292,6 +292,14 @@ func (s *Service) find(id, q string) (weight, bool) {
 
 func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M, c *studio.Client) (any, error) {
 	q := r.URL.Query()
+	if suffix, ok := strings.CutPrefix(p, "hub/modelscope/api/"); ok {
+		// The desktop only browses lists and repository details. Leave
+		// Studio's revision, tree and paths-info endpoints intact.
+		if c != nil && (r.Method != "GET" || strings.Count(suffix, "/") > 2) {
+			return nil, pass
+		}
+		return s.msCatalog(w, r, p)
+	}
 	if strings.HasPrefix(p, "hub/proxy/native/") {
 		return s.proxy(w, r)
 	}
@@ -395,9 +403,15 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M, c *
 		return s.removeEngram(r, m)
 	case "hub/gguf-variants":
 		if s.source() == "modelscope" && !filepath.IsAbs(q.Get("repo_id")) {
-			return nil, pass
+			// A running Studio also resolves its own cached MLX checkpoints.
+			if c != nil {
+				return nil, pass
+			}
+			if q.Get("offline") != "true" {
+				return s.msCatalog(w, r, p)
+			}
 		}
-		return s.variants(r)
+		return s.variants(r, nil)
 	case "hub/download", "hub/active-downloads", "hub/transport-status", "hub/download-status", "hub/download/cancel", "hub/gguf-download-progress", "hub/download-progress":
 		return s.transfer(r, p, m, c)
 	}

@@ -47,6 +47,13 @@ async function verify() {
     }
   }, state)
   try {
+    if (process.argv[2] === 'modelscope')
+      await page.route('**/*', (route) => {
+        const url = route.request().url()
+        if (url.startsWith(state.base + '/') || url.startsWith('http://localhost:34115/')) return route.continue()
+        errors.push('unexpected external request')
+        return route.abort()
+      })
     await page.goto('http://localhost:34115/')
     await page.locator('button.choose').waitFor()
     if (process.argv[2] === 'login') {
@@ -94,6 +101,61 @@ async function verify() {
       return
     }
     await page.locator('button[title="模型库"]').click()
+    if (process.argv[2] === 'modelscope') {
+      const catalog = '/api/hub/modelscope/api/models'
+      await page.getByText('在线目录', { exact: true }).click()
+      await page.locator('button.repo[title="Demo/Result-GGUF"]').waitFor()
+      const search = page.getByLabel('搜索模型', { exact: true })
+      const failed = page.locator('.error-box')
+      await search.fill('fail')
+      await failed.filter({ hasText: 'ModelScope 返回 HTTP 429' }).waitFor()
+      assert.doesNotMatch(await failed.innerText(), /fixture-secret|无法连接/)
+      await search.fill('offline')
+      await failed.filter({ hasText: '无法连接 ModelScope' }).waitFor()
+      // Replay the stopped legacy gateway and an untrusted remote response.
+      await page.route('**/api/hub/modelscope/api/models?*', async (route) => {
+        const query = new URL(route.request().url()).searchParams.get('search')
+        if (query === 'stopped')
+          return route.fulfill({ status: 503, body: '此功能需要 Studio，请先在运行环境启动 Studio\n' })
+        if (query === 'private')
+          return route.fulfill({ json: { _deferred_error: { status_code: 403, detail: '<html>fixture-secret</html>' } } })
+        return route.continue()
+      })
+      await search.fill('stopped')
+      await failed.filter({ hasText: '此功能需要 Studio，请先在运行环境启动 Studio' }).waitFor()
+      assert.doesNotMatch(await failed.innerText(), /网络|无法连接/)
+      await search.fill('private')
+      await failed.filter({ hasText: 'HTTP 403' }).waitFor()
+      assert.doesNotMatch(await failed.innerText(), /fixture-secret|html/)
+      await search.fill('fixture')
+      await page.locator('button.repo[title="Demo/First"]').waitFor()
+      const more = page.getByRole('button', { name: '加载更多' })
+      await more.click()
+      await page.locator('button.repo[title="Demo/Result-GGUF"]').click()
+      assert.equal(await more.count(), 0)
+      await page.getByText('仓库文件（2）', { exact: true }).click()
+      await page.locator('.file-list').getByText('sub/tiny-Q4_K_M.gguf').waitFor()
+      await page.getByText('Q4_K_M', { exact: true }).waitFor()
+      for (const endpoint of [catalog, catalog + '/Demo/Result-GGUF', '/api/hub/gguf-variants'])
+        assert.ok(requests.has(endpoint), endpoint)
+      await page.keyboard.press('Escape')
+      const switched = await page.evaluate(async (base) => {
+        const res = await fetch(base + '/api/settings/hub/source', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source: 'huggingface' }),
+        })
+        return res.ok
+      }, state.base)
+      assert.ok(switched)
+      await page.getByLabel('刷新目录').click()
+      await page.locator('button.repo[title="HF/Mirror"]').click()
+      await page.getByText('仓库文件（1）', { exact: true }).waitFor()
+      assert.ok(requests.has('/api/hub/proxy/native/api/models/HF/Mirror'))
+      assert.deepEqual(errors, ['502 ' + catalog, '502 ' + catalog, '503 ' + catalog])
+      console.log('Vue → Go → simulated ModelScope: errors, search, paging, detail, GGUF and HF mirror switch passed')
+      return
+    }
     // Delay only GitHub status in the UI. Backend and settings hit the real gateway.
     let release
     const slow = new Promise((resolve) => (release = resolve))

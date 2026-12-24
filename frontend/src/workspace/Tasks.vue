@@ -1,13 +1,14 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, onActivated, ref, watch } from 'vue'
 import { AlarmClock, Clock3, Copy, History, Pause, Pencil, Play, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
-import { api, engine, studioConnected, startStudio, confirmAction, navigate, notify, route } from '../api'
+import { alertError, api, engine, studioConnected, confirmAction, navigate, notify, route } from '../api'
 import { keyOf, type Model } from '../chat/protocol'
 import { useModels } from '../chat/models'
 import { date, duration, esc, lines, useAction, useLoad } from './common'
 import { describeSchedule, frequencies, scheduleDraft, toSchedule, weekdays } from './schedule'
 import Sheet from './Sheet.vue'
 import Blank from './Blank.vue'
+import TaskStudioHint from './TaskStudioHint.vue'
 const root = '/api/scheduled-tasks'
 const stateLabel: Record<string, string> = {
   active: '已启用',
@@ -46,12 +47,49 @@ const today = Date.now()
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 const timezones = Array.from(new Set([zone, 'UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])]))
 const local = computed(() => !engine.value?.config.remote)
-const requiresStudio = computed(() => {
-  const f = form.value
-  return f.tools.length || f.mcpServerIds.length || f.skills.trim() || f.access === 'full' || f.model.startsWith('external::')
-})
+const studioOffline = computed(() => local.value && !engine.value?.ownerLocked && !studioConnected())
 const { busy, perform } = useAction()
 const form = ref(reset())
+const skills = computed(() => {
+  const names = lines(form.value.skills)
+  return form.value.skills.trim() === '*' ? '*' : names.length ? names : null
+})
+type Requirements = { requiresStudio: boolean; studioReason: string; blockedReason?: string }
+const requirements = ref<Requirements>()
+const previewFailed = ref(false)
+const retry = ref(0)
+// Only send dependency fields to the native gateway. A late response must
+// never re-enable the action for a discarded selection or another draft.
+const draft = computed(() => {
+  if (!modal.value || !studioOffline.value) return
+  const { projectId, threadId, model, tools, mcpServerIds, access } = form.value
+  return { projectId, threadId, model, tools, mcpServerIds, access, skills: skills.value }
+})
+watch([draft, retry], async ([value], _, cleanup) => {
+  requirements.value = undefined
+  previewFailed.value = false
+  if (!value) return
+  const controller = new AbortController()
+  cleanup(() => controller.abort())
+  try {
+    const info = await api<Requirements>(root + '/requirements', value, 'POST', undefined, controller.signal)
+    if (!controller.signal.aborted) requirements.value = info
+  } catch {
+    if (!controller.signal.aborted) previewFailed.value = true
+  }
+})
+let resumeEditor = false
+function configureStudio() {
+  resumeEditor = modal.value
+  modal.value = false
+  navigate('runtime')
+}
+onActivated(() => {
+  if (resumeEditor) {
+    resumeEditor = false
+    modal.value = true
+  }
+})
 function reset(t?: any) {
   return {
     title: t?.title || '',
@@ -88,6 +126,13 @@ const { reload, error, loading } = useLoad(async () => {
   next.value = activity.nextRunAt
   if (history.value) await loadHistory()
 }, 10000)
+watch(studioConnected, () => {
+  if (!local.value || route.page !== 'tasks') return
+  // useLoad skips a refresh while polling. Fetch the new policy after any
+  // in-flight response so the editor never keeps an old permission state.
+  if (loading.value) watch(loading, reload, { once: true })
+  else void reload()
+})
 async function loadHistory() {
   const have = new Map<string, any>()
   let cursor = lastOpened.value
@@ -111,7 +156,7 @@ function setFrequency() {
 function modelID(m: Model) {
   return keyOf(m) + (m.quant && !m.provider ? ':' + m.quant : '')
 }
-async function edit(t?: any, duplicate = false) {
+function edit(t?: any, duplicate = false) {
   task.value = duplicate ? '' : t?.id || ''
   form.value = reset(t)
   if (duplicate) {
@@ -120,16 +165,26 @@ async function edit(t?: any, duplicate = false) {
   }
   schedule.value = scheduleDraft(t?.schedule)
   modal.value = true
-  const [p, c, m] = await Promise.all([
-    api('/api/chat/projects'),
-    api('/api/chat/threads'),
-    api('/api/mcp/servers/').catch(() => []),
-    refresh(),
-  ])
-  projects.value = p.projects
-  threads.value = c.threads.filter((t: any) => !t.pairId && !t.archived)
-  connectors.value = m.servers || m
 }
+watch([modal, studioConnected], async ([open], _, cleanup) => {
+  if (!open) return
+  let stale = false
+  cleanup(() => (stale = true))
+  try {
+    const [p, c, m] = await Promise.all([
+      api('/api/chat/projects'),
+      api('/api/chat/threads'),
+      api('/api/mcp/servers/').catch(() => []),
+      refresh(),
+    ])
+    if (stale) return
+    projects.value = p.projects
+    threads.value = c.threads.filter((t: any) => !t.pairId && !t.archived)
+    connectors.value = m.servers || m
+  } catch (err) {
+    if (!stale) alertError(err)
+  }
+})
 function submit() {
   perform(async () => {
     const f = form.value
@@ -137,7 +192,7 @@ function submit() {
       ...f,
       projectId: f.projectId || null,
       threadId: f.threadId || null,
-      skills: f.skills.trim() === '*' ? '*' : lines(f.skills).length ? lines(f.skills) : null,
+      skills: skills.value,
       model: f.model || null,
       reasoningEffort: f.reasoningEffort || null,
       schedule: toSchedule(schedule.value),
@@ -191,9 +246,6 @@ function action(t: any, kind: string) {
         <h1>定时任务</h1>
         <p>按指定时间运行提示词，结果会保存在对话中。{{ local ? '本机任务需保持 BQTrain 运行。错过多次的同一计划恢复后只执行一次。' : '远端任务由远程 Studio 调度。' }}</p>
       </div>
-      <button v-if="local && !studioConnected()" class="secondary" @click="engine?.studioLogin || !engine?.python ? navigate('runtime') : startStudio().then(reload)">
-        {{ engine?.studioLogin || !engine?.python ? '配置 Studio' : '启动 Studio' }}
-      </button>
       <button class="primary" @click="edit()">
         <Plus :size="16" />
         新建任务
@@ -264,7 +316,14 @@ function action(t: any, kind: string) {
             </div>
           </div>
           <p class="failure" v-if="t.blockedReason">{{ t.blockedReason }}</p>
-          <p class="hint" v-else-if="t.requiresStudio">需要 Studio 执行{{ studioConnected() ? '' : '，到期后将等待手动启动 Studio' }}</p>
+          <TaskStudioHint
+            v-else-if="studioOffline && t.requiresStudio && t.lastRun?.status !== 'running' &&
+              (t.status === 'active' || t.lastRun?.status === 'queued')"
+            :reason="t.studioReason"
+            :queued="t.lastRun?.status === 'queued'"
+            :busy="busy"
+            @configure="configureStudio"
+          />
           <p class="muted excerpt">{{ t.prompt }}</p>
           <div class="tools hint">
             <Clock3 :size="14" />
@@ -480,7 +539,6 @@ function action(t: any, kind: string) {
                 </select>
               </label>
             </div>
-            <p class="hint" v-if="local && requiresStudio">工具、技能、连接器和外部模型由 Studio 执行。请手动启动 Studio，完全访问和操作电脑需在线验证权限。</p>
             <p class="failure" v-if="form.access === 'full'">
               完全访问可在无人值守时修改文件或执行命令，仅用于信任的任务。
             </p>
@@ -520,14 +578,29 @@ function action(t: any, kind: string) {
         </details>
       </form>
       <template #footer>
-        <label class="check fill">
-          <input type="checkbox" v-model="form.enabled" />
-          启用任务
-        </label>
-        <button class="secondary" @click="modal = false" :disabled="busy">取消</button>
-        <button class="primary" form="schedule-edit" :disabled="busy || !form.title.trim() || !form.prompt.trim()">
-          保存任务
-        </button>
+        <div class="stack fill">
+          <p class="failure" v-if="requirements?.blockedReason">{{ requirements.blockedReason }}</p>
+          <TaskStudioHint
+            v-else-if="studioOffline && requirements?.requiresStudio"
+            :reason="requirements.studioReason"
+            :busy="busy"
+            @configure="configureStudio"
+          />
+          <div v-else-if="previewFailed" class="tools hint">
+            暂时无法检查此任务的运行要求。
+            <button class="secondary" type="button" @click="retry++">重试</button>
+          </div>
+          <div class="row">
+            <label class="check fill">
+              <input type="checkbox" v-model="form.enabled" />
+              启用任务
+            </label>
+            <button class="secondary" @click="modal = false" :disabled="busy">取消</button>
+            <button class="primary" form="schedule-edit" :disabled="busy || !form.title.trim() || !form.prompt.trim()">
+              保存任务
+            </button>
+          </div>
+        </div>
       </template>
     </Sheet>
   </div>

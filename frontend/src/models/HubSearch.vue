@@ -116,7 +116,7 @@ async function fetchPage(append = false) {
     cursor: cursor.value,
   }
   try {
-    const endpoint = await hubSource()
+    const endpoint = await hubSource(request.signal)
     if (request.signal.aborted) return
     source.value = endpoint
     const result = await searchHub(endpoint, props.kind, opts, request.signal)
@@ -124,12 +124,13 @@ async function fetchPage(append = false) {
     const previous = records.value.length
     const merged = append ? [...records.value, ...result.records] : result.records
     records.value = [...new Map(merged.map((r) => [r.id, r])).values()]
-    more.value = result.more && (!append || !!result.cursor || records.value.length > previous)
+    // A native filtered page can be empty while Link advances past it.
+    const advancing = endpoint.native && endpoint.modelScope && result.page > next
+    more.value = result.more && (!append || advancing || !!result.cursor || records.value.length > previous)
     page.value = result.page
     cursor.value = result.cursor
   } catch (e) {
-    if (!request.signal.aborted)
-      error.value = '无法连接仓库目录，可直接打开仓库 ID 或在设置中切换下载源。' + errorText(e)
+    if (!request.signal.aborted) error.value = '目录查询失败。' + errorText(e)
   } finally {
     clearTimeout(timeout)
     if (controller === request && timedOut) error.value = '请求超时，请重试或切换仓库源。'

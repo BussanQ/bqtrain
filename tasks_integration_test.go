@@ -8,6 +8,9 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -296,9 +299,69 @@ func TestServiceBrowser(t *testing.T) {
 	call(t, a, "/api/chat/threads", "POST", data{"id": "test", "title": "test", "modelType": "base", "createdAt": 1, "settings": data{"maxTokens": 8, "temperature": 0}})
 	base := a.State().Base
 	pid := parse(t, call(t, a, "/api/inference/status", "GET", nil))["pid"]
+	serviceBrowser(t, a, nil)
+	if a.State().PID != 0 || a.State().Base != base || parse(t, call(t, a, "/api/inference/status", "GET", nil))["pid"] != pid {
+		t.Fatal("native model or gateway changed")
+	}
+}
+
+func TestTaskStudioBrowser(t *testing.T) {
+	if os.Getenv("BQ_SERVICE_UI") == "" {
+		t.Skip("requires built frontend and headless browser")
+	}
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	// Use a disposable launcher and loopback policy service, never a real
+	// Python installation, tool, model or notification.
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/auth/login":
+			fmt.Fprint(w, `{"access_token":"fixture","refresh_token":"fixture"}`)
+		case "/api/chat/projects":
+			fmt.Fprint(w, `{"projects":[]}`)
+		case "/api/chat/threads":
+			fmt.Fprint(w, `{"threads":[]}`)
+		case "/api/providers/", "/api/mcp/servers/":
+			fmt.Fprint(w, `[]`)
+		case "/api/scheduled-tasks":
+			fmt.Fprint(w, `{"tasks":[{"id":"remote","title":"external","prompt":"synthetic","status":"active","requiresStudio":true,"model":"external::fixture","schedule":{"kind":"daily","time":"09:00"}}],"computerUseUnavailable":null}`)
+		case "/api/scheduled-tasks/runs":
+			fmt.Fprint(w, `{"runs":[],"activeRuns":0,"now":1}`)
+		default:
+			fmt.Fprint(w, `{}`)
+		}
+	}))
+	defer mock.Close()
+	fixture := filepath.Join(root, "fixture")
+	port := strings.TrimPrefix(mock.URL, "http://127.0.0.1:")
+	if err := os.WriteFile(fixture, []byte("#!/bin/sh\necho BQTRAIN_PORT="+port+"\nexec /bin/sleep 90\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	a := localApp(t, root, studio.Config{Python: fixture, Tools: false})
+	for _, task := range []data{{"title": "native"}, {"title": "external", "model": "external::fixture"},
+		{"title": "blocked", "tools": []string{"web_search"}}, {"title": "paused", "model": "adapter", "enabled": false}} {
+		task["schedule"], task["timezone"] = data{"kind": "hourly", "hours": 24}, "UTC"
+		task["prompt"], task["notify"] = "synthetic", "none"
+		taskPost(t, a, "", task, 201)
+	}
+	remote := remoteApp(t, t.TempDir(), mock.URL, "fixture", "fixture")
+	serviceBrowser(t, a, remote)
+	if runs := parse(t, call(t, a, "/api/scheduled-tasks/runs?since=0", "GET", nil)); runs["activeRuns"] != float64(0) || len(runs["runs"].([]any)) != 0 {
+		t.Fatal("unexpected task execution", runs)
+	}
+}
+
+func serviceBrowser(t *testing.T, a, remote *App) {
+	t.Helper()
+	base := a.State().Base
+	mode := "services"
+	if remote != nil {
+		mode = "task-studio"
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "node", "scripts/smoke_services.cjs")
+	cmd := exec.CommandContext(ctx, "node", "scripts/smoke_services.cjs", mode)
 	in, _ := cmd.StdinPipe()
 	out, _ := cmd.StdoutPipe()
 	var stderr bytes.Buffer
@@ -309,8 +372,14 @@ func TestServiceBrowser(t *testing.T) {
 	scan := bufio.NewScanner(out)
 	for scan.Scan() {
 		var err error
+		current := a
 		switch scan.Text() {
 		case "state":
+		case "remote":
+			if remote == nil {
+				t.Fatal("unexpected remote state request")
+			}
+			current = remote
 		case "start":
 			err = a.StartStudio()
 		case "stop":
@@ -328,16 +397,17 @@ func TestServiceBrowser(t *testing.T) {
 		if err != nil {
 			t.Fatal(err, a.Logs())
 		}
-		if e := json.NewEncoder(in).Encode(a.State()); e != nil {
+		if e := json.NewEncoder(in).Encode(current.State()); e != nil {
 			t.Fatal(e)
 		}
 	}
 	e := cmd.Wait()
-	t.Log(strings.ReplaceAll(stderr.String(), base, "gateway"))
+	log := strings.ReplaceAll(stderr.String(), base, "gateway")
+	if remote != nil {
+		log = strings.ReplaceAll(log, remote.State().Base, "remote-gateway")
+	}
+	t.Log(log)
 	if e != nil {
 		t.Fatal(e)
-	}
-	if a.State().PID != 0 || a.State().Base != base || parse(t, call(t, a, "/api/inference/status", "GET", nil))["pid"] != pid {
-		t.Fatal("native model or gateway changed")
 	}
 }
