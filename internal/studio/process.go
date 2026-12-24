@@ -23,13 +23,14 @@ import (
 var launcher []byte
 
 type Process struct {
-	folderKey []byte
-	PID       int
-	done      chan struct{}
-	once      sync.Once
-	cmd       *exec.Cmd
-	err       error
-	ready     chan string
+	TaskWorker string
+	folderKey  []byte
+	PID        int
+	done       chan struct{}
+	once       sync.Once
+	cmd        *exec.Cmd
+	err        error
+	ready      chan string
 }
 
 var sensitive = regexp.MustCompile("(?i)password|credential|secret|authorization|bearer |(access|refresh|api|hf)[_-]?(key|token)|[?&](token|key)=|sk-[a-zA-Z0-9_-]{12,}|hf_[a-zA-Z0-9]{12,}")
@@ -66,7 +67,8 @@ func Launch(root string, c Config, log func(string)) (*Process, string, error) {
 	}
 	key := make([]byte, 32)
 	rand.Read(key)
-	options, _ := json.Marshal(map[string]any{"folder_key": base64.RawURLEncoding.EncodeToString(key), "port": c.Port, "parent": os.Getpid(), "init": init, "tools": c.Tools})
+	worker := "bq-studio-" + rand.Text()
+	options, _ := json.Marshal(map[string]any{"task_worker": worker, "folder_key": base64.RawURLEncoding.EncodeToString(key), "port": c.Port, "parent": os.Getpid(), "init": init, "tools": c.Tools})
 	stdin := string(options) + "\n"
 	if init {
 		stdin += pass + "\n"
@@ -84,7 +86,7 @@ func Launch(root string, c Config, log func(string)) (*Process, string, error) {
 	if err = cmd.Start(); err != nil {
 		return nil, "", err
 	}
-	p := &Process{folderKey: key, PID: cmd.Process.Pid, cmd: cmd, done: make(chan struct{}), ready: make(chan string, 1)}
+	p := &Process{TaskWorker: worker, folderKey: key, PID: cmd.Process.Pid, cmd: cmd, done: make(chan struct{}), ready: make(chan string, 1)}
 	go func() {
 		scanner := bufio.NewReaderSize(stdout, 65536)
 		sent := false

@@ -64,6 +64,7 @@ var pass = errors.New("Studio route")
 var sent = errors.New("stream handled")
 
 type Service struct {
+	scheduler                    *taskScheduler
 	ctx                          context.Context
 	cancel                       context.CancelFunc
 	root                         string
@@ -148,7 +149,16 @@ func New(parent context.Context, root string, cfg studio.Config, log func(string
 	return s, nil
 }
 
+func (s *Service) ModelState() (int, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.models), s.loading != nil
+}
+
 func (s *Service) Busy() bool {
+	if s.scheduler != nil && s.scheduler.busy.Load() {
+		return true
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.loading != nil || len(s.active) > 0 || s.update["state"] == "running" {
@@ -190,6 +200,9 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 	s.mu.Unlock()
 	defer s.wg.Done()
 	p := strings.TrimPrefix(r.URL.Path, "/api/")
+	if p == "scheduled-tasks" || strings.HasPrefix(p, "scheduled-tasks/") {
+		return s.tasksHTTP(w, r, strings.TrimPrefix(p, "scheduled-tasks"), c)
+	}
 	m := M{}
 	// Preserve the original body when a shared endpoint belongs to Studio.
 	if r.Body != nil && r.Body != http.NoBody && r.Method != "GET" && (strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "hub/") || strings.HasPrefix(p, "chat/") || strings.HasPrefix(p, "settings/") || strings.HasPrefix(p, "llama/") || strings.HasPrefix(p, "picker/") || strings.HasPrefix(p, "models/")) && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") && !strings.HasPrefix(p, "hub/datasets/") {
@@ -224,7 +237,7 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c *studio.Client, pid int) (any, error) {
 	switch p {
 	case "system", "system/live", "system/hardware":
-		if r.Header.Get("X-BQ-Studio") == "1" && p == "system/hardware" {
+		if c != nil && r.Header.Get("X-BQ-Studio") == "1" && p == "system/hardware" {
 			return nil, pass
 		}
 		return s.system(p, pid)

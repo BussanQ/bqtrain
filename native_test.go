@@ -104,7 +104,7 @@ func TestNativeCold(t *testing.T) {
 		"rag/knowledge-bases",
 		"mcp/servers/",
 		"settings/hub",
-		"llama/backend",
+		"llama/backend", "scheduled-tasks", "scheduled-tasks/runs",
 	} {
 		call(t, a, "/api/"+p, "GET", nil)
 	}
@@ -112,7 +112,7 @@ func TestNativeCold(t *testing.T) {
 	if !strings.Contains(call(t, a, "/api/health", "GET", nil), "modelscope") {
 		t.Fatal("ModelScope source lost")
 	}
-	for _, p := range []string{"train/status", "train/diffusion/status", "export/status", "scheduled-tasks/runs", "inference/unknown"} {
+	for _, p := range []string{"train/status", "train/diffusion/status", "export/status", "inference/unknown"} {
 		status, _ := requestLocal(a.State().Base, "/api/"+p, "GET", nil, false)
 		if status != 503 {
 			t.Fatal(p, status)
@@ -221,13 +221,17 @@ func TestNativeLazyStudio(t *testing.T) {
 		t.Skip("requires a Studio installation")
 	}
 	root := t.TempDir()
-	a := localApp(t, root, studio.Config{})
+	a := localApp(t, root, studio.Config{LlamaDir: os.Getenv("BQ_NATIVE_ENGINE")})
 	call(t, a, "/api/chat/threads", "POST", data{"id": "t", "title": "native-history", "modelType": "base", "createdAt": 10000, "updatedAt": 10000})
 	call(t, a, "/api/settings/hugging-face-token", "PUT", data{"token": "hf_synthetic_test_only"})
 	base := a.State().Base
 	var wg sync.WaitGroup
 	for _, p := range []string{"train/status", "export/status", "hub/datasets/local"} {
 		wg.Go(func() {
+			if err := a.StartStudio(); err != nil {
+				t.Error(err)
+				return
+			}
 			status, raw := requestLocal(base, "/api/"+p, "GET", nil, true)
 			if status != 200 {
 				t.Errorf("%s HTTP %d %.200s", p, status, raw)
@@ -255,7 +259,7 @@ func TestNativeLazyStudio(t *testing.T) {
 			"runId":              "warm",
 			"assistantMessageId": "a",
 			"userMessageId":      "u",
-			"requestPayload":     data{"model": file, "messages": []data{{"role": "user", "content": "apple"}}, "max_tokens": 8},
+			"requestPayload":     data{"model": file, "messages": []data{{"role": "user", "content": "apple"}}, "temperature": 0, "max_tokens": 8},
 		})
 		if res := call(t, a, "/api/inference/chat-runs/warm/events?after=1", "POST", data{}); !strings.Contains(res, `"status":"completed"`) || strings.Contains(res, `"seq":1,`) {
 			t.Fatal(res)
@@ -295,6 +299,9 @@ func TestNativeLazyStudio(t *testing.T) {
 		t.Fatal(e)
 	}
 	a = localApp(t, root, studio.Config{})
+	if code, _ := requestLocal(a.State().Base, "/api/scheduled-tasks", "GET", nil, true); code != 401 || !a.State().OwnerLocked {
+		t.Fatal("protected tasks are not locked", code)
+	}
 	if code, raw := requestLocal(a.State().Base, "/api/chat/threads", "GET", nil, false); code != 401 || strings.Contains(raw, "native-history") || a.State().PID != 0 {
 		t.Fatal(code, raw)
 	}
@@ -508,12 +515,12 @@ func TestNativeRemote(t *testing.T) {
 	defer remote.Close()
 	root := t.TempDir()
 	a := remoteApp(t, root, remote.URL, "user", "mock")
-	for _, p := range []string{"inference/status", "hub/local", "system", "train/status", "export/status"} {
+	for _, p := range []string{"inference/status", "hub/local", "system", "train/status", "export/status", "scheduled-tasks", "scheduled-tasks/runs"} {
 		if raw := call(t, a, "/api/"+p, "GET", nil); !strings.Contains(raw, "remote") {
 			t.Fatal(raw)
 		}
 	}
-	if calls.Load() != 5 {
+	if calls.Load() != 7 {
 		t.Fatal(calls.Load())
 	}
 	if _, e := os.Stat(filepath.Join(root, "studio")); !os.IsNotExist(e) {

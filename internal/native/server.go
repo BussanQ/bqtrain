@@ -318,6 +318,9 @@ func (s *Service) load(r *http.Request, id, q string, m M) (any, error) {
 	}
 	v, found := s.find(id, q)
 	if (!found || v.partial || str(m, "engram_precision") != "" && engramPath(v.path, str(m, "engram_precision")) == "") && validRepo(id) {
+		if m["task_local_only"] == true {
+			return nil, errors.New("定时任务仅允许加载已有权重")
+		}
 		token, e := s.auth(r)
 		if e != nil {
 			return nil, e

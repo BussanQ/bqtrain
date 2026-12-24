@@ -14,6 +14,11 @@ export interface Config {
   embedBackend?: string
 }
 export interface Engine {
+  studioStarting?: boolean
+  studioStopping?: boolean
+  ownerLocked?: boolean
+  modelCount?: number
+  modelLoading?: boolean
   studioLogin?: boolean
   passwordRequired?: boolean
   managedLogin?: boolean
@@ -42,6 +47,7 @@ interface Desktop {
   Configure(config: Config): Promise<void>
   Start(): Promise<void>
   StartStudio(): Promise<void>
+  StopStudio(): Promise<void>
   Install(component: 'studio' | 'llama', config: Config): Promise<void>
   Stop(): Promise<void>
   Login(username: string, password: string): Promise<void>
@@ -81,7 +87,7 @@ export async function refreshState() {
 let stateRequest = 0
 export const connected = () => engine.value?.phase === 'running'
 export const studioConnected = () =>
-  connected() && !!(engine.value?.config.remote || (engine.value?.pid && !engine.value.studioLogin))
+  connected() && !!(engine.value?.config.remote || (engine.value?.pid && !engine.value.studioLogin && !engine.value.studioStopping))
 export const route = reactive({ page: 'chat', params: {} as Record<string, string>, key: 0 })
 export function navigate(page: string, params: Record<string, string> = {}) {
   Object.assign(route, { page, params, key: route.key + 1 })
@@ -121,7 +127,10 @@ export async function external(url: string) {
   if (!/^https?:\/\//i.test(url)) throw new Error('仅支持打开 HTTP 或 HTTPS 链接')
   return desktop().External(url)
 }
+export const studioStarting = ref(false)
 export async function startStudio() {
+  if (studioStarting.value || engine.value?.studioStopping) return false
+  studioStarting.value = true
   try {
     await desktop().StartStudio()
     await refreshState()
@@ -130,10 +139,16 @@ export async function startStudio() {
     alertError(error)
     await refreshState()
     return false
+  } finally {
+    studioStarting.value = false
   }
 }
 export async function openStudio(path = '/') {
   try {
+    if (!studioConnected()) {
+      if (engine.value?.studioLogin || !engine.value?.python) return navigate('runtime')
+      if (!(await confirmAction('打开工作台将启动 Python Studio，等待它的定时任务也可能开始。', '启动 Studio？')) || !(await startStudio())) return
+    }
     await desktop().OpenStudio(path)
   } catch (e) {
     alertError(e)
@@ -182,21 +197,10 @@ export async function request(
   signal?: AbortSignal
 ) {
   const h = new Headers(headers)
-  // Explicit visits opt in to Studio services. Passive polling never boots Python.
-  const localPage =
-    ['chat', 'models', 'monitor', 'runtime', 'more'].includes(route.page) ||
-    (route.page === 'settings' && ['', 'general', 'hub', 'inference'].includes(route.params.tab || ''))
-  const studioAction =
-    /^\/api\/(?:rag\/(?!knowledge-bases)|chat\/(?:attachment-originals|research-runs)|providers\/models|characters\/(?!chats\/)|inference\/(?:tools|images|video|audio)|models\/remote-code-scan|hub\/(?:checkpoint-update|sdxl-checkpoint))/.test(
-      path
-    ) ||
-    (path.startsWith('/api/chat/projects') && (body !== undefined || method === 'DELETE'))
-  if (
-    !engine.value?.config.remote &&
-    (!localPage || studioAction) &&
-    !path.startsWith('/api/scheduled-tasks/runs') &&
-    (!path.match(/^\/api\/train\/(diffusion\/)?status/) || ['train', 'runs'].includes(route.page))
-  ) {
+  // Routing hint only for a ready, explicitly selected Studio service.
+  if (studioConnected() && !engine.value?.config.remote &&
+      !['chat', 'models', 'monitor', 'runtime', 'more', 'tasks', 'settings'].includes(route.page) &&
+      !path.startsWith('/api/scheduled-tasks')) {
     h.set('X-BQ-Studio', '1')
   }
   const init: RequestInit = {

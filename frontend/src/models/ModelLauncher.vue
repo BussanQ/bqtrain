@@ -4,6 +4,7 @@ import { CheckCheck, ChevronLeft, Cpu, Info, LoaderCircle, Play, RotateCcw, Save
 import { api, studioConnected, confirmAction, engine, notify } from '../api'
 import { errorText, query, size } from './catalog'
 import { launchBody, readLaunch, memoryQuote, storedPreferences } from './launch'
+import ServicePrompt from '../workspace/ServicePrompt.vue'
 import CatalogDialog from './CatalogDialog.vue'
 import RemoteCode from '../training/RemoteCode.vue'
 import '../training/training.css'
@@ -137,8 +138,11 @@ async function run(label: string, fn: () => Promise<void>) {
     busy.value = ''
   }
 }
+watch(studioConnected, (live) => {
+  if (live && !props.isGGUF) void api<ManagedEngine[]>('/api/engines').then(list => (engines.value = list)).catch(() => {})
+})
 onMounted(async () => {
-  if (studioConnected() || engine.value?.config.studioInference || !props.isGGUF)
+  if (studioConnected())
     void api<ManagedEngine[]>(
       '/api/engines',
       undefined,
@@ -286,7 +290,10 @@ async function cancel() {
 }
 </script>
 <template>
-  <CatalogDialog title="加载模型" :width="740" :locked="lock" @close="emit('close')">
+  <CatalogDialog v-if="!isGGUF && !studioConnected()" title="加载模型" :width="640" @close="emit('close')">
+    <ServicePrompt :title="name" />
+  </CatalogDialog>
+  <CatalogDialog v-else title="加载模型" :width="740" :locked="lock" @close="emit('close')">
     <div v-if="settingWarning" class="note">{{ settingWarning }}</div>
     <div class="row overview">
       <span class="mark"><Cpu :size="18" /></span>

@@ -127,6 +127,9 @@ func TestToolTransport(t *testing.T) {
 		t.Skip("requires a real llama-server")
 	}
 	a, file := toolFixture(t, dir)
+	if err := a.StartStudio(); err != nil {
+		t.Fatal(err)
+	}
 	const path = "/api/inference/"
 	status := func() any { return parse(t, call(t, a, path+"status", "GET", nil))["pid"] }
 	pid := status()
@@ -139,6 +142,9 @@ func TestToolTransport(t *testing.T) {
 
 func TestNativeTools(t *testing.T) {
 	a, file := toolFixture(t, "")
+	if err := a.StartStudio(); err != nil {
+		t.Fatal(err)
+	}
 	req := data{"model": file, "messages": []data{{"role": "user", "content": "test-query"}}, "stream": true, "thread_id": "thread", "session_id": "thread", "enable_tools": true, "enabled_tools": []string{"web_search"}, "permission_mode": "auto", "sandbox_level": "high", "max_tool_calls_per_message": 3, "tool_call_timeout": 10}
 	const base = "/api/inference/"
 	call(t, a, "/api/chat/threads", "POST", data{"id": "thread", "title": "test", "modelType": "base", "createdAt": 1})
@@ -183,6 +189,9 @@ func TestToolBrowser(t *testing.T) {
 	}
 	a, _ := toolFixture(t, "")
 	call(t, a, "/api/chat/settings", "PUT", data{"inferenceParams": data{"toolsEnabled": true, "codeToolsEnabled": true, "permissionMode": "ask", "maxTokens": 128}})
+	if err := a.StartStudio(); err != nil {
+		t.Fatal(err)
+	}
 	browserFixture(t, a, "tools")
 }
 

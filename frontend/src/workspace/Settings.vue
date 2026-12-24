@@ -15,7 +15,8 @@ import {
   ServerCog,
   Users,
 } from 'lucide-vue-next'
-import { alertError, engine, navigate, openStudio, route, saveText } from '../api'
+import { studioConnected, alertError, engine, navigate, openStudio, route, saveText } from '../api'
+import ServicePrompt from './ServicePrompt.vue'
 import Sheet from './Sheet.vue'
 import { prefs } from '../preferences'
 import { pages } from '../navigation'
@@ -87,7 +88,8 @@ const mac = computed(() => engine.value?.platform === 'darwin')
         </button>
       </nav>
       <div class="section">
-        <component :is="selected.view" v-if="selected.view" :key="selected.id" />
+        <ServicePrompt v-if="!studioConnected() && selected.view && (engine?.ownerLocked || !['hub', 'inference'].includes(selected.id))" :title="selected.name" />
+        <component :is="selected.view" v-else-if="selected.view" :key="selected.id" />
         <div v-else class="stack">
           <section class="panel stack">
             <h2>外观</h2>
@@ -163,7 +165,7 @@ const mac = computed(() => engine.value?.platform === 'darwin')
               <span class="badge">0.1.0</span>
             </div>
             <p class="hint">
-              桌面端使用 Go、Wails 和 Vue。模型、数据和计算由当前连接的 Unsloth Studio 运行时提供。
+              桌面端使用 Go、Wails 和 Vue。本机 Go 网关负责 GGUF、监控和定时任务。训练等功能需要单独启动 Studio。
             </p>
             <div class="tools">
               <button @click="navigate('runtime')" class="secondary">管理运行环境</button>

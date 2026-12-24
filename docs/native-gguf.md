@@ -22,12 +22,12 @@
 
 ### 数据与执行边界
 
-- 本地启动创建带随机会话路径的回环 Go 网关。默认模式下，状态、聊天列表、模型库、GGUF 操作和监控由 Go 响应。未识别的请求、无匹配的取消请求和被动状态探测不会启动 Studio。训练等页面通过内部请求头或明确的 Studio 操作触发首次启动。该请求头不会转发给上游。进程属于当前应用时由应用回收。
+- 本地启动创建带随机会话路径的回环 Go 网关。默认模式下，状态、聊天列表、模型库、GGUF 操作和监控由 Go 响应。未识别的请求、无匹配的取消请求和被动状态探测不会启动 Studio。训练等页面等待用户明确点击启动，Studio 就绪后才挂载。内部请求头只对已连接的服务起路由提示作用。进程属于当前应用时由应用回收。
 - 现有本机工作区使用 `studio/studio.db`、`studio/auth/auth.db` 和已有设置键。Go 读写聊天记录、扫描目录、加载偏好和 HF 凭据。只创建过令牌的新工作区仍能初始化 Studio。已有账户缺少托管密钥时需要手工登录，成员会话由 Studio 处理。远程连接沿用原身份验证与流式转发，不初始化本机聊天库。
 - 本地 Hugging Face 请求由 Go 发出，遵循工作区模型源和缓存设置。自定义端点可收到所配置的凭据，跨主机重定向去掉授权头。按仓库提交锁定下载，校验路径、分片集合、长度、文件头和可用的 LFS SHA-256 或 Git blob ID。无摘要的镜像只能校验长度和文件头。复用旧 `blobs/*.incomplete` 时复制到私有临时文件并校验完整摘要。取消时保留 `.bq-part`，重试相同版本会续传。先发布配套文件和后续分片，最后发布主分片及 refs。
 - 模型删除重新扫描并校对物理副本。删除前检查加载、下载和依赖，不递归删目录。HF 符号链接只移除快照入口，共用 blob 保留，因此实际释放空间可能比权重大小小。Ollama 只读。移除扫描目录不删除原始文件。
 - 安装优先采用 GitHub 官方 release 的平台文件与摘要。匿名 API 限流时读取同一仓库的发布页及官方附件摘要。临时解包后验证可执行文件，升级在独立版本目录发布，最后切换 `llama-active`。旧版本保留，需重新加载模型才更换在用进程。明确选定的外部目录不自动覆盖。
-- Studio 专属能力仍可从运行环境启动，或启用「使用 Studio 推理与模型库」后重启。该模式是显式选择，会在访问 Studio 页面或接口时启动 Python。外部客户端使用的固定端口、API 密钥、模型别名和自动切换仍由 Studio 提供。桌面 GGUF 工具调用自动按需连接 Studio，无需启用该模式。原生子进程使用临时端口和独立密钥。
+- Studio 专属能力需手动启动。兼容模式仅在 Studio 运行时生效，已有原生模型继续由 Go 管理。外部客户端使用的固定端口、API 密钥、模型别名和自动切换仍由 Studio 提供。桌面 GGUF 工具调用经用户确认启动 Studio，无需启用该模式。原生子进程使用临时端口和独立密钥。
 
 ### 逐项证据
 
@@ -41,7 +41,7 @@
 | 6. 参数 | `TestArguments` 核对上下文、并发、KV、batch、ubatch、GPU、MoE、推测解码、模板、附加参数并拒绝改写服务边界。`TestNativeEngine` 经 API 保存并应用 512 上下文，切换 CPU 后重新加载。 | 部分参数通过命令行断言验证。内存估算为近似值，模板预检为基础语法检查，实际支持以加载结果为准。 |
 | 7. 对话 | `TestNativeEngine` 验证流式和非流式、计数、用量、历史及真实异步取消。`TestCancelStream` 验证上游收到中断。`TestNativeLazyStudio` 验证 after 重放、跨后端历史和令牌共用。`TestCrashRecovery` 只把未结束的原生回复标记为中断，保留最近落盘内容。 | 真实推理和 SQLite，连接中断另有模拟上游。事件缓存在进程内保留 15 分钟，重启恢复已存文本，不能继续原进程的采样。 |
 | 8. 监控 | `TestNativeBrowser` 在监控页找到真实 llama-server。`TestNativeEngine` 核验 system/live 的进程数据。 | CPU、系统内存、交换区、磁盘、网络、PID、RSS 等由 Go 采样。Apple 统一内存按系统数据展示，无独立 GPU 占用和温度传感器实测。 |
-| 9. 训练与远端 | `TestNativeLazyStudio` 并发请求 train/status、export/status、hub/datasets/local，只启动一个真实 Studio，读取 idle、空导出与数据集列表。第二个 App 通过远程连接登录该隔离服务，读取历史、训练、导出状态和日志，断开后原服务仍可访问。`TestNativeRemote` 验证授权转发和本地零写入。 | 真实本机 Studio、真实回环远程连接及模拟远端。无真实 LoRA、QLoRA 训练或第三方上传，未实测公网 TLS 部署。 |
+| 9. 训练与远端 | `TestNativeLazyStudio` 并发显式启动，只启动一个真实 Studio，随后请求 train/status、export/status、hub/datasets/local，读取 idle、空导出与数据集列表。第二个 App 通过远程连接登录该隔离服务，读取历史、训练、导出状态和日志，断开后原服务仍可访问。`TestNativeRemote` 验证授权转发和本地零写入。 | 真实本机 Studio、真实回环远程连接及模拟远端。无真实 LoRA、QLoRA 训练或第三方上传，未实测公网 TLS 部署。 |
 | 10. 转换与导出 | 继续使用原 Studio 合并和导出请求及其 Python 工具链，向自管 Studio 提供 llama.cpp 目录。`TestGGUFWorkflow` 使用现有 Python 转换器生成四层 F16，再用安装包的 llama-quantize 生成 Q8_0，两次实际推理各收到 11 个 SSE 数据帧及结束标记。 | 实测 Python 转换、原生量化与加载。导出接口只读状态和日志、前端请求契约通过，未跑完整训练检查点合并或发布。 |
 | 桌面全链路 | `TestNativeBrowser` 打开 Vite 生产构建，在 Chromium 选择在线模型、下载、从本地库开始对话、发送消息，显示 8 tokens 并进入进程监控。请求错误与页面错误均为空。 | 真 Vue、Go 应用和网关、SQLite、官方 b13683 子进程和合成模型。Wails 窗口调用与 Hub 服务模拟。未实点签名版 WebKit 窗口。 |
 
@@ -58,7 +58,7 @@
 | 数值参数 | `TestNumericArguments` 从 JSON 构造参数，断言 1234567、1048576、2147483647 保持十进制，支持 `--seed -1`、负线程默认值、负优先级和有符号 LoRA 比例。拒绝类型错误、越界、小数种子、非有限值、错误 GPU 列表、换行和越权标志。 | 命令行断言与 b13683 帮助核对，`--seed -1` 另有真实加载与推理。未加载真实 LoRA 或多 GPU。 |
 | GGUF 工具 | `TestToolBrowser` 从 Vue 发消息，真实网关与 Studio 完成逐次确认、允许一次、回传、最终回答、取消等待审批、再次发起并拒绝，以及刷新后重开历史。`TestNativeTools` 核对 tool_start、tool_end、配对 ID、回传内容、非流式搜索的最终 JSON、SQLite 历史、上游 HTTP 500 失败后重试。`TestToolBoundary` 与 `TestToolHistory` 检查越权拒绝、精确参数文本及引用。 | 工具选择和多轮回复由隔离 OpenAI 模型替身驱动，只有收到匹配的 tool_call_id 和模拟工具结果才给出最终答案。Studio 使用真实认证、策略、审批及工具循环，仅在测试子进程中替换最终执行器。`TestToolTransport` 另用真实 Studio 回调真实官方 llama-server，验证携带工具请求后返回 SSE 且驻留 PID 不变。随机小模型未验证自主选工具的能力。 |
 
-桌面协议按 `chat/protocol.ts`、`chat/events.ts`、`chat/Timeline.vue` 以及本机 Studio 的 `routes/inference.py`、`core/inference/studio_tool_loop.py` 核对。仅开启工具的本机 GGUF 请求使用按需桥接。Go 让 Studio 的自定义 OpenAI 传输回调已加载的本机子进程，只使用内部生成的地址、别名和加密传送的子进程密钥，不注册提供商，不切换推理设置，不重载模型。Go 保存可重放事件、工具参数和结果，取消只针对该次请求。普通聊天、下载和监控不需要 Python。已有账户缺失托管密钥时，仍需先验证身份才能打开受保护数据。
+桌面协议按 `chat/protocol.ts`、`chat/events.ts`、`chat/Timeline.vue` 以及本机 Studio 的 `routes/inference.py`、`core/inference/studio_tool_loop.py` 核对。仅开启工具的本机 GGUF 请求使用已启动的 Studio 桥接。Go 让 Studio 的自定义 OpenAI 传输回调已加载的本机子进程，只使用内部生成的地址、别名和加密传送的子进程密钥，不注册提供商，不切换推理设置，不重载模型。Go 保存可重放事件、工具参数和结果，取消只针对该次请求。普通聊天、下载和监控不需要 Python。已有账户缺失托管密钥时，仍需先验证身份才能打开受保护数据。
 
 工具范围为 `web_search`、`python`、`terminal`、`edit_file`、`search_knowledge_base` 和选定的 MCP 服务。沿用运行环境总开关、逐次询问或高风险询问、high 沙箱、线程与项目范围、附件、调用上限及超时。审批通过 Studio 解析本次许可，不允许升级为无限制访问。需要审批时使用 SSE，非流式自动模式仅支持网页和知识库检索，仍经工具循环再汇总为 JSON。Studio 不可用时报告失败，普通 GGUF 聊天仍可用。测试未执行模型生成的代码、宿主命令、真实联网检索、文件编辑或外部 MCP 调用，未验证所有工具沙箱与实际知识库组合。
 
@@ -96,3 +96,17 @@ go test -race -count=1 -v . ./internal/native ./internal/studio ./internal/gatew
 ### 未证明的相同行为
 
 当前证据覆盖上述桌面主流程，无法保证所有旧版场景完全一致。完整工具代理、Xet、ModelScope、特殊媒体、管理 API 与部分复杂模型依赖 Studio。原生附加参数使用允许列表，缺少一部分 Studio 支持的参数。多 GPU、真实大模型、特殊量化与多模态组合、Windows 和 Linux 包未实机验证。混用两个推理后端时各自持有进程与内存，跨后端切换和极端资源压力尚未完整验证。升级保留原文件，未提供自动清理旧版本的入口。
+
+### 9a04186 之后的本机服务与定时任务
+
+基线为 Studio 2026.12.15 的 `routes/scheduled_tasks.py`、`storage/{scheduled_tasks_db,studio_db}.py`、`core/scheduled_tasks/{schedule,scheduler}.py` 与 `main.py`。使用边界、时区与逾期规则见[本机定时任务](workspace.md#本机定时任务)。
+
+| 接口或行为 | 本机受管工作区 |
+|---|---|
+| `/api/scheduled-tasks` | GET 列表和操作电脑策略，POST 新建返回 201。列表增加 `requiresStudio` 和适用时的 `blockedReason`。最多 100 项。 |
+| `/{id}`、`/{id}/run` | GET 详情、PATCH 更新或启停、DELETE 返回 204。手动 POST 返回 202，同一任务已有未完成执行则 409。 |
+| `/runs?since=` | 保留毫秒游标、运行数、下次调度、每页至多 200 项、通知设置及结果对话。 |
+| 数据和抢占 | 在当前所有者的 `studio/studio.db` 就地补列，保留旧任务 ID、运行记录和会话。SQLite 写事务同时认领并推进计划，忙时等待。应用自管的 Python 子进程只接收 Go 指定给它的所有者任务，其他用户仍走原调度。未修改已安装的 Python 包和远端服务。不要用独立 Studio 进程同时打开同一数据目录。 |
+| 执行边界 | 普通任务由 Go 调用本地 llama-server，传入用户参数和文字上下文，将结果、用量和归档状态写入聊天库。复杂上下文和工具交回原 Studio 执行器。工具禁用、权限验证和依赖未就绪有单独提示，调度器不启动 Python。 |
+
+`TestLocalAlwaysOn` 和 `TestScheduledNativeEngine` 隔离 Python 发现路径，使用临时工作区与合成 GGUF。`TestTaskCalendar`、`TestTaskLifecycle`、`TestTaskLegacyAndConcurrency`、`TestTaskTimerRestart` 检查时区、运行记录、旧表升级、并发认领与重启。`TestScheduledStudioHandoff` 在隔离的真实 Studio 中替换生成步骤，验证移交及落库，不调用外部工具。`TestServiceBrowser` 通过 Chromium 操作生产构建，使用真实网关和进程，桌面桥与原生确认框为替身。未触发用户任务或真实系统通知，未实测公网服务、所有模型模板、实际睡眠唤醒或不同版本的 Studio 内部接口。

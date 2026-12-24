@@ -31,6 +31,7 @@ import {
   route,
   saveText,
   startStudio,
+  studioStarting,
   type Config,
 } from '../api'
 
@@ -98,6 +99,17 @@ onMounted(start)
 onActivated(start)
 onUnmounted(stop)
 onDeactivated(stop)
+async function stopStudio() {
+  busy.value = true
+  try {
+    await desktop().StopStudio()
+  } catch (e) {
+    alertError(e)
+  } finally {
+    busy.value = false
+    await refreshState()
+  }
+}
 async function perform(action: 'start' | 'stop' | 'install' | 'llama' | 'save' | 'login') {
   if (busy.value) return
   busy.value = true
@@ -140,7 +152,7 @@ async function perform(action: 'start' | 'stop' | 'install' | 'llama' | 'save' |
             ? '将取消本次组件安装并移除未完成的下载。'
             : engine.value?.config.remote
               ? '将断开当前远程连接。'
-              : '本次操作将停止本地服务，中断未完成的训练、推理与下载。',
+              : '应用新配置将重启本地服务，中断未完成的训练、推理、下载及定时任务。',
           phase.value === 'installing' ? '取消安装？' : '停止当前服务？'
         ))
       )
@@ -174,7 +186,7 @@ async function browse() {
     <div class="page-head">
       <div>
         <h1>运行环境</h1>
-        <p class="muted">本地 GGUF 可独立运行，训练和其他 Studio 功能按需启动 Python 服务。</p>
+        <p class="muted">本机网关随应用启动，本地 GGUF 可独立运行。训练等功能需单独启动 Python Studio。</p>
       </div>
       <button class="secondary" @click="desktop().OpenHome()">
         <FolderOpen :size="16" />
@@ -190,26 +202,18 @@ async function browse() {
         </div>
         <div class="grow">
           <h2>
-            {{ engine.config.remote ? '远程 Studio' : engine.pid ? '本地运行时与 Studio' : '本地运行时' }} ·
+            {{ engine.config.remote ? '远程 Studio' : '本机 Go 网关' }} ·
             {{ desc }}
           </h2>
           <div class="row detail">
-            <span class="truncate">{{ engine.origin || engine.home }}</span>
-            <span v-if="engine.pid">PID {{ engine.pid }}</span>
+            <span class="truncate">{{ engine.config.remote ? engine.origin : engine.home }}</span>
           </div>
         </div>
-        <button
-          v-if="running && !engine.config.remote && !engine.pid && engine.python"
-          class="secondary"
-          @click="startStudio"
-        >
-          启动 Studio
-        </button>
         <button v-if="running && route.page === 'runtime'" @click="navigate('chat')">
           进入对话
           <ChevronRight :size="15" />
         </button>
-        <button class="secondary" v-if="active" :disabled="busy" @click="perform('stop')">
+        <button class="secondary" v-if="active && (engine.config.remote || phase === 'installing')" :disabled="busy" @click="perform('stop')">
           <Square :size="14" />
           {{ phase === 'installing' ? '取消安装' : engine.config.remote ? '断开' : '停止' }}
         </button>
@@ -218,6 +222,24 @@ async function browse() {
           {{ remote ? '连接' : '启动服务' }}
         </button>
       </div>
+      <template v-if="running && !engine.config.remote">
+        <div class="between service">
+          <div>
+            <h2>llama-server · {{ engine.modelLoading ? '加载中' : engine.modelCount ? '运行中' : '未加载模型' }}</h2>
+            <p>{{ engine.modelCount || 0 }} 个原生模型驻留，加载时启动，卸载时停止。</p>
+          </div>
+          <button class="secondary" @click="navigate('models')">管理模型</button>
+        </div>
+        <div class="between service">
+          <div>
+            <h2>Python Studio · {{ engine.studioStopping ? '停止中' : engine.studioStarting || studioStarting ? '启动中' : engine.studioLogin ? '等待登录' : engine.pid ? '运行中' : engine.python ? '已停止' : '未检测到解释器' }}</h2>
+            <p v-if="engine.pid">PID {{ engine.pid }} · {{ engine.origin }}</p>
+            <p v-else>启动后可训练、导出和使用工具，等待 Studio 的任务也可能开始。</p>
+          </div>
+          <button v-if="engine.pid" class="secondary" :disabled="busy || engine.studioStopping" @click="stopStudio">停止 Studio</button>
+          <button v-else-if="engine.python" class="secondary" :disabled="busy || studioStarting || engine.studioStarting" @click="startStudio">启动 Studio</button>
+        </div>
+      </template>
       <p class="warn" v-if="engine.error">{{ engine.error }}</p>
       <div v-if="phase === 'login' || engine.studioLogin" class="login">
         <p class="muted">{{ engine.studioLogin ? '登录后可使用 Studio 功能。已有的本地 GGUF 会话可继续使用。' : '使用该 Studio 的账号登录。远程密码仅用于本次连接。' }}</p>
@@ -290,7 +312,7 @@ async function browse() {
         </div>
         <label class="check">
           <input v-model="draft.tools" type="checkbox" />
-          允许在对话中按需开启工具调用（自动连接本地 Studio）
+          允许在对话中使用工具（需启动 Studio）
         </label>
         <div>
           <label class="check">
@@ -303,7 +325,7 @@ async function browse() {
           <summary>模型缓存、嵌入后端与 llama.cpp 路径</summary>
           <label class="check">
             <input type="checkbox" v-model="draft.studioInference" />
-            使用 Studio 推理与模型库（需要 Python，支持 Xet 和专用模型）
+            Studio 运行时使用其推理与模型库（支持 Xet 和专用模型）
           </label>
           <div class="stack" style="margin-top: 14px">
             <label v-if="!draft.shareHub">
@@ -426,10 +448,11 @@ async function browse() {
         <p>使用已配置登录密码的 Studio 服务根地址。远程连接要求 HTTPS，本机也可使用 HTTP。</p>
       </label>
       <div class="between">
-        <label class="check">
+        <label v-if="remote" class="check">
           <input type="checkbox" v-model="draft.autoStart" />
-          启动 BQTrain 时自动连接
+          启动 BQTrain 时自动连接远程 Studio
         </label>
+        <span v-else class="hint">本机 Go 网关随应用启动，Studio 手动启动。</span>
         <div class="row">
           <button v-if="!active" class="secondary" :disabled="!changed || busy" @click="perform('save')">
             保存配置
@@ -463,6 +486,7 @@ async function browse() {
   </div>
 </template>
 <style scoped>
+.service { margin-top: 16px; padding-top: 14px; border-top: 1px solid var(--line); }
 .runtime {
   max-width: 960px;
 }

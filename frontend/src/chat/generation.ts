@@ -1,4 +1,4 @@
-import { api, stream, notify, request as sendRequest } from '../api'
+import { studioConnected, confirmAction, startStudio, api, stream, notify, request as sendRequest } from '../api'
 import { acceptEvent, appendReport, settleMessage, type Cursor } from './events'
 import { searchBody, asContext, type Reference } from './retrieval'
 import { isMediaTurn, humanError, isTerminal, newID, completionRequest, researchRequest, textOf } from './protocol'
@@ -323,6 +323,10 @@ export async function runTurn(
       job.phase = '准备生成'
     }
     const request = completionRequest(thread, turns, model, settings, job.id, instructions)
+    if (request.enable_tools && !studioConnected()) {
+      if (!(await confirmAction('本次对话启用了工具。启动 Python Studio 后将沿用原有沙盒和审批设置，等待 Studio 的定时任务也可能开始。', '启动 Studio 使用工具？')) ||
+          !(await startStudio())) throw new Error('工具需要 Studio。可在运行环境启动，或关闭工具后重试。')
+    }
     if (!isMediaTurn(user)) {
       let run: Generation | undefined
       try {

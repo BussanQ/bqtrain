@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Pencil, Plus, Settings2, Trash2 } from 'lucide-vue-next'
-import { api, studioConnected, confirmAction, navigate, notify, engine, startStudio } from '../api'
+import { api, studioConnected, confirmAction, navigate, notify, startStudio } from '../api'
 
 import { settingsBase, useSettings } from './settings'
 import SettingsHead from './SettingsHead.vue'
 import Sheet from './Sheet.vue'
 const nativeOnly = computed(
-  () => !studioConnected() && !engine.value?.config.studioInference
+  () => !studioConnected()
 )
 const {
   state: s,

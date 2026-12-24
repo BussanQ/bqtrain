@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Bell, CheckCircle2, CircleAlert, Clock3, X } from 'lucide-vue-next'
-import { api, studioConnected, engine, navigate, notify, route } from '../api'
+import { api, connected, engine, navigate, notify, route } from '../api'
 import { ActivityCursor, type ActivityPage, type TaskResult } from './activity'
 import { date } from './common'
 
@@ -45,7 +45,7 @@ watch(
   () => (open.value = false)
 )
 watch(
-  () => (studioConnected() ? engine.value?.base : undefined),
+  () => (connected() && !engine.value?.ownerLocked ? engine.value?.base : undefined),
   (base, _, clean) => {
     clearTimeout(timer)
     results.value = []

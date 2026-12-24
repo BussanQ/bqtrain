@@ -74,6 +74,7 @@ func TestShutdownWarning(t *testing.T) {
 		{"idle", probeResults{"/api/train/status": `{"is_training_running":false,"start_request_state":"accepted"}`, "/api/export/status": `{"run":{"phase":"success"}}`, "/api/inference/video/queue": `{"jobs":[{"status":"completed"},{"status":"failed"}]}`, "/api/inference/active-generations": `{"count":0,"active":[]}`}, ""},
 		{"pending", probeResults{"/api/train/status": `{"start_request_state":"pending"}`}, "语言模型训练"},
 		{"training", probeResults{"/api/train/status": `{"is_training_running":true}`}, "检查保存进度"},
+		{"task", probeResults{"/api/scheduled-tasks/runs": `{"activeRuns":1}`}, "定时任务"},
 		{"media and export", probeResults{"/api/train/diffusion/status": `{"active":true}`, "/api/export/status": `{"run":{"phase":"loading"}}`}, "媒体训练、模型导出"},
 		{"export", probeResults{"/api/export/status": `{"is_export_active":true}`}, "模型导出"},
 		{"chat and media", probeResults{"/api/inference/active-generations": `{"count":1,"active":[{}]}`, "/api/inference/video/queue": `{"jobs":[{"status":"queued"}]}`, "/api/inference/video/restyle/progress": `{"pending":true}`}, "推理、视频生成、视频风格转换"},

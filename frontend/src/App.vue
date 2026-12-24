@@ -24,6 +24,7 @@ import {
   api,
   alertError,
   connected,
+  studioConnected,
   dismiss,
   engine,
   navigate,
@@ -35,11 +36,22 @@ import {
 } from './api'
 import { live, prefs, refreshLive } from './preferences'
 import { groups, pages, extra, targets, views } from './navigation'
+import ServicePrompt from './workspace/ServicePrompt.vue'
 import Activity from './workspace/Activity.vue'
 
 const error = ref('')
 const loading = computed(() => !error.value && (!engine.value || engine.value.phase === 'starting'))
 const current = computed(() => pages.find((p) => p.id === route.page) || pages[0])
+const needsService = computed(() => {
+  if (current.value.id === 'runtime') return false
+  if (!connected()) return true
+  if (studioConnected()) return false
+  if (engine.value?.ownerLocked && !['monitor', 'settings', 'more'].includes(current.value.id)) return true
+  return !['chat', 'models', 'monitor', 'settings', 'runtime', 'more', 'tasks'].includes(current.value.id)
+})
+// Never carry a member's cached view into an owner session (or vice versa).
+const sessionKey = computed(() => [engine.value?.base, engine.value?.ownerLocked,
+  studioConnected() && !engine.value?.managedLogin ? engine.value?.pid : 0].join(':'))
 const advancedPage = computed(() => {
   if (route.page === 'media') {
     if (route.params.type === 'audio') return '/audio'
@@ -76,7 +88,7 @@ const phaseNames = {
   login: '等待登录',
 }
 const status = computed(() => (engine.value ? phaseNames[engine.value.phase] : '准备中'))
-const systemName = computed(() => (engine.value?.config.remote ? '远程 Studio' : '本地运行时'))
+const systemName = computed(() => (engine.value?.config.remote ? '远程 Studio' : '本机 Go 网关'))
 const backend = computed(() => String(live.hw?.device_backend || live.system?.device_backend || '').toUpperCase())
 const links = computed(() => {
   const q = term.value.trim().toLowerCase()
@@ -119,11 +131,11 @@ async function showPalette() {
   selected.value = 0
   await nextTick()
   search.value?.focus()
-  const base = engine.value?.base
-  if (connected())
+  const key = sessionKey.value
+  if (connected() && !engine.value?.ownerLocked)
     try {
       const items = (await api('/api/chat/threads')).threads ?? []
-      if (base === engine.value?.base) threads.value = items
+      if (key === sessionKey.value) threads.value = items
     } catch {}
 }
 function closeMenu() {
@@ -208,11 +220,11 @@ watch(
   { immediate: true, flush: 'sync' }
 )
 watch(
-  () => engine.value?.base,
-  (base) => {
+  sessionKey,
+  () => {
     Object.assign(live, { system: null, training: null, hw: null, failed: false })
     threads.value = []
-    if (base) refreshLive(true)
+    if (engine.value?.base) refreshLive(true)
   }
 )
 let timer = 0,
@@ -346,7 +358,7 @@ onUnmounted(() => {
           </span>
         </button>
         <div class="divider" v-if="connected()"></div>
-        <Activity v-if="connected()" />
+        <Activity v-if="connected()" :key="sessionKey" />
         <button
           class="icon"
           title="在独立窗口打开此功能的 Studio 网页版"
@@ -371,16 +383,16 @@ onUnmounted(() => {
           <h2>正在启动 BQTrain</h2>
           <p class="row">
             <Loader2 :size="15" class="spin" />
-            正在启动本地网关
+            {{ engine?.config.remote ? '正在连接远程 Studio' : '正在启动本机 Go 网关' }}
           </p>
           <button @click="navigate('runtime')">
             查看启动日志
             <ArrowUpRight :size="14" />
           </button>
         </div>
-        <component v-else-if="!connected()" :is="views.runtime" />
-        <KeepAlive v-else :key="engine?.base" :max="pages.length">
-          <component :is="views[current.id]" :key="current.id" />
+        <KeepAlive v-else :key="sessionKey" :max="pages.length + 1">
+          <ServicePrompt v-if="needsService" :title="current.title" />
+          <component v-else :is="views[current.id]" :key="current.id" />
         </KeepAlive>
       </section>
     </main>

@@ -6,7 +6,7 @@ const fs = require('node:fs')
 const http = require('node:http')
 const path = require('node:path')
 const state = JSON.parse(fs.readFileSync(0, 'utf8'))
-const dist = path.resolve('frontend/dist')
+const dist = path.resolve(process.env.BQ_SERVICE_UI || 'frontend/dist')
 const server = http.createServer((req, res) => {
   const file = path.join(dist, req.url === '/' ? 'index.html' : req.url)
   if (!file.startsWith(dist + path.sep) || !fs.existsSync(file) || !fs.statSync(file).isFile()) {

@@ -69,7 +69,7 @@ func Load(root string) (Config, error) {
 // A previously selected interpreter can be moved or removed. It is only
 // required on a Studio launch, never for opening an existing GGUF workspace.
 func (c Config) ValidateRuntime() error {
-	if !c.StudioInference && c.Remote == "" && filepath.IsAbs(c.Python) {
+	if c.Remote == "" && filepath.IsAbs(c.Python) {
 		c.Python = ""
 	}
 	return c.Validate()

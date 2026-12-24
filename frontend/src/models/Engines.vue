@@ -107,7 +107,7 @@ const options = computed(() => backend.value?.options.filter((v) => v.applies_to
 const selected = computed(() => options.value.find((v) => v.backend === choice.value))
 const changing = computed(() => llama.value?.job.state === 'running' || llamaBusy.value)
 const checkingBackend = computed(
-  () => changing.value || (checkingRelease.value && (!!engine.value?.config.remote || !!engine.value?.config.studioInference))
+  () => changing.value || (checkingRelease.value && (!!engine.value?.config.remote || studioConnected() && !!engine.value?.config.studioInference))
 )
 const ops = {
   install: '安装',
@@ -186,7 +186,7 @@ async function releaseNotes() {
   }
 }
 async function applyLlama(switching = false) {
-  const native = !engine.value?.config.remote && !engine.value?.config.studioInference
+  const native = !engine.value?.config.remote && !(studioConnected() && engine.value?.config.studioInference)
   const question = switching
     ? '切换到 ' + choice.value + ' 后端？' + (native ? ' 重新加载模型后生效。' : '')
     : native
@@ -266,7 +266,7 @@ async function perform(en: Managed, op: keyof typeof ops) {
 onMounted(() => {
   void check(false)
   void readSettings()
-  if (studioConnected() || engine.value?.config.studioInference) void readEngines()
+  if (studioConnected()) void readEngines()
 })
 onBeforeUnmount(() => {
   stopped = true

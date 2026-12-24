@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { AlarmClock, Clock3, Copy, History, Pause, Pencil, Play, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
-import { api, confirmAction, navigate, notify, route } from '../api'
+import { api, engine, studioConnected, startStudio, confirmAction, navigate, notify, route } from '../api'
 import { keyOf, type Model } from '../chat/protocol'
 import { useModels } from '../chat/models'
 import { date, duration, esc, lines, useAction, useLoad } from './common'
@@ -45,6 +45,11 @@ const schedule = ref(scheduleDraft())
 const today = Date.now()
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 const timezones = Array.from(new Set([zone, 'UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])]))
+const local = computed(() => !engine.value?.config.remote)
+const requiresStudio = computed(() => {
+  const f = form.value
+  return f.tools.length || f.mcpServerIds.length || f.skills.trim() || f.access === 'full' || f.model.startsWith('external::')
+})
 const { busy, perform } = useAction()
 const form = ref(reset())
 function reset(t?: any) {
@@ -139,7 +144,7 @@ function submit() {
     }
     if (
       f.enabled &&
-      (f.tools.length || f.mcpServerIds.length || f.access === 'full' || f.model.startsWith('external::')) &&
+      (f.tools.length || f.mcpServerIds.length || f.skills.trim() || f.access === 'full' || f.model.startsWith('external::')) &&
       !(await confirmAction('任务在你不操作时也能按所选权限运行。使用外部服务可能传输内容并产生费用。确定启用？'))
     )
       return
@@ -184,8 +189,11 @@ function action(t: any, kind: string) {
     <div class="page-head">
       <div>
         <h1>定时任务</h1>
-        <p>按指定时间运行提示词，结果会保存在对话中。本地任务需要保持运行环境在线。</p>
+        <p>按指定时间运行提示词，结果会保存在对话中。{{ local ? '本机任务需保持 BQTrain 运行。错过多次的同一计划恢复后只执行一次。' : '远端任务由远程 Studio 调度。' }}</p>
       </div>
+      <button v-if="local && !studioConnected()" class="secondary" @click="engine?.studioLogin || !engine?.python ? navigate('runtime') : startStudio().then(reload)">
+        {{ engine?.studioLogin || !engine?.python ? '配置 Studio' : '启动 Studio' }}
+      </button>
       <button class="primary" @click="edit()">
         <Plus :size="16" />
         新建任务
@@ -247,7 +255,7 @@ function action(t: any, kind: string) {
               </button>
               <button
                 class="secondary"
-                :disabled="busy || ['queued', 'running'].includes(t.lastRun?.status)"
+                :disabled="busy || !!t.blockedReason || ['queued', 'running'].includes(t.lastRun?.status)"
                 @click="action(t, 'run')"
               >
                 <Play :size="13" />
@@ -255,6 +263,8 @@ function action(t: any, kind: string) {
               </button>
             </div>
           </div>
+          <p class="failure" v-if="t.blockedReason">{{ t.blockedReason }}</p>
+          <p class="hint" v-else-if="t.requiresStudio">需要 Studio 执行{{ studioConnected() ? '' : '，到期后将等待手动启动 Studio' }}</p>
           <p class="muted excerpt">{{ t.prompt }}</p>
           <div class="tools hint">
             <Clock3 :size="14" />
@@ -470,6 +480,7 @@ function action(t: any, kind: string) {
                 </select>
               </label>
             </div>
+            <p class="hint" v-if="local && requiresStudio">工具、技能、连接器和外部模型由 Studio 执行。请手动启动 Studio，完全访问和操作电脑需在线验证权限。</p>
             <p class="failure" v-if="form.access === 'full'">
               完全访问可在无人值守时修改文件或执行命令，仅用于信任的任务。
             </p>

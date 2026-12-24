@@ -15,6 +15,12 @@ import (
 )
 
 type State struct {
+	StudioStarting bool `json:"studioStarting"`
+	StudioStopping bool `json:"studioStopping"`
+	OwnerLocked    bool `json:"ownerLocked"`
+	ModelCount     int  `json:"modelCount"`
+	ModelLoading   bool `json:"modelLoading"`
+
 	StudioLogin      bool          `json:"studioLogin,omitempty"`
 	PasswordRequired bool          `json:"passwordRequired"`
 	ManagedLogin     bool          `json:"managedLogin"`
@@ -65,7 +71,7 @@ func (a *App) startup(ctx context.Context) {
 	a.mu.Lock()
 	a.ctx = ctx
 	a.mu.Unlock()
-	if s := a.State(); s.Config.AutoStart && s.Phase == "stopped" {
+	if s := a.State(); (s.Config.Remote == "" || s.Config.AutoStart) && s.Phase == "stopped" {
 		_ = a.Start()
 	}
 }
@@ -91,7 +97,7 @@ func (a *App) beforeClose(ctx context.Context) bool {
 		message = shutdownWarning(ctx, c)
 	}
 	if l != nil && l.native.Busy() {
-		message += " 退出会中断当前本地推理、加载或下载。"
+		message += " 退出会中断当前本地推理、加载、下载或定时任务。"
 	}
 	if message != "" {
 		ok, _ := a.Confirm(message, "退出 BQTrain？")
@@ -102,7 +108,16 @@ func (a *App) beforeClose(ctx context.Context) bool {
 func (a *App) State() State {
 	a.mu.Lock()
 	s := a.state
+	local := a.local
+	if local != nil {
+		s.StudioStarting = local.pending != nil
+		s.StudioStopping = local.stopping
+		s.OwnerLocked = local.loginRequired && (a.client == nil || s.StudioLogin)
+	}
 	a.mu.Unlock()
+	if local != nil {
+		s.ModelCount, s.ModelLoading = local.native.ModelState()
+	}
 	s.CanInstall = studio.CanInstall()
 	s.CanInstallLlama = studio.CanInstallLlama(s.Home)
 	s.LlamaDir, s.LlamaSource = studio.LlamaDir(s.Home, s.Config)
@@ -342,13 +357,14 @@ func (a *App) Login(username, password string) error {
 }
 func (a *App) connected() (*studio.Client, error) {
 	a.mu.Lock()
-	l := a.local
-	a.mu.Unlock()
-	if l != nil {
-		return l.ensure(a.ctx)
+	if a.state.StudioLogin {
+		a.mu.Unlock()
+		return nil, errLogin
 	}
-
-	a.mu.Lock()
+	if a.local != nil && (a.local.stopping || a.client == nil) {
+		a.mu.Unlock()
+		return nil, errStudioOff
+	}
 	defer a.mu.Unlock()
 	if a.state.Phase != "running" || a.client == nil {
 		return nil, errors.New("Studio 未连接")

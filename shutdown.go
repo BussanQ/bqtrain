@@ -13,8 +13,9 @@ type statusReader interface {
 
 // Read only the fields needed to distinguish live work from retained history.
 type localJobStatus struct {
-	Training bool   `json:"is_training_running"`
-	Start    string `json:"start_request_state"`
+	Scheduled int    `json:"activeRuns"`
+	Training  bool   `json:"is_training_running"`
+	Start     string `json:"start_request_state"`
 	// Generations return a list here and a separate count. Media jobs return a boolean.
 	Active  json.RawMessage `json:"active"`
 	Pending bool            `json:"pending"`
@@ -30,7 +31,7 @@ type localJobStatus struct {
 }
 
 func (s localJobStatus) busy() bool {
-	if s.Training || s.Start == "pending" || string(s.Active) == "true" || s.Pending || s.Export || s.Run.Phase == "loading" || s.Run.Phase == "exporting" || s.Count > 0 || len(s.Downloads) > 0 {
+	if s.Scheduled > 0 || s.Training || s.Start == "pending" || string(s.Active) == "true" || s.Pending || s.Export || s.Run.Phase == "loading" || s.Run.Phase == "exporting" || s.Count > 0 || len(s.Downloads) > 0 {
 		return true
 	}
 	for _, job := range s.Jobs {
@@ -45,6 +46,10 @@ func (s localJobStatus) busy() bool {
 // A single deadline bounds the whole check, even when the worker is unresponsive.
 // This is called only for a local service that the desktop will actually stop.
 func shutdownWarning(ctx context.Context, c statusReader) string {
+	return serviceWarning(ctx, c, false)
+}
+
+func serviceWarning(ctx context.Context, c statusReader, studioOnly bool) string {
 	ctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
 	defer cancel()
 	probes := []struct {
@@ -60,6 +65,12 @@ func shutdownWarning(ctx context.Context, c statusReader) string {
 		{"inference/video/restyle/progress", "视频风格转换", false},
 		{"hub/active-downloads", "模型下载", false},
 		{"hub/datasets/active-downloads", "数据集下载", false},
+		{"scheduled-tasks/runs", "定时任务", false},
+	}
+	// Studio's task counter also includes queued and native work, both of
+	// which survive a Python-only shutdown.
+	if studioOnly {
+		probes = probes[:len(probes)-1]
 	}
 	type result struct {
 		position        int
@@ -93,7 +104,7 @@ collect:
 		}
 	}
 	if len(labels) > 0 {
-		msg := "退出将中断本地任务，包括" + strings.Join(labels, "、") + "。"
+		msg := "将中断本地任务，包括" + strings.Join(labels, "、") + "。"
 		if busy[0] || busy[1] {
 			msg += "建议先在训练页检查保存进度。"
 		}

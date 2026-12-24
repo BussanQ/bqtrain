@@ -77,10 +77,16 @@ func TestStudioLoginIsolation(t *testing.T) {
 			t.Fatalf("%d %s %v", code, body, a.Logs())
 		}
 	}
+	if a.StartStudio() == nil {
+		t.Fatal("expected temporary failure")
+	}
 	train(503)
 	verify(false, false)
 	if a.State().PID != 0 {
 		t.Fatal("temporary failure retained a process")
+	}
+	if a.StartStudio() == nil {
+		t.Fatal("expected login")
 	}
 	train(401)
 	verify(true, false)
