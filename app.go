@@ -15,6 +15,7 @@ import (
 )
 
 type State struct {
+	StudioLogin      bool          `json:"studioLogin,omitempty"`
 	PasswordRequired bool          `json:"passwordRequired"`
 	ManagedLogin     bool          `json:"managedLogin"`
 	Phase            string        `json:"phase"`
@@ -43,6 +44,7 @@ type App struct {
 	client        *studio.Client
 	gate          *gateway.Gateway
 	proc          *studio.Process
+	local         *localSession
 	cancel        context.CancelFunc
 	finished      chan struct{}
 	ready         bool
@@ -81,11 +83,17 @@ func (a *App) beforeClose(ctx context.Context) bool {
 	if s.Phase != "running" || s.Config.Remote != "" {
 		return false
 	}
-	c, err := a.connected()
-	if err != nil {
-		return false
+	a.mu.Lock()
+	c, l := a.client, a.local
+	a.mu.Unlock()
+	message := ""
+	if c != nil && !s.StudioLogin {
+		message = shutdownWarning(ctx, c)
 	}
-	if message := shutdownWarning(ctx, c); message != "" {
+	if l != nil && l.native.Busy() {
+		message += " 退出会中断当前本地推理、加载或下载。"
+	}
+	if message != "" {
 		ok, _ := a.Confirm(message, "退出 BQTrain？")
 		return !ok
 	}
@@ -128,7 +136,10 @@ func normalize(c studio.Config) studio.Config {
 }
 
 func (a *App) ValidateConfig(c studio.Config) error {
-	return normalize(c).Validate()
+	a.mu.Lock()
+	previous := a.state.Config
+	a.mu.Unlock()
+	return normalize(c).ValidateChange(previous)
 }
 
 func (a *App) Configure(c studio.Config) error {
@@ -171,7 +182,7 @@ func (a *App) begin(component string, cfg studio.Config) error {
 	if component == "" {
 		cfg = a.state.Config
 	}
-	if err := cfg.Validate(); err != nil {
+	if err := cfg.ValidateRuntime(); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(a.ctx)
@@ -189,7 +200,7 @@ func (a *App) begin(component string, cfg studio.Config) error {
 
 func (a *App) manage(ctx context.Context, component string, cfg studio.Config, root string) {
 	var err error
-	var p *studio.Process
+	var local *localSession
 	defer func() {
 		a.mu.Lock()
 		gate, client := a.gate, a.client
@@ -203,8 +214,8 @@ func (a *App) manage(ctx context.Context, component string, cfg studio.Config, r
 		} else if client != nil {
 			client.Close()
 		}
-		if p != nil {
-			p.Stop()
+		if local != nil {
+			local.close()
 		}
 		if err != nil && ctx.Err() == nil {
 			a.log(studio.SafeLine(err.Error()))
@@ -214,9 +225,11 @@ func (a *App) manage(ctx context.Context, component string, cfg studio.Config, r
 		a.state.Origin = ""
 		a.state.Started = 0
 		a.state.PID = 0
+		a.state.StudioLogin = false
 		a.state.PasswordRequired = false
 		a.state.ManagedLogin = false
 		a.proc = nil
+		a.local = nil
 		a.state.Phase = "stopped"
 		if err != nil && ctx.Err() == nil {
 			a.state.Phase = "error"
@@ -249,25 +262,13 @@ func (a *App) manage(ctx context.Context, component string, cfg studio.Config, r
 		a.state.Phase = "starting"
 		a.mu.Unlock()
 	}
-	origin, pass := cfg.Remote, ""
-	var ended <-chan struct{}
+	origin := cfg.Remote
 	if origin == "" {
-		a.log("正在启动本地 Studio 服务")
-		p, pass, err = studio.Launch(root, cfg, a.log)
-		if err != nil {
-			return
+		local, err = a.startLocal(ctx, root, cfg)
+		if err == nil {
+			<-ctx.Done()
 		}
-		ended = p.Done()
-		a.mu.Lock()
-		a.proc = p
-		a.state.PID = p.PID
-		a.mu.Unlock()
-		ready, cancel := context.WithTimeout(ctx, 4*time.Minute)
-		origin, err = p.WaitReady(ready)
-		cancel()
-		if err != nil {
-			return
-		}
+		return
 	}
 	if ctx.Err() != nil {
 		return
@@ -280,26 +281,11 @@ func (a *App) manage(ctx context.Context, component string, cfg studio.Config, r
 	a.mu.Lock()
 	a.state.Origin = c.Origin
 	a.client = c
+	if ctx.Err() == nil {
+		a.state.Phase = "login"
+	}
 	a.mu.Unlock()
-	if pass != "" {
-		err = a.authenticate(ctx, c, "unsloth", pass)
-	}
-	if pass == "" || err != nil {
-		a.mu.Lock()
-		if ctx.Err() == nil {
-			a.state.Phase = "login"
-			if err != nil {
-				a.state.Error = err.Error()
-				err = nil
-			}
-		}
-		a.mu.Unlock()
-	}
-	select {
-	case <-ctx.Done():
-	case <-ended:
-		err = p.ExitError()
-	}
+	<-ctx.Done()
 }
 
 func (a *App) authenticate(ctx context.Context, c *studio.Client, user, password string) error {
@@ -317,6 +303,16 @@ func (a *App) authenticate(ctx context.Context, c *studio.Client, user, password
 }
 
 func (a *App) openGateway(ctx context.Context, c *studio.Client) error {
+	a.mu.Lock()
+	if a.local != nil && c == a.client && a.state.StudioLogin && a.state.Phase == "running" {
+		a.state.StudioLogin = false
+		a.state.Phase = "running"
+		a.state.PasswordRequired = false
+		a.state.Error = ""
+		a.mu.Unlock()
+		return nil
+	}
+	a.mu.Unlock()
 	gate, err := gateway.Open(c)
 	if err != nil {
 		return err
@@ -337,14 +333,21 @@ func (a *App) openGateway(ctx context.Context, c *studio.Client) error {
 }
 func (a *App) Login(username, password string) error {
 	a.mu.Lock()
-	c, phase := a.client, a.state.Phase
+	c, phase, localLogin := a.client, a.state.Phase, a.state.StudioLogin
 	a.mu.Unlock()
-	if c == nil || phase != "login" {
+	if c == nil || phase != "login" && !(phase == "running" && localLogin) {
 		return errors.New("当前实例未等待登录")
 	}
 	return a.authenticate(a.ctx, c, username, password)
 }
 func (a *App) connected() (*studio.Client, error) {
+	a.mu.Lock()
+	l := a.local
+	a.mu.Unlock()
+	if l != nil {
+		return l.ensure(a.ctx)
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.state.Phase != "running" || a.client == nil {
@@ -432,7 +435,7 @@ func (a *App) ChangePassword(current, next string) error {
 		return err
 	}
 	closeAdvanced()
-	if s.Phase == "login" {
+	if s.Phase == "login" || s.StudioLogin {
 		return a.openGateway(ctx, client)
 	}
 	return nil

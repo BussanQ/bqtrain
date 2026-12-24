@@ -1,0 +1,748 @@
+package native
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"maps"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"bqtrain/internal/studio"
+
+	"github.com/shirou/gopsutil/v4/mem"
+)
+
+type server struct {
+	tools                                    bool
+	dependencies                             []string
+	id, q, file, proj, ple, base, key, alias string
+	ctx                                      int
+	pid                                      int
+	cancel                                   context.CancelFunc
+	done                                     chan struct{}
+}
+
+type loading struct {
+	id, request string
+	cancel      context.CancelFunc
+	progress    M
+}
+
+type generation struct {
+	srv    *server
+	cancel context.CancelFunc
+}
+
+func sidecar(path, kind string) string {
+	dir := filepath.Dir(path)
+	dirs := []string{dir}
+	if strings.Contains(filepath.ToSlash(dir), "/snapshots/") && !revision.MatchString(filepath.Base(dir)) {
+		dirs = append(dirs, filepath.Dir(dir))
+	}
+	for _, base := range dirs {
+		for _, sub := range []string{"", "MTP", "mtp"} {
+			entries, _ := os.ReadDir(join(base, sub))
+			for _, f := range entries {
+				if !f.IsDir() && gguf(f.Name()) && companion(f.Name()) == kind {
+					return join(base, sub, f.Name())
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func randomID() string { var b [24]byte; rand.Read(b[:]); return hex.EncodeToString(b[:]) }
+
+func (srv *server) uses(file string) bool {
+	return file == srv.file || file == srv.proj || file == srv.ple || slices.Contains(srv.dependencies, file)
+}
+
+func (srv *server) matches(id string) bool {
+	return id == srv.id || id == srv.id+":"+srv.q || id == srv.file || id == srv.alias
+}
+
+func (srv *server) row() M {
+	return M{
+		"id":             srv.id,
+		"object":         "model",
+		"display_name":   filepath.Base(srv.file),
+		"quant":          srv.q,
+		"loaded":         true,
+		"task":           "text-generation",
+		"context_length": srv.ctx,
+		"is_gguf":        true,
+		"pid":            srv.pid,
+		"capabilities":   M{"vision": srv.proj != "", "tools": srv.tools},
+	}
+}
+
+func (s *Service) resident(id string) *server {
+	for _, srv := range s.models {
+		if srv.matches(id) || id == "" {
+			return srv
+		}
+	}
+	return nil
+}
+
+func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m M, c *studio.Client) (any, error) {
+	if strings.HasPrefix(p, "inference/chat-runs") || p == "inference/chat/completions" || p == "/v1/chat/completions" || p == "inference/chat/count_tokens" || p == "inference/cancel" || p == "inference/active-generations" {
+		return s.chat(w, r, p, m, c)
+	}
+	if strings.HasPrefix(p, "picker/chat-template/") {
+		m["model_path"] = strings.TrimPrefix(p, "picker/chat-template/")
+		m["gguf_variant"] = r.URL.Query().Get("gguf_variant")
+		p = "picker/chat-template"
+	}
+	id, q := str(m, "model_path"), str(m, "gguf_variant")
+	switch p {
+	case "inference/tool-confirm":
+		// A desktop approval applies to one call. Never upgrade an approval
+		// into Studio's unrestricted session-wide full-access mode.
+		if m["permission_mode"] != nil || m["bypass_permissions"] == true {
+			return nil, errors.New("请逐次允许或拒绝工具调用")
+		}
+		return nil, pass
+	case "inference/models", "inference/loaded-models", "/v1/models":
+		s.mu.Lock()
+		rows := []M{}
+		included := map[string]bool{}
+		for i, srv := range s.models {
+			row := srv.row()
+			row["primary"] = i == 0
+			rows = append(rows, row)
+			included[srv.file] = true
+		}
+		s.mu.Unlock()
+		if p == "inference/models" {
+			for _, v := range s.inventory() {
+				name := filepath.Base(v.path)
+				if v.label != "" {
+					name = v.label
+				}
+				if !included[v.path] && !v.partial && companion(v.path) == "" && (v.format == "gguf" || c == nil) {
+					rows = append(rows, M{"id": v.path, "display_name": name, "quant": v.q, "loaded": false, "task": "text-generation", "is_gguf": v.format == "gguf"})
+				}
+			}
+		}
+		return M{"object": "list", "data": merged(c, r, "data", rows)}, nil
+	case "inference/status":
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if len(s.models) == 0 && c != nil {
+			return nil, pass
+		}
+		ids, qs := []string{}, []any{}
+		out := M{"loaded": len(s.models) > 0, "is_gguf": len(s.models) > 0, "loading": s.loading != nil}
+		for i, srv := range s.models {
+			ids = append(ids, srv.id)
+			var variant any
+			if srv.q != "" {
+				variant = srv.q
+			}
+			qs = append(qs, variant)
+			if i == 0 {
+				out["active_model"] = srv.id
+				out["model_identifier"] = srv.id
+				out["gguf_variant"] = variant
+				out["context_length"] = srv.ctx
+				out["pid"] = srv.pid
+			}
+		}
+		out["serving"] = ids
+		out["serving_checkpoints"] = ids
+		out["serving_quants"] = qs
+		return out, nil
+	case "inference/load-progress":
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.loading != nil {
+			return s.loading.progress, nil
+		}
+		if c != nil {
+			return nil, pass
+		}
+		return M{"phase": "idle", "fraction": 0}, nil
+	case "inference/unload":
+		if r.Method != "POST" || id == "" {
+			return nil, errors.New("缺少要卸载的模型")
+		}
+		s.mu.Lock()
+		if req := str(m, "cancel_load_request_id"); req != "" {
+			if s.loading != nil && s.loading.id == id && s.loading.request == req {
+				s.loading.cancel()
+				s.mu.Unlock()
+				return M{"status": "cancelled"}, nil
+			}
+			s.mu.Unlock()
+			if !gguf(id) && c != nil {
+				return nil, pass
+			}
+			return nil, errors.New("没有匹配的加载任务")
+		}
+		srv := s.resident(id)
+		if srv != nil {
+			srv.cancel()
+			for _, g := range s.active {
+				if g.srv == srv {
+					g.cancel()
+				}
+			}
+		}
+		s.mu.Unlock()
+		if srv != nil {
+			<-srv.done
+		} else if !gguf(id) && c != nil {
+			return nil, pass
+		}
+		return M{"status": "unloaded"}, nil
+	case "picker/validate-chat-template":
+		t := str(m, "template")
+		valid := len(t) < 1<<20 && strings.Count(t, "{{") == strings.Count(t, "}}") && strings.Count(t, "{%") == strings.Count(t, "%}") && strings.Contains(t, "messages")
+		return M{"valid": valid, "error": "请检查模板分隔符和 messages 输入"}, nil
+	case "inference/load", "inference/validate", "inference/estimate-memory", "picker/chat-template":
+		if id == "" || r.Method != "POST" && p != "picker/chat-template" {
+			return nil, errors.New("未指定模型")
+		}
+		isRepo := validRepo(id)
+		_, localGGUF := s.find(id, q)
+		if !localGGUF && !gguf(id) && (!isRepo || q == "" && !strings.Contains(strings.ToLower(id), "gguf") || s.source() == "modelscope" || strings.Contains(strings.ToLower(id), "mlx") && !strings.Contains(strings.ToLower(id), "gguf")) {
+			// Route only a deliberate non-GGUF selection to Studio. A missing
+			// path or a stale status/request identifier must not launch it.
+			if isRepo || m["is_lora"] == true || strings.HasSuffix(id, ".safetensors") {
+				r.Header.Set("X-BQ-Studio", "1")
+			} else if info, err := os.Stat(id); err == nil && info.IsDir() && filepath.IsAbs(id) {
+				r.Header.Set("X-BQ-Studio", "1")
+			}
+			return nil, pass
+		}
+		if m["use_saved_settings"] == true {
+			v, _ := s.override(id, q)
+			if v["kv_cache_dtype"] != nil {
+				v["cache_type_kv"] = v["kv_cache_dtype"]
+			}
+			maps.Copy(v, m)
+			m = v
+		}
+		if err := validateNumbers(m); err != nil {
+			return nil, err
+		}
+		if p == "inference/load" {
+			return s.load(r, id, q, m)
+		}
+		v, found := s.find(id, q)
+		if !found || v.partial {
+			if p == "inference/estimate-memory" {
+				return M{"available": false, "reason": "not_downloaded"}, nil
+			}
+			if isRepo {
+				data, e := s.variantsForRepo(r, id, q)
+				return M{"valid": e == nil, "is_gguf": true, "message": "加载前需要下载", "size_bytes": data}, e
+			}
+			return nil, errors.New("未找到完整的 GGUF 文件")
+		}
+		info, e := readHeader(v.path)
+		if e != nil {
+			return nil, e
+		}
+		if p == "picker/chat-template" {
+			return M{"chat_template": info["tokenizer.chat_template"]}, nil
+		}
+		if p == "inference/estimate-memory" {
+			return estimate(v, info, m), nil
+		}
+		return M{"valid": true, "is_gguf": true, "context_length": info["context_length"], "is_vision": sidecar(v.path, "mmproj") != ""}, nil
+	}
+	return nil, pass
+}
+
+func (s *Service) variantsForRepo(r *http.Request, id, q string) (int64, error) {
+	token, e := s.auth(r)
+	if e != nil {
+		return 0, e
+	}
+	x, e := metadata(r.Context(), s.endpoint(), id, token)
+	if e != nil {
+		return 0, e
+	}
+	files := x.plans()[q]
+	var n int64
+	for _, f := range files {
+		n += f.Size
+	}
+	return n, validatePlan(files)
+}
+
+func (s *Service) load(r *http.Request, id, q string, m M) (any, error) {
+	ctx, cancel := context.WithCancel(s.ctx)
+	defer cancel()
+	stop := context.AfterFunc(r.Context(), cancel)
+	defer stop()
+	s.mu.Lock()
+	if s.loading != nil {
+		s.mu.Unlock()
+		return nil, errors.New("另一模型正在加载")
+	}
+	if expected := list(m["expected_resident"]); len(expected) == 2 && (len(s.models) != 1 || expected[0] != s.models[0].id || (expected[1] != s.models[0].q && !(expected[1] == nil && s.models[0].q == ""))) {
+		s.mu.Unlock()
+		return nil, errors.New("当前模型已变更，请刷新后重试")
+	}
+	if current := s.resident(id); current != nil && (q == "" || current.q == q) && m["force_reload"] != true {
+		out := current.row()
+		out["status"] = "already_loaded"
+		s.mu.Unlock()
+		return out, nil
+	}
+	job := &loading{id: id, request: str(m, "load_request_id"), cancel: cancel, progress: M{"phase": "fit", "fraction": 0.02}}
+	s.loading = job
+	s.mu.Unlock()
+	defer func() { s.mu.Lock(); s.loading = nil; s.mu.Unlock() }()
+	dir, _ := s.engineDir()
+	if dir == "" {
+		return nil, errors.New("请先在运行环境安装或指定 llama-server")
+	}
+	v, found := s.find(id, q)
+	if (!found || v.partial || str(m, "engram_precision") != "" && engramPath(v.path, str(m, "engram_precision")) == "") && validRepo(id) {
+		token, e := s.auth(r)
+		if e != nil {
+			return nil, e
+		}
+		if q == "" {
+			x, e := metadata(ctx, s.endpoint(), id, token)
+			if e != nil {
+				return nil, e
+			}
+			plans := x.plans()
+			if _, ok := plans["Q4_K_M"]; ok {
+				q = "Q4_K_M"
+			} else if len(plans) == 1 {
+				for k := range plans {
+					q = k
+				}
+			} else {
+				return nil, errors.New("请在模型库选择量化版本")
+			}
+		}
+		d, attached, e := s.startDownload(id, q, token, "", "", "load", str(m, "engram_precision"))
+		if e != nil {
+			return nil, e
+		}
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				if !attached {
+					d.cancel()
+				}
+				return nil, ctx.Err()
+			case <-ticker.C:
+				s.mu.Lock()
+				job.progress = M{"phase": "downloading", "fraction": float64(d.bytes) / float64(max(1, d.total)), "bytes_total": d.total, "bytes_loaded": d.bytes}
+				s.mu.Unlock()
+			case <-d.done:
+				if d.state != "complete" {
+					return nil, fmt.Errorf("下载未完成 %s", d.problem)
+				}
+				v = diskWeight(d.path, "hf_cache", id, "")
+				found = true
+				break wait
+			}
+		}
+	}
+	if !found || v.partial {
+		return nil, errors.New("模型不存在或分片不完整")
+	}
+	info, e := readHeader(v.path)
+	if e != nil {
+		return nil, e
+	}
+	srv := &server{tools: s.cfg.Tools, id: id, q: q, file: v.path, ctx: num(m, "max_seq_length"), done: make(chan struct{}), key: randomID(), alias: "bq-" + randomID()}
+	if srv.ctx == 0 {
+		srv.ctx = num(info, "context_length")
+	}
+	if m["disable_vision"] != true {
+		srv.proj = sidecar(v.path, "mmproj")
+	}
+	if precision := str(m, "engram_precision"); precision != "" {
+		srv.ple = engramPath(v.path, precision)
+		if srv.ple == "" {
+			return nil, errors.New("请先下载指定的 Engram 表")
+		}
+	}
+	args, e := s.arguments(srv, m)
+	if e != nil {
+		return nil, e
+	}
+	mode := s.get("multi_model_mode", "off")
+	keep := m["alongside"] == true || mode == "always"
+	if mode == "fit" && !keep {
+		if vm, e := mem.VirtualMemory(); e == nil {
+			keep = vm.Available > uint64(v.size)+2<<30
+		}
+	}
+	s.mu.Lock()
+	var evict []*server
+	for _, old := range s.models {
+		if !keep || old.matches(id) || old.file == srv.file {
+			evict = append(evict, old)
+		}
+	}
+	for _, g := range s.active {
+		if slices.Contains(evict, g.srv) || m["require_idle"] == true {
+			s.mu.Unlock()
+			return nil, errors.New("有正在生成的对话，请先停止")
+		}
+	}
+	if ctx.Err() != nil {
+		s.mu.Unlock()
+		return nil, ctx.Err()
+	}
+	job.progress = M{"phase": "loading_weights", "fraction": 0.2, "file": v.path, "bytes_total": v.size}
+	for _, old := range evict {
+		old.cancel()
+	}
+	s.mu.Unlock()
+	for _, old := range evict {
+		<-old.done
+	}
+	if e = s.spawn(ctx, dir, srv, args); e != nil {
+		return nil, e
+	}
+	out := srv.row()
+	out["status"] = "loaded"
+	return out, nil
+}
+
+var extras = map[string]int{
+	"--lora":             1,
+	"--lora-scaled":      2,
+	"--top-k":            1,
+	"--top-p":            1,
+	"--min-p":            1,
+	"--temp":             1,
+	"--seed":             1,
+	"--threads":          1,
+	"-t":                 1,
+	"--threads-batch":    1,
+	"--flash-attn":       1,
+	"-fa":                1,
+	"--rope-scaling":     1,
+	"--rope-freq-base":   1,
+	"--rope-freq-scale":  1,
+	"--rope-scale":       1,
+	"--no-kv-offload":    0,
+	"--no-context-shift": 0,
+	"--context-shift":    0,
+	"--no-warmup":        0,
+	"--no-op-offload":    0,
+	"--no-host":          0,
+	"--cpu-moe":          0,
+	"--mlock":            0,
+	"--no-mmap":          0,
+	"--reasoning-format": 1,
+	"--repeat-penalty":   1,
+	"--batch-size":       1,
+	"--ubatch-size":      1,
+	"--cache-reuse":      1,
+	"--no-cache-prompt":  0,
+	"--split-mode":       1,
+	"--main-gpu":         1,
+	"--prio":             1,
+	"--spec-type":        1,
+	"--no-jinja":         0,
+}
+
+func (s *Service) arguments(srv *server, m M) ([]string, error) {
+	if err := validateNumbers(m); err != nil {
+		return nil, err
+	}
+	a := []string{"--model", srv.file, "--alias", srv.alias, "--no-webui", "--jinja"}
+	add := func(flag string, v any) { a = append(a, flag, fmt.Sprint(v)) }
+	parallel := max(1, num(m, "n_parallel"))
+	if parallel > 64 || srv.ctx < 0 || srv.ctx > 1<<24 {
+		return nil, errors.New("上下文或并行请求数无效")
+	}
+	add("--parallel", parallel)
+	if n := num(m, "max_seq_length"); n > 0 {
+		add("--ctx-size", n*parallel)
+	}
+	if srv.ple != "" {
+		add("--ple", srv.ple)
+	}
+	if srv.proj != "" {
+		add("--mmproj", srv.proj)
+	}
+	for _, key := range []string{
+		"n_batch",
+		"n_ubatch",
+		"ctx_checkpoints",
+		"cache_ram",
+		"reasoning_budget",
+		"reasoning_budget_message",
+		"spec_draft_n_max",
+		"load_mode",
+		"chat_template_override",
+		"engine_seed",
+	} {
+		flag := map[string]string{"n_batch": "batch-size", "n_ubatch": "ubatch-size", "chat_template_override": "chat-template", "engine_seed": "seed"}[key]
+		if flag == "" {
+			flag = strings.ReplaceAll(key, "_", "-")
+		}
+		if val := m[key]; val != nil && val != "" {
+			if key == "reasoning_budget" && num(m, key) == -1 {
+				continue
+			}
+			if _, numeric := loadLimits[key]; numeric {
+				add("--"+flag, num(m, key))
+			} else {
+				text, ok := val.(string)
+				if !ok || strings.HasPrefix(text, "--") || strings.ContainsRune(text, 0) {
+					return nil, fmt.Errorf("%s 参数值无效", key)
+				}
+				add("--"+flag, text)
+			}
+		}
+	}
+	if t := str(m, "cache_type_kv"); t != "" {
+		add("--cache-type-k", t)
+		add("--cache-type-v", t)
+	}
+	if str(m, "load_mode") == "" && s.get("model_memory_keep_resident", false) == true && s.get("model_memory_no_ram_reserve", false) != true {
+		add("--load-mode", "mmap+mlock")
+	}
+	cpuOnly := s.get("bq_llama_backend", "auto") == "cpu"
+	if cpuOnly {
+		add("--device", "none")
+		add("--gpu-layers", 0)
+	} else if m["gpu_memory_mode"] == "manual" && num(m, "gpu_layers") >= 0 {
+		add("--gpu-layers", num(m, "gpu_layers"))
+	}
+	if num(m, "n_cpu_moe") > 0 {
+		add("--n-cpu-moe", num(m, "n_cpu_moe"))
+	}
+	if !cpuOnly && m["tensor_parallel"] == true {
+		add("--split-mode", "tensor")
+	}
+	for _, k := range []string{"gpu_ids", "tensor_split"} {
+		vals := []string{}
+		for _, v := range list(m[k]) {
+			n := v.(float64) // validated by validateNumbers
+			t := strconv.FormatFloat(n, 'f', -1, 64)
+			if k == "gpu_ids" {
+				if runtime.GOOS == "darwin" {
+					t = "Metal" + t
+				} else {
+					t = "CUDA" + t
+				}
+			}
+			vals = append(vals, t)
+		}
+		if !cpuOnly && len(vals) > 0 {
+			flag := "--device"
+			if k == "tensor_split" {
+				flag = "--tensor-split"
+			}
+			add(flag, strings.Join(vals, ","))
+		}
+	}
+	if fraction, ok := s.get("vram_budget_fraction", nil).(float64); ok && fraction > 0 && fraction <= 1 && runtime.GOOS == "darwin" {
+		if vm, e := mem.VirtualMemory(); e == nil {
+			add("--fit-target", int(float64(vm.Total>>20)*(1-fraction)))
+		}
+	}
+	spec := str(m, "speculative_type")
+	draft := str(m, "spec_draft_model")
+	if spec != "" && spec != "auto" {
+		t := map[string]string{
+			"off":       "none",
+			"mtp":       "draft-mtp",
+			"ngram":     "ngram-mod",
+			"mtp+ngram": "draft-mtp,ngram-mod",
+			"dflash":    "draft-dflash",
+			"dspark":    "draft-dspark",
+			"eagle3":    "draft-eagle3",
+		}[spec]
+		if t == "" {
+			return nil, errors.New("不支持该推测解码模式")
+		}
+		add("--spec-type", t)
+		if draft == "" {
+			draft = sidecar(srv.file, spec)
+		}
+	}
+	if draft != "" {
+		if !filepath.IsAbs(draft) || !gguf(draft) {
+			return nil, errors.New("草稿模型需为本地 GGUF")
+		}
+		add("--spec-draft-model", draft)
+		srv.dependencies = append(srv.dependencies, draft)
+	}
+	if v := str(m, "spec_draft_cache_type"); v != "" {
+		add("--spec-draft-type-k", v)
+		add("--spec-draft-type-v", v)
+	}
+	for args := list(m["llama_extra_args"]); len(args) > 0; {
+		flag, _ := args[0].(string)
+		n, ok := extras[flag]
+		if !ok || len(args) <= n {
+			return nil, fmt.Errorf("不允许或不完整的 llama-server 参数 %q", flag)
+		}
+		if flag == "--lora" || flag == "--lora-scaled" {
+			path, _ := args[1].(string)
+			if !filepath.IsAbs(path) || !gguf(path) {
+				return nil, errors.New("适配器需要本地 GGUF 的绝对路径")
+			}
+			srv.dependencies = append(srv.dependencies, path)
+		}
+		a = append(a, flag)
+		for index, v := range args[1 : n+1] {
+			value, ok := v.(string)
+			if !ok {
+				return nil, errors.New("附加参数值无效")
+			}
+			parsed, err := extraValue(flag, index, value)
+			if err != nil {
+				return nil, err
+			}
+			a = append(a, parsed)
+		}
+		args = args[n+1:]
+	}
+	return a, nil
+}
+
+var loopback = &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 8, IdleConnTimeout: 30 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+func (srv *server) do(ctx context.Context, path string, body M) (*http.Response, error) {
+	method := "GET"
+	var data io.Reader
+	if body != nil {
+		method = "POST"
+		b, e := json.Marshal(body)
+		if e != nil {
+			return nil, e
+		}
+		data = bytes.NewReader(b)
+	}
+	req, e := http.NewRequestWithContext(ctx, method, srv.base+path, data)
+	if e != nil {
+		return nil, e
+	}
+	req.Header.Set("Authorization", "Bearer "+srv.key)
+	req.Header.Set("Content-Type", "application/json")
+	return loopback.Do(req)
+}
+
+type logTail struct{ last string }
+
+func (t *logTail) Write(b []byte) (int, error) {
+	if line := studio.SafeLine(string(b)); line != "" {
+		t.last = line
+	}
+	return len(b), nil
+}
+
+func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []string) error {
+	listener, e := net.Listen("tcp4", "127.0.0.1:0")
+	if e != nil {
+		return e
+	}
+	srv.base = "http://" + listener.Addr().String()
+	port := listener.Addr().(*net.TCPAddr).Port
+	lifetime, cancel := context.WithCancel(s.ctx)
+	srv.cancel = cancel
+	bin := "llama-server"
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	cmd := exec.CommandContext(lifetime, join(dir, bin), append(args, "--host", "127.0.0.1", "--port", strconv.Itoa(port))...)
+	cmd.Dir = dir
+	for _, v := range os.Environ() {
+		key, _, _ := strings.Cut(v, "=")
+		if !strings.HasPrefix(key, "LLAMA_") && !strings.HasPrefix(key, "HF_") && !strings.HasPrefix(key, "HUGGINGFACE_") &&
+			!strings.HasSuffix(key, "_API_KEY") && !strings.HasSuffix(key, "_TOKEN") && !strings.HasSuffix(key, "_SECRET") {
+			cmd.Env = append(cmd.Env, v)
+		}
+	}
+	cmd.Env = append(cmd.Env, "LLAMA_API_KEY="+srv.key)
+	tail := &logTail{}
+	cmd.Stdout = tail
+	cmd.Stderr = tail
+	cmd.WaitDelay = time.Second
+	listener.Close()
+	if e = cmd.Start(); e != nil {
+		cancel()
+		return e
+	}
+	srv.pid = cmd.Process.Pid
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		err := cmd.Wait()
+		unexpected := lifetime.Err() == nil
+		cancel()
+		s.mu.Lock()
+		s.models = slices.DeleteFunc(s.models, func(x *server) bool { return x == srv })
+		close(srv.done)
+		s.mu.Unlock()
+		if unexpected {
+			s.log(fmt.Sprintf("llama-server 异常退出 %v %s", err, tail.last))
+		}
+	}()
+	ready, stop := context.WithTimeout(ctx, 8*time.Minute)
+	defer stop()
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ready.Done():
+			cancel()
+			<-srv.done
+			return ready.Err()
+		case <-srv.done:
+			return fmt.Errorf("llama-server 启动失败 %s", tail.last)
+		case <-ticker.C:
+			probe, done := context.WithTimeout(ready, time.Second)
+			healthy := false
+			if res, e := srv.do(probe, "/health", nil); e == nil {
+				healthy = res.StatusCode == 200
+				res.Body.Close()
+			}
+			if healthy {
+				healthy = false
+				if res, e := srv.do(probe, "/v1/models", nil); e == nil {
+					b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+					res.Body.Close()
+					healthy = res.StatusCode == 200 && bytes.Contains(b, []byte(srv.alias))
+				}
+			}
+			done()
+			if healthy {
+				s.mu.Lock()
+				if lifetime.Err() == nil && ready.Err() == nil {
+					s.models = append([]*server{srv}, s.models...)
+					s.mu.Unlock()
+					return nil
+				}
+				s.mu.Unlock()
+			}
+		}
+	}
+}

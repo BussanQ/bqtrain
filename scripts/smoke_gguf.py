@@ -1,5 +1,6 @@
 """Build a deterministic, random GGUF, then exercise the private desktop gateway."""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -30,7 +31,7 @@ def fixture(root: Path) -> Path:
     }))
     model = root / "BQ-Tiny-F16.gguf"
     result = subprocess.run(
-        [sys.executable, "-B", str(root / "llama.cpp" / "convert_hf_to_gguf.py"),
+        [sys.executable, "-B", os.environ.get("BQTRAIN_TEST_CONVERTER", str(root / "llama.cpp" / "convert_hf_to_gguf.py")),
          str(source), "--outfile", str(model), "--outtype", "f16"],
         capture_output=True, text=True, timeout=65,
     )
@@ -68,4 +69,11 @@ def verify(api: httpx.Client, model: Path):
 
 if __name__ == "__main__":
     with httpx.Client(base_url=sys.stdin.readline().strip() + "/api/", timeout=90, trust_env=False) as client:
-        verify(client, fixture(Path.cwd()))
+        root = Path.cwd()
+        model = fixture(root)
+        verify(client, model)
+        target = root / "BQ-Tiny-Q8_0.gguf"
+        subprocess.run([str(root / "llama.cpp" / "llama-quantize"), str(model), str(target), "Q8_0", "1"],
+                       check=True, capture_output=True, timeout=60)
+        assert target.stat().st_size < model.stat().st_size
+        verify(client, target)

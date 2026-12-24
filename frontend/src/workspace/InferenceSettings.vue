@@ -1,11 +1,14 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Pencil, Plus, Settings2, Trash2 } from 'lucide-vue-next'
-import { api, confirmAction, navigate, notify } from '../api'
+import { api, studioConnected, confirmAction, navigate, notify, engine, startStudio } from '../api'
 
 import { settingsBase, useSettings } from './settings'
 import SettingsHead from './SettingsHead.vue'
 import Sheet from './Sheet.vue'
+const nativeOnly = computed(
+  () => !studioConnected() && !engine.value?.config.studioInference
+)
 const {
   state: s,
   errors,
@@ -14,19 +17,23 @@ const {
   loading,
   reload,
   commit,
-} = useSettings([
-  'openai-auto-switch',
-  'multi-model',
-  'model-memory',
-  'vram-budget',
-  'tool-result-limit',
-  'upload-limit',
-  'first-token-timeout',
-  'ml-warmup',
-  'helper-precache',
-  'model-aliases',
-  'developer-mode',
-])
+} = useSettings(() =>
+  nativeOnly.value
+    ? ['multi-model', 'model-memory', 'vram-budget', 'first-token-timeout']
+    : [
+        'openai-auto-switch',
+        'multi-model',
+        'model-memory',
+        'vram-budget',
+        'tool-result-limit',
+        'upload-limit',
+        'first-token-timeout',
+        'ml-warmup',
+        'helper-precache',
+        'model-aliases',
+        'developer-mode',
+      ]
+)
 const autoswitch = computed(() => s['openai-auto-switch'])
 const features = {
   hardware: '硬件检测',
@@ -124,6 +131,20 @@ async function saveAuto() {
 <template>
   <div class="stack">
     <SettingsHead title="推理与资源" :errors="errors" :loading="loading" @refresh="reload" />
+    <div v-if="nativeOnly" class="panel between">
+      <p class="hint">API 切换、模型别名、工具限制和预热由 Studio 管理。</p>
+      <button
+        class="secondary"
+        :disabled="loading"
+        @click="
+          startStudio().then((ok) => {
+            if (ok) void reload()
+          })
+        "
+      >
+        启动 Studio 并显示全部设置
+      </button>
+    </div>
     <form v-if="autoswitch" class="panel stack" @submit.prevent="saveAuto">
       <div class="between">
         <h2>API 模型切换</h2>

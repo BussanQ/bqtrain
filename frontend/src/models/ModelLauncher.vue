@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
 import { CheckCheck, ChevronLeft, Cpu, Info, LoaderCircle, Play, RotateCcw, Save, X } from 'lucide-vue-next'
-import { api, confirmAction, notify } from '../api'
+import { api, studioConnected, confirmAction, engine, notify } from '../api'
 import { errorText, query, size } from './catalog'
 import { launchBody, readLaunch, memoryQuote, storedPreferences } from './launch'
 import CatalogDialog from './CatalogDialog.vue'
@@ -138,9 +138,15 @@ async function run(label: string, fn: () => Promise<void>) {
   }
 }
 onMounted(async () => {
-  void api<ManagedEngine[]>('/api/engines')
-    .then((list) => (engines.value = list))
-    .catch(() => {})
+  if (studioConnected() || engine.value?.config.studioInference || !props.isGGUF)
+    void api<ManagedEngine[]>(
+      '/api/engines',
+      undefined,
+      'GET',
+      !props.isGGUF && !engine.value?.config.remote ? { 'X-BQ-Studio': '1' } : undefined
+    )
+      .then((list) => (engines.value = list))
+      .catch(() => {})
   try {
     await readSaved()
   } catch (e) {

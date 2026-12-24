@@ -14,8 +14,8 @@ import (
 	"bqtrain/internal/studio"
 )
 
-// Downloads the official per-platform engine to a disposable root. Checks the
-// same install, startup, authorization and shutdown as the desktop application.
+// Downloads the official per-platform engine to a disposable root. Python only builds
+// the synthetic test fixture. The gateway and llama-server run without Studio.
 func TestGGUFWorkflow(t *testing.T) {
 	if os.Getenv("BQTRAIN_GGUF_TEST") != "1" {
 		t.Skip("requires network and Studio Python")
@@ -37,6 +37,7 @@ func TestGGUFWorkflow(t *testing.T) {
 	if cfg.Python == "" {
 		t.Fatal("no Studio interpreter found")
 	}
+	converter := a.State().LlamaDir
 	if err = a.Install("llama", cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -65,6 +66,11 @@ func TestGGUFWorkflow(t *testing.T) {
 	}
 	cmd := exec.CommandContext(ctx, s.Python, "-I", "-B", filepath.Join(cwd, "scripts", "smoke_gguf.py"))
 	cmd.Dir = root
+	// Official runtime archives omit the Python converter.
+	if env := os.Getenv("BQTRAIN_TEST_CONVERTER"); env != "" {
+		converter = filepath.Dir(env)
+	}
+	cmd.Env = append(os.Environ(), "BQTRAIN_TEST_CONVERTER="+filepath.Join(converter, "convert_hf_to_gguf.py"))
 	cmd.Stdin = strings.NewReader(s.Base + "\n")
 	out, err := cmd.CombinedOutput()
 	safe := strings.ReplaceAll(string(out), s.Base, "<local service>")
@@ -72,12 +78,8 @@ func TestGGUFWorkflow(t *testing.T) {
 		t.Fatalf("%s: %s", err, safe)
 	}
 	t.Log(strings.TrimSpace(safe))
-	client, err := a.connected()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := shutdownWarning(ctx, client); got != "" {
-		t.Fatal("unexpected idle shutdown warning", got)
+	if a.State().PID != 0 || a.State().Origin != "" {
+		t.Fatal("GGUF launched Studio")
 	}
 	if err = a.Stop(); err != nil || a.State().Phase != "stopped" {
 		t.Fatal("service did not stop", err)

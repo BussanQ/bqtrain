@@ -4,6 +4,8 @@ import { query, repoId, type HubRecord, type Kind } from './catalog'
 interface Health {
   hub_source?: string
   hub_proxy?: string
+  native?: boolean
+  mirror?: boolean
   modelscope_pages?: { aliases: Record<string, Record<string, string>>; orgs: Record<string, string> }
 }
 export interface HubSource {
@@ -18,7 +20,7 @@ export async function hubSource(): Promise<HubSource> {
   const proxy =
     health.hub_proxy && /^\/api\/hub\/proxy\/[a-z0-9]+$/i.test(health.hub_proxy) ? health.hub_proxy : ''
   return {
-    name: modelScope ? 'ModelScope' : proxy ? 'Hub 镜像' : 'Hugging Face',
+    name: modelScope ? 'ModelScope' : (health.native ? health.mirror : proxy) ? 'Hub 镜像' : 'Hugging Face',
     base: modelScope ? '/api/hub/modelscope' : proxy,
     modelScope,
     links: health.modelscope_pages,

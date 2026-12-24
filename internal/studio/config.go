@@ -2,27 +2,32 @@ package studio
 
 import (
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	_ "github.com/mattn/go-sqlite3"
 )
 
 type Config struct {
-	Python       string `json:"python"`
-	Remote       string `json:"remote"`
-	Port         int    `json:"port"`
-	Tools        bool   `json:"tools"`
-	AutoStart    bool   `json:"autoStart"`
-	ShareHub     bool   `json:"shareHub"`
-	CacheDir     string `json:"cacheDir"`
-	LlamaDir     string `json:"llamaDir"`
-	EmbedBackend string `json:"embedBackend"`
+	StudioInference bool   `json:"studioInference,omitempty"`
+	Python          string `json:"python"`
+	Remote          string `json:"remote"`
+	Port            int    `json:"port"`
+	Tools           bool   `json:"tools"`
+	AutoStart       bool   `json:"autoStart"`
+	ShareHub        bool   `json:"shareHub"`
+	CacheDir        string `json:"cacheDir"`
+	LlamaDir        string `json:"llamaDir"`
+	EmbedBackend    string `json:"embedBackend"`
 }
 
 func Root() (string, error) {
@@ -58,7 +63,16 @@ func Load(root string) (Config, error) {
 	if err = json.Unmarshal(data, &cfg); err != nil {
 		return cfg, fmt.Errorf("配置文件读取失败，请在运行环境中重新保存设置: %w", err)
 	}
-	return cfg, cfg.Validate()
+	return cfg, cfg.ValidateRuntime()
+}
+
+// A previously selected interpreter can be moved or removed. It is only
+// required on a Studio launch, never for opening an existing GGUF workspace.
+func (c Config) ValidateRuntime() error {
+	if !c.StudioInference && c.Remote == "" && filepath.IsAbs(c.Python) {
+		c.Python = ""
+	}
+	return c.Validate()
 }
 func (c Config) Validate() error {
 	if c.Port < 0 || c.Port > 65535 || c.Port > 0 && c.Port < 1024 {
@@ -96,8 +110,18 @@ func (c Config) Validate() error {
 	}
 	return nil
 }
+
+// Preserve a previously selected interpreter when it is temporarily missing.
+// A new explicit selection still has to be an executable.
+func (c Config) ValidateChange(previous Config) error {
+	if c.Python == previous.Python {
+		return c.ValidateRuntime()
+	}
+	return c.Validate()
+}
 func (c Config) Save(root string) error {
-	if err := c.Validate(); err != nil {
+	previous, _ := Load(root)
+	if err := c.ValidateChange(previous); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(c, "", "  ")
@@ -246,12 +270,41 @@ func environment(root, python string, c Config) []string {
 
 // This is BQTrain's own private local installation. No access to any other
 // Studio auth directory or a user's saved browser credentials.
+func newWorkspace(root string) (bool, error) {
+	_, dbErr := os.Stat(filepath.Join(root, "studio", "auth", "auth.db"))
+	first := os.IsNotExist(dbErr)
+	// A native Hub token may have created only the credential key before
+	// Studio's first launch. Never initialize over an existing account.
+	if dbErr == nil {
+		u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(root, "studio", "auth", "auth.db"))}
+		if db, e := sql.Open("sqlite3", u.String()+"?mode=ro"); e == nil {
+			defer db.Close()
+			var virgin bool
+			if db.QueryRow("SELECT count(*)=1 AND min(name)='app_secrets' FROM sqlite_master WHERE type='table'").Scan(&virgin) == nil && virgin {
+				first = true
+			}
+		}
+	}
+	if dbErr != nil && !first {
+		return false, dbErr
+	}
+	return first, nil
+}
+
+// A Studio workspace with an existing account and no desktop key needs
+// an interactive login. Never expose the owner database to a member.
+func RequiresLogin(root string) bool {
+	if key, e := os.ReadFile(filepath.Join(root, "local.key")); e == nil && len(key) > 0 {
+		return false
+	}
+	fresh, e := newWorkspace(root)
+	return e != nil || !fresh
+}
 func credential(root string) (string, bool, error) {
 	path := filepath.Join(root, "local.key")
 	data, err := os.ReadFile(path)
-	_, dbErr := os.Stat(filepath.Join(root, "studio", "auth", "auth.db"))
-	first := os.IsNotExist(dbErr)
-	if dbErr != nil && !first {
+	first, dbErr := newWorkspace(root)
+	if dbErr != nil {
 		return "", false, dbErr
 	}
 	if err == nil {

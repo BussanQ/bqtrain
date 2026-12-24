@@ -371,7 +371,7 @@ onUnmounted(() => {
           <h2>正在启动 BQTrain</h2>
           <p class="row">
             <Loader2 :size="15" class="spin" />
-            正在连接 Python 运行环境
+            正在启动本地网关
           </p>
           <button @click="navigate('runtime')">
             查看启动日志

@@ -100,6 +100,7 @@ test('媒体附件和工具轨迹按顺序重放，工具授权、知识库范�
     ...defaults(),
     toolsEnabled: true,
     codeToolsEnabled: true,
+    webFetchToolsEnabled: true,
     ragEnabled: true,
     ragSource: { type: 'kb', kbId: 'k' },
     mcpEnabledForChat: true,
@@ -123,6 +124,11 @@ test('媒体附件和工具轨迹按顺序重放，工具授权、知识库范�
   assert.equal(payload.messages[3].content, '2')
   assert.equal(payload.messages[4].content, '工具后')
   assert.equal(payload.rag_scope.kb_id, 'k')
+  assert.equal(payload.enable_tools, true)
+  assert.deepEqual(payload.enabled_tools, ['web_search', 'python', 'terminal', 'edit_file', 'search_knowledge_base'])
+  assert.equal(payload.sandbox_level, 'high')
+  assert.equal(payload.tool_call_timeout, settings.toolTimeout)
+  assert.equal(payload.max_tool_calls_per_message, settings.toolLimit)
   assert.equal(payload.confirm_tool_calls, true)
   assert.equal(payload.permission_mode, 'ask')
   assert.deepEqual(payload.mcp_server_ids, ['s'])

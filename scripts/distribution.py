@@ -71,8 +71,8 @@ def source():
     """.split()
     paths = [ROOT / path for path in fixed]
     for pattern in (
-        "*.go", "*.m", "internal/studio/*.go", "internal/gateway/*.go",
-        "scripts/*.py", "docs/*.md", "frontend/tests/*.mjs",
+        "*.go", "*.m", "internal/studio/*.go", "internal/gateway/*.go", "internal/native/*.go",
+        "scripts/*.py", "scripts/*.cjs", "docs/*.md", "frontend/tests/*.mjs",
         "frontend/src/**/*.ts", "frontend/src/**/*.vue", "frontend/src/**/*.css",
         "frontend/src/**/*.mjs", "frontend/src/**/*.mts",
     ):

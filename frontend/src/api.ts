@@ -3,6 +3,7 @@ import { EventDecoder } from './events'
 
 export interface Config {
   python: string
+  studioInference?: boolean
   remote: string
   port: number
   tools: boolean
@@ -13,6 +14,7 @@ export interface Config {
   embedBackend?: string
 }
 export interface Engine {
+  studioLogin?: boolean
   passwordRequired?: boolean
   managedLogin?: boolean
   phase: 'stopped' | 'starting' | 'running' | 'stopping' | 'error' | 'login' | 'installing'
@@ -27,7 +29,7 @@ export interface Engine {
   canInstall: boolean
   canInstallLlama: boolean
   llamaDir: string
-  llamaSource: '' | 'shared' | 'private' | 'selected'
+  llamaSource: '' | 'shared' | 'private' | 'selected' | 'system'
   config: Config
   candidates: string[]
 }
@@ -39,6 +41,7 @@ interface Desktop {
   ValidateConfig(config: Config): Promise<void>
   Configure(config: Config): Promise<void>
   Start(): Promise<void>
+  StartStudio(): Promise<void>
   Install(component: 'studio' | 'llama', config: Config): Promise<void>
   Stop(): Promise<void>
   Login(username: string, password: string): Promise<void>
@@ -77,6 +80,8 @@ export async function refreshState() {
 }
 let stateRequest = 0
 export const connected = () => engine.value?.phase === 'running'
+export const studioConnected = () =>
+  connected() && !!(engine.value?.config.remote || (engine.value?.pid && !engine.value.studioLogin))
 export const route = reactive({ page: 'chat', params: {} as Record<string, string>, key: 0 })
 export function navigate(page: string, params: Record<string, string> = {}) {
   Object.assign(route, { page, params, key: route.key + 1 })
@@ -116,6 +121,17 @@ export async function external(url: string) {
   if (!/^https?:\/\//i.test(url)) throw new Error('仅支持打开 HTTP 或 HTTPS 链接')
   return desktop().External(url)
 }
+export async function startStudio() {
+  try {
+    await desktop().StartStudio()
+    await refreshState()
+    return true
+  } catch (error) {
+    alertError(error)
+    await refreshState()
+    return false
+  }
+}
 export async function openStudio(path = '/') {
   try {
     await desktop().OpenStudio(path)
@@ -141,7 +157,7 @@ export async function copy(text: string) {
 
 export function blobURL(path: string) {
   const b = engine.value?.base
-  if (!b) throw new Error('Studio 尚未连接')
+  if (!b) throw new Error('运行环境尚未连接')
   if (!/^\/(api|v1)\//.test(path)) throw new Error('无效的资源路径')
   return b + path
 }
@@ -166,6 +182,23 @@ export async function request(
   signal?: AbortSignal
 ) {
   const h = new Headers(headers)
+  // Explicit visits opt in to Studio services. Passive polling never boots Python.
+  const localPage =
+    ['chat', 'models', 'monitor', 'runtime', 'more'].includes(route.page) ||
+    (route.page === 'settings' && ['', 'general', 'hub', 'inference'].includes(route.params.tab || ''))
+  const studioAction =
+    /^\/api\/(?:rag\/(?!knowledge-bases)|chat\/(?:attachment-originals|research-runs)|providers\/models|characters\/(?!chats\/)|inference\/(?:tools|images|video|audio)|models\/remote-code-scan|hub\/(?:checkpoint-update|sdxl-checkpoint))/.test(
+      path
+    ) ||
+    (path.startsWith('/api/chat/projects') && (body !== undefined || method === 'DELETE'))
+  if (
+    !engine.value?.config.remote &&
+    (!localPage || studioAction) &&
+    !path.startsWith('/api/scheduled-tasks/runs') &&
+    (!path.match(/^\/api\/train\/(diffusion\/)?status/) || ['train', 'runs'].includes(route.page))
+  ) {
+    h.set('X-BQ-Studio', '1')
+  }
   const init: RequestInit = {
     method: method ?? (body === undefined ? 'GET' : 'POST'),
     headers: h,
@@ -186,7 +219,7 @@ export async function request(
     response = await fetch(url, init)
   } catch (err) {
     if (signal?.aborted) throw new DOMException('已取消', 'AbortError')
-    throw new Error('无法访问 Studio，请检查运行环境和网络连接')
+    throw new Error('无法访问服务，请检查运行环境和网络连接')
   }
   if (!response.ok) {
     const raw = await response.text()
@@ -236,7 +269,7 @@ export async function stream(
     return
   }
   const reader = response.body?.getReader()
-  if (!reader) throw new Error('Studio 未返回数据流')
+  if (!reader) throw new Error('服务未返回数据流')
   const utf8 = new TextDecoder()
   const events = new EventDecoder(onEvent)
   try {

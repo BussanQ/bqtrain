@@ -278,6 +278,7 @@ export function mergeInventory(rows: LocalModel[], caches: CachedModel[]): Local
       [...merged.values()].find(
         (row) =>
           row.source === 'hf_cache' &&
+          (!cache.inventory_id || !row.inventory_id || row.inventory_id === cache.inventory_id) &&
           row.model_id === cache.repo_id &&
           cachePath &&
           (cachePath === modelCache(row) ||

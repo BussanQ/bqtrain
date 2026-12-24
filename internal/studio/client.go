@@ -26,6 +26,8 @@ type Client struct {
 	nextRefresh time.Time
 }
 
+var ErrCredentials = errors.New("Studio 登录凭据无效，请检查账号或密码")
+
 var ErrChangeRequired = errors.New("首次登录需要设置新密码")
 
 type tokens struct {
@@ -71,8 +73,11 @@ func (c *Client) auth(ctx context.Context, endpoint string, body any) (tokens, e
 		return tokens{}, err
 	}
 	defer res.Body.Close()
+	if res.StatusCode == 401 || res.StatusCode == 403 {
+		return tokens{}, ErrCredentials
+	}
 	if res.StatusCode != http.StatusOK {
-		return tokens{}, fmt.Errorf("Studio 身份验证失败（HTTP %d），请检查账号或密码", res.StatusCode)
+		return tokens{}, fmt.Errorf("Studio 暂时无法认证（HTTP %d），请稍后重试", res.StatusCode)
 	}
 	var t tokens
 	if err = json.NewDecoder(io.LimitReader(res.Body, 1<<20)).Decode(&t); err != nil || t.Access == "" {
@@ -134,7 +139,7 @@ func ValidPath(path string) bool {
 	if strings.Contains(u.Path, "//") {
 		ok := false
 		for _, prefix := range []string{
-			"/api/models/config/", "/api/models/loras/", "/api/models/check-vision/",
+			"/api/picker/chat-template/", "/api/models/config/", "/api/models/loras/", "/api/models/check-vision/",
 			"/api/models/check-embedding/", "/api/inference/models/", "/v1/models/",
 		} {
 			if strings.HasPrefix(u.Path, prefix+"/") && !strings.Contains(u.Path[len(prefix):], "//") {

@@ -12,7 +12,7 @@ import {
   RotateCcw,
   Trash2,
 } from 'lucide-vue-next'
-import { api, confirmAction, engine, external, notify } from '../api'
+import { api, studioConnected, confirmAction, engine, external, notify, startStudio } from '../api'
 import { errorText, size } from './catalog'
 
 interface Job {
@@ -97,6 +97,7 @@ const llama = ref<Llama>()
 const backend = ref<Backend>()
 const choice = ref('')
 const llamaBusy = ref(false)
+const checkingRelease = ref(false)
 const llamaError = ref('')
 const changeLog = ref<{ changes: { summary: string }[]; release_url?: string; error?: string }>()
 const engines = ref<Managed[]>([])
@@ -105,6 +106,9 @@ const current = ref('')
 const options = computed(() => backend.value?.options.filter((v) => v.applies_to_host) || [])
 const selected = computed(() => options.value.find((v) => v.backend === choice.value))
 const changing = computed(() => llama.value?.job.state === 'running' || llamaBusy.value)
+const checkingBackend = computed(
+  () => changing.value || (checkingRelease.value && (!!engine.value?.config.remote || !!engine.value?.config.studioInference))
+)
 const ops = {
   install: '安装',
   repair: '修复',
@@ -154,22 +158,23 @@ async function save() {
     settingsBusy.value = false
   }
 }
+async function readBackend(suffix = '') {
+  const value = await api<Backend>('/api/llama/backend' + suffix)
+  backend.value = value
+  choice.value = value.backend_request
+}
 async function check(force = true) {
   llamaError.value = ''
-  llamaBusy.value = true
+  checkingRelease.value = true
   try {
     const suffix = force ? '?force_refresh=true' : ''
-    const report = await api<Llama>('/api/llama/update-status' + suffix)
+    const [report] = await Promise.all([api<Llama>('/api/llama/update-status' + suffix), readBackend(suffix)])
     llama.value = report
-    if (report.job.state !== 'running') {
-      backend.value = await api<Backend>('/api/llama/backend' + suffix)
-      choice.value = backend.value.backend_request
-    }
     if (force) changeLog.value = undefined
   } catch (e) {
     llamaError.value = errorText(e)
   } finally {
-    llamaBusy.value = false
+    checkingRelease.value = false
     schedule()
   }
 }
@@ -181,12 +186,17 @@ async function releaseNotes() {
   }
 }
 async function applyLlama(switching = false) {
-  const question = switching ? '切换到 ' + choice.value + ' 后端？' : '更新 llama.cpp 组件及相关语音运行时？'
+  const native = !engine.value?.config.remote && !engine.value?.config.studioInference
+  const question = switching
+    ? '切换到 ' + choice.value + ' 后端？' + (native ? ' 重新加载模型后生效。' : '')
+    : native
+      ? '安装官方新版 llama.cpp？已有版本会保留，重新加载模型后生效。'
+      : '更新 llama.cpp 组件及相关语音运行时？'
   const directory = engine.value?.config.remote ? '' : engine.value?.llamaDir
   if (
     !(await confirmAction(
       question +
-        ' 此操作会替换本安装中的可执行文件，所有使用此运行时的用户都会受影响。' +
+        (!native ? ' 此操作会替换本安装中的可执行文件，所有使用此运行时的用户都会受影响。' : '') +
         (directory ? '\n当前引擎目录为 ' + directory : ''),
       '更新推理环境'
     ))
@@ -200,7 +210,10 @@ async function applyLlama(switching = false) {
     )
     if (!result.started) throw new Error(result.message || result.reason || '更新未启动。')
     if (llama.value) llama.value.job = result.job
-    notify('推理组件更新已启动。')
+    if (switching && native) {
+      notify('后端设置已保存，重新加载模型后生效。')
+      await readBackend()
+    } else notify('推理组件更新已启动。')
   } catch (e) {
     notify(errorText(e), 'error')
   } finally {
@@ -226,7 +239,7 @@ function schedule() {
   if (!jobs && !checking) return
   timer = window.setTimeout(() => {
     if (jobs && !current.value) void readEngines()
-    if (checking && !llamaBusy.value) void check(false)
+    if (checking && !llamaBusy.value && !checkingRelease.value) void check(false)
   }, 2000)
 }
 async function perform(en: Managed, op: keyof typeof ops) {
@@ -251,8 +264,9 @@ async function perform(en: Managed, op: keyof typeof ops) {
   }
 }
 onMounted(() => {
+  void check(false)
   void readSettings()
-  void readEngines()
+  if (studioConnected() || engine.value?.config.studioInference) void readEngines()
 })
 onBeforeUnmount(() => {
   stopped = true
@@ -329,8 +343,8 @@ onBeforeUnmount(() => {
           <h2>llama.cpp</h2>
           <p class="hint">GGUF 推理 · {{ backend?.backend || '默认后端' }} {{ llama?.installed_tag }}</p>
         </div>
-        <button class="secondary" :disabled="changing" @click="check()">
-          <RefreshCw :size="14" :class="{ spin: llamaBusy }" />
+        <button class="secondary" :disabled="changing || checkingRelease" @click="check()">
+          <RefreshCw :size="14" :class="{ spin: llamaBusy || checkingRelease }" />
           检查后端与更新
         </button>
       </div>
@@ -345,7 +359,7 @@ onBeforeUnmount(() => {
           <button
             class="primary"
             v-if="llama.update_available || llama.backend_migration_available"
-            :disabled="changing"
+            :disabled="changing || checkingRelease"
             @click="applyLlama()"
           >
             <ArrowDownToLine :size="14" />
@@ -365,33 +379,6 @@ onBeforeUnmount(() => {
             <ArrowUpRight :size="13" />
           </button>
         </div>
-        <div class="row" v-if="backend?.supported && !backend.env_backend && options.length">
-          <select aria-label="llama.cpp 后端" class="push" v-model="choice" :disabled="changing">
-            <option
-              v-for="option in options"
-              :key="option.backend"
-              :value="option.backend"
-              :disabled="!option.available"
-              :title="option.unavailable_detail"
-            >
-              {{ option.backend === 'auto' ? '自动选择' : option.backend.toUpperCase() }}
-              {{ option.resolved_backend || '' }}
-              {{ option.download_size_bytes ? ' · ' + size(option.download_size_bytes) : '' }}
-            </option>
-          </select>
-          <button
-            class="secondary"
-            :disabled="
-              changing || !selected?.available || (choice === backend.backend_request && backend.selection_applied)
-            "
-            @click="applyLlama(true)"
-          >
-            切换后端
-          </button>
-        </div>
-        <p class="hint" v-if="backend?.env_backend">
-          环境变量固定使用 {{ backend.env_backend }}，无法在此处切换。
-        </p>
         <p v-if="llama.job.message || llama.job.error" :class="llama.job.error ? 'bad' : 'hint'">
           {{ llama.job.error || llama.job.message }}
         </p>
@@ -403,6 +390,33 @@ onBeforeUnmount(() => {
         />
         <p class="hint" v-if="llama.job.reload_required">需重新加载模型。</p>
       </template>
+      <div class="row" v-if="backend?.supported && !backend.env_backend && options.length">
+        <select aria-label="llama.cpp 后端" class="push" v-model="choice" :disabled="checkingBackend">
+          <option
+            v-for="option in options"
+            :key="option.backend"
+            :value="option.backend"
+            :disabled="!option.available"
+            :title="option.unavailable_detail"
+          >
+            {{ option.backend === 'auto' ? '自动选择' : option.backend.toUpperCase() }}
+            {{ option.resolved_backend || '' }}
+            {{ option.download_size_bytes ? ' · ' + size(option.download_size_bytes) : '' }}
+          </option>
+        </select>
+        <button
+          class="secondary"
+          :disabled="
+            checkingBackend || !selected?.available || (choice === backend.backend_request && backend.selection_applied)
+          "
+          @click="applyLlama(true)"
+        >
+          切换后端
+        </button>
+      </div>
+      <p class="hint" v-if="backend?.env_backend">
+        环境变量固定使用 {{ backend.env_backend }}，无法在此处切换。
+      </p>
     </article>
     <header class="row">
       <h2 class="push">可选引擎</h2>
@@ -410,6 +424,17 @@ onBeforeUnmount(() => {
         <RefreshCw :size="15" />
       </button>
     </header>
+    <button
+      class="secondary"
+      v-if="!engine?.config.remote && !engine?.pid"
+      @click="
+        startStudio().then((ok) => {
+          if (ok) void readEngines()
+        })
+      "
+    >
+      启动 Studio 管理其他引擎
+    </button>
     <div class="error-box" v-if="enginesError">{{ enginesError }}</div>
     <article v-for="en in engines" :key="en.engine" class="panel engine">
       <div class="wrap-row">

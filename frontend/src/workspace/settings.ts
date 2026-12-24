@@ -4,7 +4,7 @@ import { errorText, useLoad, useAction } from './common'
 export const settingsBase = '/api/settings/'
 /** Settings are scoped individually: a member may have a mix of account and
  * read-only owner settings on the same screen. */
-export function useSettings(keys: string[]) {
+export function useSettings(keys: string[] | (() => string[])) {
   const state = reactive<Record<string, any>>({})
   const errors = reactive<Record<string, string>>({})
   const action = useAction()
@@ -19,7 +19,7 @@ export function useSettings(keys: string[]) {
     }
   }
   const load = useLoad(async () => {
-    await Promise.all(keys.map(fetchSetting))
+    await Promise.all((typeof keys === 'function' ? keys() : keys).map(fetchSetting))
   })
   function commit(key: string, body: unknown, method = 'PUT', after?: () => void) {
     return action.perform(async () => {

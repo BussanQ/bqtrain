@@ -120,8 +120,17 @@ func (a *App) Download(path, name, body string) (bool, error) {
 func (a *App) PickFolderGrant() (string, error) {
 	a.mu.Lock()
 	p := a.proc
+	local := a.local
 	running := a.state.Phase == "running"
 	a.mu.Unlock()
+	if running && p == nil && local != nil {
+		if _, err := local.ensure(a.ctx); err != nil {
+			return "", err
+		}
+		a.mu.Lock()
+		p = a.proc
+		a.mu.Unlock()
+	}
 	if !running || p == nil {
 		return "", errors.New("仅可关联本地服务上的目录")
 	}

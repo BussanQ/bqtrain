@@ -16,7 +16,7 @@ import {
   Image,
   Wrench,
 } from 'lucide-vue-next'
-import { api, navigate, pick } from '../api'
+import { api, engine, navigate, pick, startStudio } from '../api'
 import { humanError, modelKey, shortName } from './protocol'
 import type { Chat } from './useChat'
 import Dialog from './Dialog.vue'
@@ -102,6 +102,17 @@ function go(page: string, p?: Record<string, string>) {
     :width="620"
     @close="chat.close"
   >
+    <button
+      v-if="!engine?.config.remote && !engine?.pid && engine?.python"
+      class="secondary"
+      @click="
+        startStudio().then((ok) => {
+          if (ok) void chat.models.refresh()
+        })
+      "
+    >
+      启动 Studio 查看其他模型和提供商
+    </button>
     <div class="filters">
       <div class="query">
         <Search :size="16" />

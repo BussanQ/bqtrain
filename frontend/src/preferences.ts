@@ -1,5 +1,5 @@
 import { reactive, ref, watchEffect, watch } from 'vue'
-import { api, connected, engine } from './api'
+import { api, studioConnected, connected, engine } from './api'
 type Prefs = {
   accent: 'teal' | 'ocean' | 'indigo' | 'clay'
   theme: 'light' | 'dark' | 'system'
@@ -44,11 +44,12 @@ export async function refreshLive(reload = false) {
   const base = engine.value?.base
   if (!connected() || !base || reading === base) return
   reading = base
+  const studio = studioConnected()
   try {
     const [system, llm, media, hw] = await Promise.all([
       api('/api/system'),
-      api('/api/train/status').catch(() => null),
-      api('/api/train/diffusion/status').catch(() => null),
+      studio ? api('/api/train/status').catch(() => null) : null,
+      studio ? api('/api/train/diffusion/status').catch(() => null) : null,
       reload || !live.hw ? api('/api/system/hardware').catch(() => null) : live.hw,
     ])
     const training = media?.active

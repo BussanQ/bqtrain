@@ -23,23 +23,35 @@ type Gateway struct {
 	key    string
 	host   string
 	client *studio.Client
+	local  func(http.ResponseWriter, *http.Request) *studio.Client
 }
 
 func Open(client *studio.Client) (*Gateway, error) {
+	return open(client, nil)
+}
+func OpenLocal(route func(http.ResponseWriter, *http.Request) *studio.Client) (*Gateway, error) {
+	return open(nil, route)
+}
+func open(client *studio.Client, route func(http.ResponseWriter, *http.Request) *studio.Client) (*Gateway, error) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
 	key := make([]byte, 32)
 	rand.Read(key)
-	g := &Gateway{host: listener.Addr().String(), client: client, key: "/" + base64.RawURLEncoding.EncodeToString(key)}
+	g := &Gateway{local: route, host: listener.Addr().String(), client: client, key: "/" + base64.RawURLEncoding.EncodeToString(key)}
 	g.Base = "http://" + g.host + g.key
 	g.server = http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 65536}
 	go g.server.Serve(listener)
 	return g, nil
 }
 
-func (g *Gateway) Close() { g.server.Close(); g.client.Close() }
+func (g *Gateway) Close() {
+	g.server.Close()
+	if g.client != nil {
+		g.client.Close()
+	}
+}
 
 const headers = "Content-Type, Accept, Range, X-Unsloth-Events, X-HF-Token, X-Unsloth-HF-Token, Last-Event-ID, X-Request-ID, X-Unsloth-Device-Id, X-Unsloth-Project-Access, X-Unsloth-Native-Path-Lease"
 
@@ -66,7 +78,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Content-Disposition, X-Request-ID, Retry-After, Link")
 	switch r.Method {
 	case http.MethodOptions:
-		w.Header().Set("Access-Control-Allow-Headers", headers)
+		w.Header().Set("Access-Control-Allow-Headers", headers+", X-BQ-Studio")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE")
 		w.Header().Set("Access-Control-Max-Age", "300")
 		w.WriteHeader(204)
@@ -89,6 +101,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.Add(key, v)
 		}
 	}
+	explicit := r.Header.Get("X-BQ-Studio") == "1"
 	r.Header = h
 	r.URL, _ = url.ParseRequestURI(path)
 	if r.ContentLength > 0 && r.ContentLength <= 1<<20 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
@@ -100,7 +113,18 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }
 		r.Body, _ = r.GetBody()
 	}
-	res, err := g.client.Do(r)
+	client := g.client
+	if g.local != nil {
+		if explicit {
+			r.Header.Set("X-BQ-Studio", "1")
+		}
+		client = g.local(w, r)
+		r.Header.Del("X-BQ-Studio")
+		if client == nil {
+			return
+		}
+	}
+	res, err := client.Do(r)
 	if err != nil {
 		if r.Context().Err() == nil {
 			http.Error(w, "Studio 连接中断，请在运行环境中检查服务", 502)

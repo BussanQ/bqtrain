@@ -30,6 +30,7 @@ import {
   refreshState,
   route,
   saveText,
+  startStudio,
   type Config,
 } from '../api'
 
@@ -122,7 +123,7 @@ async function perform(action: 'start' | 'stop' | 'install' | 'llama' | 'save' |
     if (install) {
       const engineOnly = action === 'llama'
       const body = engineOnly
-        ? '使用当前 Studio Python 下载并验证适合本机的 llama.cpp。完成后将切换到 BQTrain 专用目录中的引擎，保留原来的安装。'
+        ? '从 llama.cpp 官方仓库下载并校验适合本机的版本。完成后将切换到 BQTrain 专用目录中的引擎，保留原来的安装。'
         : '使用 uv 在 BQTrain 专用目录下载并安装独立的 Studio 及训练依赖，可能占用数 GB 磁盘。原有 Python 环境不会被删除。'
       if (
         !(await confirmAction(
@@ -173,7 +174,7 @@ async function browse() {
     <div class="page-head">
       <div>
         <h1>运行环境</h1>
-        <p class="muted">本地 Python 服务与远程 Studio 连接</p>
+        <p class="muted">本地 GGUF 可独立运行，训练和其他 Studio 功能按需启动 Python 服务。</p>
       </div>
       <button class="secondary" @click="desktop().OpenHome()">
         <FolderOpen :size="16" />
@@ -188,12 +189,22 @@ async function browse() {
           <Terminal v-else />
         </div>
         <div class="grow">
-          <h2>{{ engine.config.remote ? '远程 Studio' : '本地 Studio' }} · {{ desc }}</h2>
+          <h2>
+            {{ engine.config.remote ? '远程 Studio' : engine.pid ? '本地运行时与 Studio' : '本地运行时' }} ·
+            {{ desc }}
+          </h2>
           <div class="row detail">
             <span class="truncate">{{ engine.origin || engine.home }}</span>
             <span v-if="engine.pid">PID {{ engine.pid }}</span>
           </div>
         </div>
+        <button
+          v-if="running && !engine.config.remote && !engine.pid && engine.python"
+          class="secondary"
+          @click="startStudio"
+        >
+          启动 Studio
+        </button>
         <button v-if="running && route.page === 'runtime'" @click="navigate('chat')">
           进入对话
           <ChevronRight :size="15" />
@@ -202,14 +213,14 @@ async function browse() {
           <Square :size="14" />
           {{ phase === 'installing' ? '取消安装' : engine.config.remote ? '断开' : '停止' }}
         </button>
-        <button v-if="!active" class="primary" :disabled="busy || progress || noRuntime" @click="perform('start')">
+        <button v-if="!active" class="primary" :disabled="busy || progress" @click="perform('start')">
           <Play :size="15" />
           {{ remote ? '连接' : '启动服务' }}
         </button>
       </div>
       <p class="warn" v-if="engine.error">{{ engine.error }}</p>
-      <div v-if="phase === 'login'" class="login">
-        <p class="muted">使用该 Studio 的账号登录。远程密码仅用于本次连接。</p>
+      <div v-if="phase === 'login' || engine.studioLogin" class="login">
+        <p class="muted">{{ engine.studioLogin ? '登录后可使用 Studio 功能。已有的本地 GGUF 会话可继续使用。' : '使用该 Studio 的账号登录。远程密码仅用于本次连接。' }}</p>
         <form v-if="engine.passwordRequired" class="stack" @submit.prevent="perform('login')">
           <p>首次登录请设置新密码。</p>
           <input
@@ -279,7 +290,7 @@ async function browse() {
         </div>
         <label class="check">
           <input v-model="draft.tools" type="checkbox" />
-          允许在对话中按需开启工具调用
+          允许在对话中按需开启工具调用（自动连接本地 Studio）
         </label>
         <div>
           <label class="check">
@@ -290,6 +301,10 @@ async function browse() {
         </div>
         <details>
           <summary>模型缓存、嵌入后端与 llama.cpp 路径</summary>
+          <label class="check">
+            <input type="checkbox" v-model="draft.studioInference" />
+            使用 Studio 推理与模型库（需要 Python，支持 Xet 和专用模型）
+          </label>
           <div class="stack" style="margin-top: 14px">
             <label v-if="!draft.shareHub">
               Hugging Face 模型缓存目录
@@ -337,7 +352,7 @@ async function browse() {
         </details>
         <div class="install between">
           <div>
-            <h3>{{ noRuntime ? '未检测到运行时' : '独立安装' }}</h3>
+            <h3>{{ noRuntime ? '未检测到 Studio Python' : '独立安装' }}</h3>
             <p>
               {{
                 engine.canInstall
@@ -371,7 +386,7 @@ async function browse() {
               {{
                 engine.llamaSource === 'private'
                   ? '独立安装'
-                  : engine.llamaSource === 'shared'
+                  : ['shared', 'system'].includes(engine.llamaSource)
                     ? '复用已有引擎'
                     : engine.llamaSource === 'selected'
                       ? '指定目录'
@@ -379,12 +394,10 @@ async function browse() {
               }}
             </h3>
             <p v-if="engine.llamaDir" class="engine-path">{{ engine.llamaDir }}</p>
-            <p v-if="engine.llamaSource === 'shared' || engine.llamaSource === 'selected'">
-              更新共享引擎时，使用同一目录的其他应用也会受影响。
+            <p v-if="['shared', 'system'].includes(engine.llamaSource) || engine.llamaSource === 'selected'">
+              本地更新仅安装到专用目录，保留现有引擎。
             </p>
-            <p v-else-if="!engine.llamaSource">
-              需要 Studio Python，可在上方指定已有 llama.cpp 目录。MLX 模型无需此引擎。
-            </p>
+            <p v-else-if="!engine.llamaSource">可直接安装或在上方指定已有 llama.cpp 目录。GGUF 无需 Python。</p>
             <p v-if="!engine.llamaSource && engine.canInstallLlama === false" class="warn">
               专用目录已存在且没有找到可执行文件，请检查数据目录下的 llama.cpp。
             </p>
@@ -393,7 +406,7 @@ async function browse() {
             v-if="engine.canInstallLlama"
             class="secondary"
             @click="perform('llama')"
-            :disabled="busy || progress || noRuntime"
+            :disabled="busy || progress"
           >
             <Download :size="15" />
             安装独立引擎
@@ -421,7 +434,7 @@ async function browse() {
           <button v-if="!active" class="secondary" :disabled="!changed || busy" @click="perform('save')">
             保存配置
           </button>
-          <button class="primary" :disabled="busy || progress || noRuntime" @click="perform('start')">
+          <button class="primary" :disabled="busy || progress" @click="perform('start')">
             <RefreshCw v-if="active" :size="14" />
             {{ active ? '应用并重启' : '保存并连接' }}
           </button>
