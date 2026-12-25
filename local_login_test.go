@@ -154,3 +154,56 @@ func TestStudioLoginIsolation(t *testing.T) {
 		t.Fatal("did not recover")
 	}
 }
+
+func TestModelStudioRequirement(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HF_HUB_CACHE", "")
+	root := t.TempDir()
+	a := localApp(t, root, studio.Config{})
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{"org/Model", true},
+		{"org/Model-MLX", true},
+		{filepath.Join(root, "adapter.safetensors"), true},
+		{filepath.Join(root, "missing.gguf"), false},
+		{filepath.Join(root, "missing"), false},
+		{"", false},
+	} {
+		status, body := requestLocal(a.State().Base, "/api/inference/load", "POST", data{"model_path": tc.path}, false)
+		if got := status == 503 && strings.Contains(body, `"code":"model_requires_studio"`); got != tc.want {
+			t.Fatalf("%s: %d %s", tc.path, status, body)
+		}
+	}
+	if a.State().PID != 0 || len(a.Logs()) != 0 {
+		t.Fatal("load request started Studio")
+	}
+}
+
+func TestModelStudioBrowser(t *testing.T) {
+	if os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
+		t.Skip("requires built frontend and Chromium")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HF_HUB_CACHE", "")
+	root := t.TempDir()
+	dir := filepath.Join(root, "models", "Demo-Checkpoint")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for file, body := range map[string]string{
+		filepath.Join(dir, "config.json"):          "{}",
+		filepath.Join(dir, "model.safetensors"):    "fixture",
+		filepath.Join(root, "models", "Demo.gguf"): "GGUF" + strings.Repeat("a", 48),
+	} {
+		if err := os.WriteFile(file, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := localApp(t, root, studio.Config{})
+	browserFixture(t, a, "model-studio")
+	if a.State().PID != 0 {
+		t.Fatal("unexpected Studio process")
+	}
+}

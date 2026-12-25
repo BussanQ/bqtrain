@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strings"
@@ -132,6 +133,12 @@ func (l *localSession) route(w http.ResponseWriter, r *http.Request) *studio.Cli
 	}
 	if pendingLogin || needsLogin {
 		http.Error(w, errLogin.Error(), http.StatusUnauthorized)
+	} else if r.URL.Path == "/api/inference/load" && r.Method == http.MethodPost && r.Header.Get("X-BQ-Studio") == "1" {
+		// A manual selection may lack catalog metadata. Only this local
+		// refusal guarantees the load was never forwarded to an engine.
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]string{"code": "model_requires_studio", "detail": "加载此模型需要 Python Studio"})
 	} else {
 		http.Error(w, errStudioOff.Error(), http.StatusServiceUnavailable)
 	}

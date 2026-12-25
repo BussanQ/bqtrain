@@ -21,7 +21,7 @@ import {
   Search,
   Unplug,
 } from 'lucide-vue-next'
-import { api, confirmAction, engine, navigate, notify, pick, route, startStudio } from '../api'
+import { api, confirmAction, engine, navigate, notify, pick, route, studioConnected } from '../api'
 import {
   errorText,
   infrastructure,
@@ -266,6 +266,9 @@ function fromRoute() {
   }
 }
 watch(() => route.key, fromRoute)
+watch(studioConnected, () => {
+  if (route.page === 'models') void refresh()
+})
 let seen = false
 onMounted(() => {
   fromRoute()
@@ -289,17 +292,6 @@ onActivated(() => {
           }}
         </p>
       </div>
-      <button
-        v-if="!engine?.config.remote && !engine?.pid && engine?.python"
-        class="secondary"
-        @click="
-          startStudio().then((ok) => {
-            if (ok) void refresh()
-          })
-        "
-      >
-        载入 Studio 模型库
-      </button>
       <div class="row">
         <button class="secondary" @click="folderDialog = true">
           <FolderOpen :size="16" />

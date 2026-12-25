@@ -31,6 +31,7 @@ async function verify() {
     requests.add(endpoint)
     if (!res.ok()) errors.push(res.status() + ' ' + endpoint)
   })
+  if (process.argv[2] === 'model-studio') state.python = 'fixture'
   await page.addInitScript((state) => {
     const noop = async () => {}
     window.go = {
@@ -47,7 +48,7 @@ async function verify() {
     }
   }, state)
   try {
-    if (['modelscope', 'snapshot'].includes(process.argv[2]))
+    if (['modelscope', 'snapshot', 'model-studio'].includes(process.argv[2]))
       await page.route('**/*', (route) => {
         const url = route.request().url()
         if (url.startsWith(state.base + '/') || url.startsWith('http://localhost:34115/')) return route.continue()
@@ -101,6 +102,71 @@ async function verify() {
       return
     }
     await page.locator('button[title="模型库"]').click()
+    if (process.argv[2] === 'model-studio') {
+      const dialog = page.getByRole('dialog')
+      const start = dialog.getByRole('button', { name: '启动 Studio', exact: true })
+      const entry = name => page.locator('.entry').filter({ hasText: name })
+      const close = () => dialog.getByRole('button', { name: '关闭', exact: true }).click()
+      const calls = () => page.evaluate(() => window.calls)
+      await entry('Demo-Checkpoint').waitFor()
+      assert.equal(await page.locator('.page-head').getByText(/Studio/).count(), 0)
+      await page.evaluate(async () => {
+        const app = window.go.main.App
+        const state = await app.State()
+        window.calls = []
+        app.Confirm = async (_, title) => { window.calls.push(title); return window.allow }
+        app.StartStudio = async () => {
+          window.calls.push('start')
+          if (window.fail) throw new Error('fixture launch failure')
+          state.pid = 42
+          state.managedLogin = true
+        }
+      })
+      await entry('Demo.gguf').locator('button.title').click()
+      await dialog.getByText('加载设置', { exact: true }).click()
+      await dialog.getByText('恢复默认', { exact: true }).waitFor()
+      assert.equal(await start.count(), 0)
+      await close()
+      await close()
+      const checkpoint = entry('Demo-Checkpoint')
+      await checkpoint.locator('button.title').click()
+      await dialog.getByText('加载设置', { exact: true }).click()
+      await start.waitFor()
+      await close()
+      await close()
+      await checkpoint.getByText('对话', { exact: true }).click()
+      const load = page.locator('button[title="立即加载模型"]')
+      await load.waitFor()
+      assert.deepEqual(await calls(), [])
+      const draft = page.getByLabel('消息内容', { exact: true })
+      await draft.fill('keep my draft')
+      await page.getByLabel('发送', { exact: true }).click()
+      await page.waitForFunction(() => window.calls.length === 1)
+      await load.waitFor()
+      assert.deepEqual(await calls(), ['启动 Studio？'])
+      assert.equal(await draft.inputValue(), 'keep my draft')
+      assert(!requests.has('/api/inference/load'))
+      assert(!requests.has('/api/inference/chat-runs'))
+      await page.evaluate(() => { window.allow = window.fail = true })
+      await load.click()
+      await page.getByText('fixture launch failure', { exact: true }).waitFor()
+      await load.waitFor()
+      assert(!requests.has('/api/inference/load'))
+      await page.evaluate(() => { window.fail = false })
+      const loads = []
+      await page.route(state.base + '/api/inference/load', route => {
+        loads.push(route.request().postDataJSON().model_path)
+        return route.fulfill({ json: { status: 'loaded' } })
+      })
+      await load.click()
+      await page.getByText('已加载 Demo-Checkpoint', { exact: true }).waitFor()
+      assert.deepEqual(await calls(), ['启动 Studio？', '启动 Studio？', 'start', '启动 Studio？', 'start'])
+      assert.equal(loads.length, 1)
+      assert(loads[0].endsWith('/Demo-Checkpoint'))
+      assert.deepEqual(errors, [])
+      console.log('Model library, GGUF settings, Studio prompt, draft on cancel and confirmed single load passed')
+      return
+    }
     if (process.argv[2] === 'snapshot') {
       await page.getByText('在线目录', { exact: true }).click()
       await page.locator('button.repo[title="Qwen/Qwen3.5-0.8B"]').click()

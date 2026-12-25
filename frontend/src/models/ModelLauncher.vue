@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, onBeforeUnmount } from 'vue'
+import { ref, computed, watch, onBeforeUnmount } from 'vue'
 import { CheckCheck, ChevronLeft, Cpu, Info, LoaderCircle, Play, RotateCcw, Save, X } from 'lucide-vue-next'
 import { api, studioConnected, confirmAction, engine, notify } from '../api'
 import { errorText, query, size } from './catalog'
@@ -138,10 +138,9 @@ async function run(label: string, fn: () => Promise<void>) {
     busy.value = ''
   }
 }
-watch(studioConnected, (live) => {
-  if (live && !props.isGGUF) void api<ManagedEngine[]>('/api/engines').then(list => (engines.value = list)).catch(() => {})
-})
-onMounted(async () => {
+const needsStudio = computed(() => !props.isGGUF && !studioConnected())
+watch(needsStudio, async (waiting) => {
+  if (waiting) return
   if (studioConnected())
     void api<ManagedEngine[]>(
       '/api/engines',
@@ -151,12 +150,13 @@ onMounted(async () => {
     )
       .then((list) => (engines.value = list))
       .catch(() => {})
+  if (prefsReady.value) return
   try {
     await readSaved()
   } catch (e) {
     settingWarning.value = '未读取到启动偏好，将使用默认参数。' + errorText(e)
   }
-})
+}, { immediate: true })
 onBeforeUnmount(() => {
   disposed = true
   clearTimeout(timer)
@@ -290,8 +290,10 @@ async function cancel() {
 }
 </script>
 <template>
-  <CatalogDialog v-if="!isGGUF && !studioConnected()" title="加载模型" :width="640" @close="emit('close')">
-    <ServicePrompt :title="name" />
+  <CatalogDialog v-if="needsStudio" title="加载模型" :width="640" @close="emit('close')">
+    <ServicePrompt :title="name" reason="加载非 GGUF 模型需要 Python Studio">
+      启动后可继续设置加载参数，等待 Studio 的定时任务也可能开始。
+    </ServicePrompt>
   </CatalogDialog>
   <CatalogDialog v-else title="加载模型" :width="740" :locked="lock" @close="emit('close')">
     <div v-if="settingWarning" class="note">{{ settingWarning }}</div>

@@ -1,5 +1,7 @@
 import { computed, ref } from 'vue'
-import { api, confirmAction, notify } from '../api'
+import {
+  api, ApiError, confirmAction, engine, navigate, notify, route, startStudio, studioConnected, studioStarting,
+} from '../api'
 import {
   humanError,
   keyOf,
@@ -15,6 +17,7 @@ interface Entry {
   id: string
   display_name?: string
   loaded?: boolean
+  is_gguf?: boolean
   quant?: string
   task?: string
   capabilities?: Model['capabilities']
@@ -49,6 +52,7 @@ function localEntry(m: Entry, resident?: ResidentInfo): Model {
     servedAs: path && path !== id ? m.id : undefined,
     name: m.display_name || shortName(id),
     loaded: !!m.loaded,
+    isGGUF: m.is_gguf,
     quant: m.quant,
     capabilities: {
       ...m.capabilities,
@@ -64,7 +68,7 @@ export function useModels() {
   let expected: [string, string | null] | undefined
   const providers = ref<Provider[]>([])
   const scanning = ref(false)
-  const loading = ref<{ model: Model; id: string; fraction: number; phase: string; stopping?: boolean }>()
+  const loading = ref<{ model: Model; id: string; fraction: number; phase: string; waiting?: boolean; stopping?: boolean }>()
   const error = ref('')
   const choices = computed(() => [
     ...local.value,
@@ -140,11 +144,41 @@ export function useModels() {
     if (loading.value) return false
     const id = newID()
     loading.value = { id, model, fraction: 0, phase: '正在加载' }
+    const job = loading.value
+    const base = engine.value?.base
+    const page = route.key
+    const currentLoad = () => !job.stopping && route.key === page && engine.value?.base === base
+    async function prepareStudio() {
+      const state = engine.value
+      if (!state || state.config.remote || !currentLoad()) return false
+      if (studioStarting.value || state.studioStarting || state.studioStopping) {
+        notify('Studio 正在切换状态，请稍后重试。', 'info')
+        return false
+      }
+      job.waiting = true
+      job.phase = '等待确认'
+      if (state.studioLogin || !state.python) {
+        const action = state.studioLogin ? '登录或重设密码' : '选择或安装 Python 解释器'
+        const configure = await confirmAction('加载此模型需要 Python Studio。前往运行环境' + action + '？', '配置 Studio')
+        if (configure && currentLoad()) navigate('runtime')
+        return false
+      }
+      const approved = await confirmAction(
+        '加载此模型需要 Python Studio。启动后将继续加载，等待 Studio 的定时任务也可能开始。',
+        '启动 Studio？'
+      )
+      if (!approved || !currentLoad()) return false
+      job.phase = '正在启动 Studio'
+      if (!(await startStudio()) || !currentLoad() || !studioConnected() || !engine.value?.managedLogin) return false
+      job.waiting = false
+      job.phase = '正在加载'
+      return true
+    }
     let timer: ReturnType<typeof setTimeout> | undefined
     async function progress() {
       try {
         const p = await api('/api/inference/load-progress')
-        if (loading.value?.id !== id) return
+        if (loading.value?.id !== id || job.waiting) return
         loading.value.fraction = Math.max(0, Math.min(1, p.fraction || 0))
         if (p.phase === 'downloading') loading.value.phase = '正在下载'
         if (p.phase === 'loading') loading.value.phase = '正在载入'
@@ -153,9 +187,9 @@ export function useModels() {
       }
       if (loading.value?.id === id) timer = setTimeout(progress, 900)
     }
-    timer = setTimeout(progress, 700)
-    try {
-      const result = await api('/api/inference/load', {
+    async function submit() {
+      timer = setTimeout(progress, 700)
+      return api('/api/inference/load', {
         model_path: model.id,
         gguf_variant: model.quant,
         is_lora: model.isLora,
@@ -163,7 +197,23 @@ export function useModels() {
         use_saved_settings: true,
         expected_resident: expected,
         alongside: alongside && local.value.some((m) => m.loaded),
-      })
+      }).finally(() => clearTimeout(timer))
+    }
+    try {
+      const offline = !engine.value?.config.remote && !studioConnected()
+      const needsStudio = model.isGGUF === false
+      if (offline && needsStudio && !(await prepareStudio())) return false
+      let result
+      try {
+        result = await submit()
+      } catch (err) {
+        // Manual IDs and restored conversations can lack catalog metadata.
+        // Only the local gateway can say that a load was never forwarded.
+        if (!offline || needsStudio || !(err instanceof ApiError)) throw err
+        if (err.status !== 503 || err.detail?.code !== 'model_requires_studio') throw err
+        if (!(await prepareStudio())) return false
+        result = await submit()
+      }
       if (result?.status === 'error') throw new Error(result.message || '模型未成功加载')
       if (!loading.value?.stopping) notify('已加载 ' + model.name, 'success')
       return !loading.value?.stopping
@@ -181,6 +231,7 @@ export function useModels() {
     const active = loading.value
     if (!active || active.stopping) return
     active.stopping = true
+    if (active.waiting) return
     try {
       await api('/api/inference/unload', { model_path: active.model.id, cancel_load_request_id: active.id })
     } catch (err) {

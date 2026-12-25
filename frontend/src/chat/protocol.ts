@@ -22,6 +22,7 @@ export interface Model {
   provider?: Provider
   loaded?: boolean
   isLora?: boolean
+  isGGUF?: boolean
   context?: number
   capabilities?: {
     vision?: boolean
