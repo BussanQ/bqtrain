@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ArrowRight,
   ArrowRightLeft,
@@ -20,6 +20,8 @@ import {
   UsersRound,
 } from 'lucide-vue-next'
 import { navigate, route } from '../api'
+import { previewSplash, draftNotice } from '../models/splash'
+import { localSplash } from './models'
 import { useChat } from './useChat'
 import Composer from './Composer.vue'
 import Timeline from './Timeline.vue'
@@ -70,6 +72,22 @@ function jump(id: string, index: number) {
 }
 onMounted(() => document.addEventListener('keydown', keyboard))
 onBeforeUnmount(() => document.removeEventListener('keydown', keyboard))
+const splashHint = ref('')
+watch(() => {
+  const m = chat.primary.model
+  return m && localSplash(m) && !chat.models.loaded(m) && !chat.models.loading && route.page === 'chat' ? m : undefined
+}, async (model, _, cleanup) => {
+  splashHint.value = ''
+  if (!model) return
+  const request = new AbortController()
+  cleanup(() => request.abort())
+  try {
+    const plan = await previewSplash({ model_path: model.id, gguf_variant: model.quant, use_saved_settings: true }, request.signal)
+    if (!request.signal.aborted) splashHint.value = plan.splash_reason || draftNotice(plan)
+  } catch (err) {
+    if (!request.signal.aborted) splashHint.value = String(err)
+  }
+}, { immediate: true })
 </script>
 
 <template>
@@ -179,6 +197,7 @@ onBeforeUnmount(() => document.removeEventListener('keydown', keyboard))
         <span class="label">参数</span>
       </button>
     </header>
+    <div v-if="splashHint" class="load">{{ splashHint }}</div>
     <div v-if="chat.models.loading" class="load row">
       <LoaderCircle class="spin" :size="15" />
       <span class="truncate">{{ chat.models.loading.phase }} {{ chat.models.loading.model.name }}</span>

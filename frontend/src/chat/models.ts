@@ -1,4 +1,5 @@
-import { computed, ref } from 'vue'
+import { computed, ref, watch, onBeforeUnmount } from 'vue'
+import { previewSplash, draftNotice } from '../models/splash'
 import {
   api, ApiError, confirmAction, engine, navigate, notify, route, startStudio, studioConnected, studioStarting,
 } from '../api'
@@ -103,7 +104,20 @@ export async function ensureModelStudio(
   return studioConnected() && !!engine.value?.managedLogin
 }
 
+export function localSplash(model?: Model) {
+  return model?.engine === 'splash' && !model.provider && !!engine.value && !engine.value.config.remote &&
+    (!studioConnected() || (!!engine.value.managedLogin && !engine.value.config.studioInference))
+}
+
 export function useModels() {
+  let splashRequest: AbortController | undefined
+  function abandonSplash() {
+    if (!splashRequest) return
+    if (loading.value) loading.value.stopping = true
+    splashRequest.abort()
+  }
+  onBeforeUnmount(abandonSplash)
+  watch([() => route.key, () => engine.value?.base], abandonSplash)
   const local = ref<Model[]>([])
   let expected: [string, string | null] | undefined
   const providers = ref<Provider[]>([])
@@ -206,12 +220,13 @@ export function useModels() {
         if (loading.value?.id !== id || job.waiting) return
         loading.value.fraction = Math.max(0, Math.min(1, p.fraction || 0))
         if (p.phase === 'downloading') loading.value.phase = '正在下载'
-        if (p.phase === 'loading') loading.value.phase = '正在载入'
+        if (p.phase === 'loading' || p.phase === 'loading_weights') loading.value.phase = '正在载入'
       } catch {
         /* Progress support varies by engine. The load response remains authoritative. */
       }
       if (loading.value?.id === id) timer = setTimeout(progress, 900)
     }
+    let download: string | undefined
     async function submit() {
       timer = setTimeout(progress, 700)
       return api('/api/inference/load', {
@@ -221,11 +236,25 @@ export function useModels() {
         load_request_id: id,
         use_saved_settings: true,
         engine: model.engine === 'splash' ? 'splash' : undefined,
+        splash_download: download,
         expected_resident: expected,
         alongside: alongside && local.value.some((m) => m.loaded),
-      }).finally(() => clearTimeout(timer))
+      }, 'POST', undefined, splashRequest?.signal).finally(() => clearTimeout(timer))
     }
     try {
+      if (localSplash(model)) {
+        job.waiting = true
+        job.phase = '检查 Splash 和草稿'
+        splashRequest = new AbortController()
+        const plan = await previewSplash({ model_path: model.id, gguf_variant: model.quant, use_saved_settings: true }, splashRequest.signal)
+        if (plan.splash_reason) throw new Error(plan.splash_reason)
+        if (job.stopping || route.key !== page || engine.value?.base !== base) return false
+        download = plan.splash_download
+        if (download && !(await confirmAction(draftNotice(plan), '确认加载 Splash'))) return false
+        if (job.stopping || route.key !== page || engine.value?.base !== base || !localSplash(model)) return false
+        job.waiting = false
+        job.phase = '正在加载'
+      }
       const offline = !engine.value?.config.remote && !studioConnected()
       const needsStudio = model.isGGUF === false && model.engine !== 'mlx-lm' && model.engine !== 'splash'
       if (offline && needsStudio && !(await prepareStudio())) return false
@@ -248,6 +277,7 @@ export function useModels() {
       return false
     } finally {
       clearTimeout(timer)
+      splashRequest = undefined
       loading.value = undefined
       await refresh()
     }
@@ -257,7 +287,7 @@ export function useModels() {
     const active = loading.value
     if (!active || active.stopping) return
     active.stopping = true
-    if (active.waiting) return
+    if (active.waiting) { splashRequest?.abort(); return }
     try {
       await api('/api/inference/unload', { model_path: active.model.id, cancel_load_request_id: active.id })
     } catch (err) {

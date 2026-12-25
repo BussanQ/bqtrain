@@ -19,7 +19,7 @@ GGUF 读取文件头并尽量用运行中 /props 返回的实际窗口和视觉�
 
 ## 独立 Splash
 
-在 macOS 26.4+ 的 M3 或更新机型上，可明确选择 Splash 运行部分本地 GGUF、MLX 和 Safetensors 模型。需要官方 CLI 及匹配的本地草稿目录。详见[安装、模型兼容性和复验](splash.md)。
+在 macOS 26.4+ 的 M3 或更新机型上，可明确选择 Splash 运行部分本地 GGUF、MLX 和 Safetensors 模型。BQTrain 自动检测已安装的官方 CLI，主动加载时会先匹配本地 DFlash2 草稿，缺失时经确认从当前模型源下载。详见[安装、模型兼容性和复验](splash.md)。
 
 ## 独立 MLX
 

@@ -2,6 +2,7 @@ package native
 
 import (
 	"errors"
+	"maps"
 	"net/http"
 	"path/filepath"
 	"time"
@@ -66,6 +67,9 @@ func (s *Service) startIdle() {
 }
 
 func (s *Service) runtimeSettings(r *http.Request, m M) (any, error) {
+	if !s.owner() {
+		return nil, noAccess
+	}
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
 	out := M{}
@@ -77,7 +81,9 @@ func (s *Service) runtimeSettings(r *http.Request, m M) (any, error) {
 			return nil, errors.New("请输入 Python 绝对路径及 0 至 604800 之间的整数秒数")
 		}
 		cfg := obj(s.get("bq_runtime", nil))
-		if value, ok := m["splash"]; ok {
+		if m["splash_auto"] == true {
+			delete(cfg, "splash")
+		} else if value, ok := m["splash"]; ok {
 			path, valid := value.(string)
 			if !valid || path != "" && (!filepath.IsAbs(path) || filepath.Base(path) != "splash") {
 				return nil, errors.New("请填写 splash 可执行文件的绝对路径")
@@ -94,14 +100,7 @@ func (s *Service) runtimeSettings(r *http.Request, m M) (any, error) {
 	case "POST":
 		switch str(m, "action") {
 		case "probe_splash":
-			if !s.owner() {
-				return nil, noAccess
-			}
-			version, err := probeSplash(r.Context(), s.splashPath())
-			if err != nil {
-				return nil, err
-			}
-			out["splash_version"] = version
+			// Probe below, returning the same fields as the initial settings read.
 		case "probe":
 			version, err := probeMLX(r.Context(), s.mlxPython())
 			if err != nil {
@@ -127,9 +126,16 @@ func (s *Service) runtimeSettings(r *http.Request, m M) (any, error) {
 	default:
 		return nil, errors.New("不支持的操作")
 	}
-	out["splash"] = s.splashPath()
-	if out["splash"] != "" {
-		if err := checkSplashPath(str(out, "splash")); err != nil {
+	if r.Method != "GET" || r.URL.Query().Get("residents_only") != "true" {
+		env, err := s.splashEnvironment(r.Context(), r.Method != "POST" || m["action"] == "probe_splash")
+		maps.Copy(out, env)
+		if err != nil {
+			if !s.owner() {
+				return nil, noAccess
+			}
+			if m["action"] == "probe_splash" {
+				return nil, err
+			}
 			out["splash_reason"] = err.Error()
 		}
 	}

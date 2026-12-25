@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { ref, computed, watch, onBeforeUnmount } from 'vue'
+import { ref, shallowRef, computed, watch, onActivated, onDeactivated, onBeforeUnmount } from 'vue'
 import { CheckCheck, ChevronLeft, Cpu, Info, LoaderCircle, Play, RotateCcw, Save, X } from 'lucide-vue-next'
-import { api, studioConnected, confirmAction, engine, notify } from '../api'
+import { api, studioConnected, confirmAction, engine, notify, route } from '../api'
 import { errorText, query, size } from './catalog'
+import { draftNotice, previewSplash, type SplashPreview } from './splash'
 import { launchBody, readLaunch, memoryQuote, storedPreferences } from './launch'
 import ServicePrompt from '../workspace/ServicePrompt.vue'
 import CatalogDialog from './CatalogDialog.vue'
@@ -139,13 +140,16 @@ async function readSaved() {
 async function run(label: string, fn: () => Promise<void>) {
   if (lock.value) return
   error.value = ''
+  const signal = label === 'load' && splash.value ? lifetime.value?.signal : undefined
+  if (signal) pending = { model: props.model, base: engine.value?.base }
   busy.value = label
   try {
     await fn()
   } catch (e) {
-    error.value = errorText(e)
+    if (!signal?.aborted) error.value = errorText(e)
   } finally {
-    busy.value = ''
+    if (signal && !signal.aborted) pending = undefined
+    if (!signal?.aborted) busy.value = ''
   }
 }
 const preferMLX = ref(false)
@@ -160,6 +164,66 @@ const nativeGGUF = computed(() => localOwner.value && props.isGGUF)
 const canSplash = computed(() => localOwner.value && !props.remote && !props.isLora &&
   (props.isGGUF || props.format === 'mlx' || props.format === 'safetensors'))
 const splash = computed(() => canSplash.value && prefs.value.engine === 'splash')
+const preview = ref<SplashPreview>()
+const previewError = ref('')
+// KeepAlive hides the dialog without unmounting it. A returning page must
+// never inherit a previous confirmation, preview or load continuation.
+const lifetime = shallowRef<AbortController | undefined>(new AbortController())
+let pending: { id?: string; model: string; base?: string } | undefined
+let active = true
+function leaveSplash() {
+  const load = pending
+  pending = undefined
+  if (load?.id && engine.value?.base === load.base && localOwner.value && !engine.value?.ownerLocked) {
+    void api('/api/inference/unload', {
+      model_path: load.model, cancel_load_request_id: load.id, engine: 'splash',
+    }).catch(() => {}) // The aborted HTTP request may have already cancelled it.
+  }
+  lifetime.value?.abort()
+  lifetime.value = undefined
+  if (load) {
+    clearTimeout(timer)
+    loadingId.value = ''
+    progress.value = undefined
+    cancelling.value = false
+    busy.value = ''
+  }
+}
+function resumeSplash() {
+  if (active && route.page === 'models' && localOwner.value && !engine.value?.ownerLocked)
+    lifetime.value ??= new AbortController()
+}
+onDeactivated(() => {
+  active = false
+  leaveSplash()
+})
+onActivated(() => {
+  active = true
+  resumeSplash()
+})
+watch([() => route.page, () => route.key, () => engine.value?.base, () => engine.value?.ownerLocked,
+  () => props.model, () => props.variant, localOwner], () => {
+  leaveSplash()
+  resumeSplash()
+}, { flush: 'sync' })
+watch([lifetime, splash, () => props.model, () => props.variant, () => prefs.value.splash_draft], (_, __, cleanup) => {
+  preview.value = undefined
+  previewError.value = ''
+  if (!splash.value || !lifetime.value) return
+  const request = new AbortController()
+  const timeout = window.setTimeout(async () => {
+    try {
+      const result = await previewSplash(withModel(), request.signal)
+      if (!request.signal.aborted) preview.value = result
+    } catch (e) {
+      if (!request.signal.aborted) previewError.value = errorText(e)
+    }
+  }, 250)
+  cleanup(() => {
+    clearTimeout(timeout)
+    request.abort()
+  })
+}, { flush: 'sync' })
 const needsStudio = computed(() => !splash.value && !preferSplash.value &&
   !(canSplash.value && !prefsReady.value && props.nativeEngine === 'splash') && !props.isGGUF && !nativeMLX.value && !studioConnected())
 watch(needsStudio, async (waiting) => {
@@ -182,6 +246,7 @@ watch(needsStudio, async (waiting) => {
 }, { immediate: true })
 onBeforeUnmount(() => {
   disposed = true
+  leaveSplash()
   clearTimeout(timer)
 })
 function withModel() {
@@ -249,7 +314,8 @@ function clear() {
 async function sample(id: string) {
   if (disposed || id !== loadingId.value) return
   try {
-    const data = await api<Progress>('/api/inference/load-progress')
+    const signal = pending?.id === id ? lifetime.value?.signal : undefined
+    const data = await api<Progress>('/api/inference/load-progress', undefined, 'GET', undefined, signal)
     if (id === loadingId.value) progress.value = data
   } catch {
     /* The blocking load call remains authoritative. */
@@ -260,9 +326,16 @@ function load() {
   if (!form.value?.reportValidity()) return
   return run('load', async () => {
     const body = withModel()
+    const signal = splash.value ? lifetime.value?.signal : undefined
+    if (splash.value && !signal) return
+    const plan = signal ? await previewSplash(body, signal) : undefined
+    if (disposed || signal?.aborted) return
+    if (plan?.splash_reason) throw new Error(plan.splash_reason)
+    if (plan) preview.value = plan
     if (
       !(await confirmAction(
-        (props.remote ? '加载可能会下载模型及其依赖文件。' : '') +
+        (plan ? draftNotice(plan) + '\n' : '') +
+          (props.remote ? '加载可能会下载模型及其依赖文件。' : '') +
           (alongside.value ? '将尝试保留当前模型。' : '需要时会卸载当前模型以释放资源。') +
           '\n\n加载 ' +
           props.name +
@@ -271,10 +344,13 @@ function load() {
       ))
     )
       return
+    if (disposed || signal?.aborted) return
     await validateTemplate()
+    if (disposed || signal?.aborted) return
     const id =
       crypto.randomUUID?.() ||
       Array.from(crypto.getRandomValues(new Uint8Array(16)), (v) => v.toString(16).padStart(2, '0')).join('')
+    if (signal && pending) pending.id = id
     loadingId.value = id
     timer = window.setTimeout(() => sample(id), 800)
     try {
@@ -284,34 +360,40 @@ function load() {
           ...body,
           trust_remote_code: !splash.value && !!fingerprint.value,
           approved_remote_code_fingerprint: splash.value ? undefined : fingerprint.value || undefined,
+          splash_download: plan?.splash_download,
           load_request_id: id,
           require_idle: !alongside.value,
           alongside: alongside.value,
           force_reload: reload.value,
           is_lora: !!props.isLora,
-        }
+        }, 'POST', undefined, signal
       )
+      if (disposed || signal?.aborted || loadingId.value !== id) return
       if (!res.status) throw new Error('未收到加载状态，请重新检查已加载模型。')
       notify(res.display_name + ' 已加载。')
       if (res.memory_warning) notify(res.memory_warning, 'info')
       emit('loaded')
     } finally {
-      clearTimeout(timer)
-      loadingId.value = ''
-      progress.value = undefined
+      if (loadingId.value === id) {
+        pending = undefined
+        clearTimeout(timer)
+        loadingId.value = ''
+        progress.value = undefined
+      }
     }
   })
 }
 async function cancel() {
   if (!loadingId.value || cancelling.value) return
+  const signal = pending ? lifetime.value?.signal : undefined
   cancelling.value = true
   try {
-    await api('/api/inference/unload', { model_path: props.model, cancel_load_request_id: loadingId.value })
-    notify('已请求取消这次加载。', 'info')
+    await api('/api/inference/unload', { model_path: props.model, cancel_load_request_id: loadingId.value, engine: signal ? 'splash' : undefined })
+    if (!signal?.aborted) notify('已请求取消这次加载。', 'info')
   } catch (e) {
-    notify(errorText(e), 'error')
+    if (!signal?.aborted) notify(errorText(e), 'error')
   } finally {
-    cancelling.value = false
+    if (!signal?.aborted) cancelling.value = false
   }
 }
 </script>
@@ -343,7 +425,13 @@ async function cancel() {
         保存偏好
       </button>
     </div>
-    <p v-if="splash" class="note">Splash 仅加载受支持的本地权重（如 Qwen3.8-27B），使用 Metal 生成文本。请在「设置 → 推理与资源」检测 CLI。草稿须与目标模型匹配，不会自动下载。保存偏好后，对话和定时任务可按此配置重新加载。</p>
+    <div v-if="splash" class="note">
+      <template v-if="preview">
+        <div>{{ preview.splash_reason || ('Splash ' + preview.splash_version + ' · ' + preview.splash_source + ' ' + preview.splash_path) }}</div>
+        <div>{{ draftNotice(preview) }}</div>
+      </template>
+      <template v-else>{{ previewError || '正在检查本机 Splash 并匹配 DFlash2 草稿…' }}</template>
+    </div>
     <p v-else-if="nativeMLX" class="note">独立 mlx-lm 仅支持文本，按权重原精度加载，单路生成。请先在「设置 → 推理与资源」指定 Python 并检测环境。</p>
     <form ref="form" @submit.prevent="load">
       <fieldset :disabled="lock || (!prefsReady && !settingWarning)" class="stack">
@@ -386,7 +474,7 @@ async function cancel() {
           </label>
           <label v-if="splash" class="field wide">
             DFlash2 草稿目录
-            <input v-model="prefs.splash_draft" placeholder="/本地模型/Qwen3.8-27B-DFlash2" required spellcheck="false" />
+            <input v-model="prefs.splash_draft" placeholder="留空自动匹配，也可填写本地绝对路径" spellcheck="false" />
           </label>
           <label v-if="nativeGGUF && !splash" class="field">
             随机种子

@@ -11,12 +11,17 @@ import (
 
 // Bound both allocation and work for untrusted GGUF headers. Skip tensor data.
 func readHeader(path string) (M, error) {
+	return readGGUFHeader(path, nil)
+}
+
+func readGGUFHeader(path string, check *splashGGUF) (M, error) {
 	f, e := os.Open(path)
 	if e != nil {
 		return nil, e
 	}
 	defer f.Close()
-	r := bufio.NewReaderSize(io.LimitReader(f, 128<<20), 65536)
+	limited := &io.LimitedReader{R: f, N: 128 << 20}
+	r := bufio.NewReaderSize(limited, 65536)
 	read := func(dst any) error { return binary.Read(r, binary.LittleEndian, dst) }
 	invalid := errors.New("GGUF 文件头不完整或不受支持")
 	var head struct {
@@ -24,7 +29,10 @@ func readHeader(path string) (M, error) {
 		Version         uint32
 		Tensors, Fields uint64
 	}
-	if read(&head) != nil || string(head.Magic[:]) != "GGUF" || head.Version < 2 || head.Version > 3 || head.Fields > 100000 || head.Tensors == 0 {
+	if read(&head) != nil || string(head.Magic[:]) != "GGUF" || head.Version < 2 || head.Version > 3 || head.Fields > 100000 || head.Tensors == 0 && (check == nil || check.count == 1 || check.part != 0) {
+		return nil, invalid
+	}
+	if check != nil && (head.Version != 3 || head.Tensors > 16384 || head.Fields > 16384) {
 		return nil, invalid
 	}
 	text := func(save bool) (string, error) {
@@ -41,19 +49,56 @@ func readHeader(path string) (M, error) {
 		return string(b), e
 	}
 	info := M{}
+	dimensions := map[string]M{}
+	save := func(key string, v int) {
+		prefix, tail, ok := strings.Cut(key, ".")
+		if !ok {
+			return
+		}
+		if dimensions[prefix] == nil {
+			dimensions[prefix] = M{}
+		}
+		dimensions[prefix][tail] = v
+	}
 	sizes := []int{1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8}
+	keys := make(map[string]bool)
 	for range head.Fields {
 		key, e := text(true)
 		if e != nil {
 			return nil, invalid
 		}
+		if check != nil {
+			if keys[key] {
+				return nil, invalid
+			}
+			keys[key] = true
+		}
 		var kind uint32
 		if read(&kind) != nil || kind > 12 {
 			return nil, invalid
 		}
+		if check != nil && (key == "general.alignment" || key == "split.count" || key == "split.no" || key == "split.tensors.count") {
+			var v uint32
+			switch kind {
+			case 2:
+				var short uint16
+				if read(&short) != nil {
+					return nil, invalid
+				}
+				v = uint32(short)
+			case 4, 5:
+				if read(&v) != nil {
+					return nil, invalid
+				}
+			default:
+				return nil, invalid
+			}
+			info[key] = int(v)
+			continue
+		}
 		switch kind {
 		case 8:
-			keep := key == "tokenizer.chat_template" || key == "general.architecture" || key == "general.type"
+			keep := key == "tokenizer.chat_template" || key == "general.architecture" || key == "general.type" || check != nil && (key == "tokenizer.ggml.model" || key == "tokenizer.ggml.pre")
 			v, e := text(keep)
 			if e != nil {
 				return nil, invalid
@@ -66,6 +111,28 @@ func readHeader(path string) (M, error) {
 			var n uint64
 			if read(&k) != nil || read(&n) != nil || k > 12 || k == 9 || n > 16000000 {
 				return nil, invalid
+			}
+			if key == "tokenizer.ggml.tokens" && k == 8 {
+				info["splash_vocab"] = int(n)
+			}
+			if check != nil && (key == "tokenizer.ggml.token_type" && (k == 4 || k == 5) || key == "tokenizer.ggml.merges" && k == 8) {
+				info[key] = int(n)
+			}
+			if (k == 4 || k == 5) && n > 0 && n <= 256 && strings.Contains(key, ".attention.head_count") {
+				vals := make([]uint32, n)
+				if read(vals) != nil {
+					return nil, invalid
+				}
+				same := true
+				for _, x := range vals {
+					if x != vals[0] {
+						same = false
+					}
+				}
+				if same {
+					save(key, int(vals[0]))
+				}
+				continue
 			}
 			if k == 8 {
 				for range n {
@@ -81,8 +148,12 @@ func readHeader(path string) (M, error) {
 			if read(&v) != nil {
 				return nil, invalid
 			}
+			if check != nil && key == "tokenizer.ggml.eos_token_id" {
+				info[key] = int(v)
+			}
 			if _, tail, ok := strings.Cut(key, "."); ok {
 				info[tail] = int(v)
+				save(key, int(v))
 			}
 		default:
 			if _, e = r.Discard(sizes[kind]); e != nil {
@@ -90,6 +161,13 @@ func readHeader(path string) (M, error) {
 			}
 		}
 	}
+	if check != nil {
+		st, err := f.Stat()
+		if err != nil || !st.Mode().IsRegular() || !check.valid(r, limited, info, head.Tensors, uint64(st.Size())) {
+			return nil, errSplashTarget
+		}
+	}
+	info["splash_dimensions"] = dimensions[str(info, "general.architecture")]
 	return info, nil
 }
 

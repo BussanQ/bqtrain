@@ -50,7 +50,7 @@ type weight struct {
 	path, source, repo, cache, q, format, label string
 	parts                                       []string
 	size, updated                               int64
-	partial                                     bool
+	partial, splashDraft                        bool
 }
 
 func (v weight) row(active string) M {

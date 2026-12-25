@@ -539,7 +539,8 @@ onMounted(read)
         用于训练
       </button>
       <span class="push" />
-      <button class="secondary" v-if="!mediaType" :disabled="!canUse" @click="launcher = true">
+      <span v-if="local?.engine === 'DFlash2'" class="hint">DFlash2 草稿，加载配套主模型时自动使用</span>
+      <button class="secondary" v-else-if="!mediaType" :disabled="!canUse" @click="launcher = true">
         <SlidersHorizontal :size="15" />
         加载设置
       </button>
@@ -559,6 +560,7 @@ onMounted(read)
     </template>
   </CatalogDialog>
   <ModelLauncher
+    :key="id + '/' + quant"
     v-if="launcher"
     :name="model.name"
     :model="id"

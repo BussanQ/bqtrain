@@ -3,11 +3,16 @@
 package main
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -123,11 +128,89 @@ func TestSplashInference(t *testing.T) {
 	call(t, a, "/api/inference/unload", "POST", data{"model_path": target})
 }
 
+// Serve only synthetic weights over loopback. The first transfer stalls
+// after a prefix so the browser can cancel and resume by request ID.
+func splashLoopback(t *testing.T, a *App) {
+	t.Helper()
+	const repo = "incoai/Qwen3.8-27B-DFlash2"
+	var entries []data
+	dir := os.Getenv("BQ_SPLASH_DRAFT")
+	for _, name := range []string{"config.json", "model.safetensors"} {
+		f, err := os.Open(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := sha256.New()
+		n, err := io.Copy(h, f)
+		f.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, data{"rfilename": name, "size": n, "lfs": data{"sha256": fmt.Sprintf("%x", h.Sum(nil))}})
+	}
+	var transfers atomic.Int32
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			t.Error("unexpected credential")
+		}
+		switch r.URL.Path {
+		case "/api/models/" + repo:
+			json.NewEncoder(w).Encode(data{"sha": "c0ffee00", "siblings": entries})
+		case "/" + repo + "/resolve/c0ffee00/config.json":
+			http.ServeFile(w, r, filepath.Join(dir, "config.json"))
+		case "/" + repo + "/resolve/c0ffee00/model.safetensors":
+			switch transfers.Add(1) {
+			case 2: // Leave the KeepAlive page during the resumed transfer.
+				<-r.Context().Done()
+				return
+			case 1:
+				f, _ := os.Open(filepath.Join(dir, "model.safetensors"))
+				defer f.Close()
+				io.CopyN(w, f, 1<<20)
+				w.(http.Flusher).Flush()
+				<-r.Context().Done()
+				return
+			}
+			if r.Header.Get("Range") == "" {
+				t.Error("expected resumed draft")
+			}
+			http.ServeFile(w, r, filepath.Join(dir, "model.safetensors"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(func() {
+		mock.CloseClientConnections()
+		mock.Close()
+		if n := transfers.Load(); n != 3 {
+			t.Errorf("draft transfers %d", n)
+		}
+	})
+	call(t, a, "/api/settings/hub", "PUT", data{"hf_endpoint": mock.URL})
+}
+func installTestSplash(t *testing.T) {
+	home, err := filepath.EvalSymlinks(os.Getenv("HOME"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(home, ".local", "bin")
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := "#!/bin/sh\nexec '" + strings.ReplaceAll(os.Getenv("BQ_SPLASH_CLI"), "'", "'\\''") + "' \"$@\"\n"
+	if err = os.WriteFile(filepath.Join(dir, "splash"), []byte(wrapper), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+}
+
 func TestSplashBrowser(t *testing.T) {
 	if os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
 		t.Skip("requires Playwright")
 	}
 	a, _ := splashFixture(t)
+	installTestSplash(t)
+	splashLoopback(t, a)
 	call(t, a, "/api/chat/settings", "PUT", data{"inferenceParams": data{"maxTokens": 128, "temperature": 0}})
 	browserFixture(t, a, "splash")
 	if a.State().PID != 0 || a.State().ModelCount != 0 {

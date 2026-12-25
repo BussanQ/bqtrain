@@ -38,17 +38,12 @@ func TestSplashPreflight(t *testing.T) {
 	}
 
 	draft := t.TempDir()
-	for file, content := range map[string]string{"config.json": `{"architectures":["DFlash2DraftModel"],"hidden_size":5120,"num_target_layers":64,"vocab_size":248320}`, "model.safetensors": "synthetic"} {
-		if err := os.WriteFile(join(draft, file), []byte(content), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
 	w := weight{path: join(t.TempDir(), "test.gguf"), size: 1, format: "gguf"}
-	meta := M{"general.architecture": "qwen35", "embedding_length": 5120, "block_count": 65, "nextn_predict_layers": 1}
+	meta := M{"general.architecture": "qwen35", "splash_vocab": 248320, "splash_dimensions": M{"embedding_length": 5120, "block_count": 65, "nextn_predict_layers": 1, "attention.head_count": 24, "attention.head_count_kv": 4, "attention.key_length": 256, "context_length": 262144}}
 	if _, err := checkSplash(w, meta, M{"splash_draft": draft}); err != nil {
 		t.Fatal(err)
 	}
-	for _, m := range []M{{}, {"trust_remote_code": true}, {"is_lora": true}, {"llama_extra_args": []any{"--host", "0.0.0.0"}}, {"splash_memory_gib": 1.5}, {"max_seq_length": 1048577}} {
+	for _, m := range []M{{"trust_remote_code": true}, {"is_lora": true}, {"llama_extra_args": []any{"--host", "0.0.0.0"}}, {"splash_memory_gib": 1.5}, {"max_seq_length": 1048577}} {
 		if len(m) > 0 {
 			m["splash_draft"] = draft
 		}

@@ -1,6 +1,6 @@
 # 在 BQTrain 中独立运行 Splash
 
-本机属主可按模型选用 Splash。原有 GGUF、独立 mlx-lm 和 Studio 的默认选择保持不变。浏览模型和打开设置不会启动 Splash，也无需运行 oMLX。需要切回 Studio 时沿用原有兼容模式、成员和远程服务设置。
+本机属主可按模型选用 Splash。原有 GGUF、独立 mlx-lm 和 Studio 的默认选择保持不变。浏览和设置不会启动推理服务，也无需运行 oMLX。检测只在本机检查设备并执行可信 CLI 的 `--version`。需要切回 Studio 时沿用原有兼容模式、成员和远程服务设置。
 
 ## 使用步骤
 
@@ -11,11 +11,31 @@
    command -v splash
    ```
    适配器按 1.9.1 版接口开发，接受 1.9.1 及更新的 1.x。官方包自带所需运行时。无需配置独立 MLX Python 或 Studio Python。不要填写模型仓库提供的启动脚本或包内的原生引擎二进制。只选择可信的 `splash` CLI。
-2. 在「设置 → 推理与资源」填写路径，例如 `/opt/homebrew/bin/splash`，保存本机设置并检测 Splash 环境。清空后保存可禁用后续启动。已加载的模型需手动卸载。
-3. 准备完整的本地目标权重和配套的本地 DFlash2 草稿目录。示例组合为 `mlx-community/Qwen3.8-27B-4bit` 的完整目录或 `unsloth/Qwen3.8-27B-GGUF` 的一个完整 GGUF 版本，加上 `incoai/Qwen3.8-27B-DFlash2` 的配置和 Safetensors 权重。分片须齐全，目录模型还需对应的分词器与模板。遵守各模型的许可。不要把草稿当目标模型加载。
-4. 在「模型库」添加目标目录，打开模型详情的「加载设置」。若出现 Studio 提示，选择「使用独立 Splash 加载文本模型」。也可在引擎选择框选择 Splash，填写草稿目录绝对路径。可先试上下文 4096、并行请求数 1。Metal 预算 0 或留空为自动，多模型并存建议分别指定预算。点击「检查模型与内存」后加载。更改已驻留模型的参数时勾选「强制重新加载」。
-5. 「保存偏好」让对话、历史重试和允许加载模型的本机定时任务在卸载后能再次使用 Splash。仅点击加载只影响本次驻留。失败时检查引擎、草稿、架构和内存提示，不会自动下载或换用其他引擎。设置页可查看有效窗口、进程与请求，设置空闲卸载或主动卸载。正在生成时先停止。
+2. 可以直接去模型库。「设置 → 推理与资源」会自动显示来源、路径、版本或错误，支持重新检测。仅在 `/opt/homebrew/bin`、`/usr/local/bin`、`~/.local/bin` 和 `~/bin` 内查找 `splash`，按 PATH 中的顺序优先，再补查标准目录。不会遍历 PATH、工作目录或模型目录查找脚本，也不会自动安装或升级。其他位置可手动指定绝对路径并保存。手动路径无效时不会改用别处的程序。取消自动发现且清空路径后保存可禁用后续启动，原有空路径设置仍代表禁用。重新勾选并保存可恢复自动发现。
+3. 准备完整的主模型，如 `mlx-community/Qwen3.8-27B-4bit` 的完整目录或 `unsloth/Qwen3.8-27B-GGUF` 的一个完整 GGUF 版本。分片须齐全，目录模型还需对应的分词器与模板。遵守主模型与草稿各自的许可。
+4. 在「模型库 → 加载设置」选择 Splash，草稿路径留空。出现 Studio 提示时可点「使用独立 Splash 加载文本模型」。界面显示本地匹配结果或待下载仓库、来源与预计大小。确认加载后，缺失的草稿会自动下载、校验并继续加载。可先试上下文 4096、并行请求数 1。Metal 预算 0 或留空为自动，多模型并存建议分别指定预算。更改已驻留模型参数时勾选「强制重新加载」。
+5. 选择「保存偏好」后，对话加载、历史重试和允许加载模型的本机定时任务都能使用该引擎。对话发现缺少草稿时会在加载前询问。浏览、保存、检查内存、定时任务均不会下载草稿。手动填写的草稿绝对路径优先，路径错误或不兼容会明确报错，清空后可恢复自动匹配。设置页可查看窗口、空闲卸载或主动卸载，正在生成时先停止。
 6. 若要供其他本机客户端使用，按[本机 API 说明](native-inference.md#连接-bqagent-或其他-openai-兼容客户端)单独授权。只共享驻留模型列表和文本 Chat Completions。客户端使用网关分配的模型 ID 和本次临时密钥。关闭请求可停止生成。
+
+## 草稿匹配与下载
+
+映射依据 [Splash 1.9.1 家族表](https://github.com/incoai/splash/blob/4250b8664936b2cfb21d556bea517c9dfe1961a8/install/families.py#L175)、[主模型尺寸校验](https://github.com/incoai/splash/blob/4250b8664936b2cfb21d556bea517c9dfe1961a8/runtime/model/ModelDescriptor.mm#L310)、[GGUF 转换](https://github.com/incoai/splash/blob/4250b8664936b2cfb21d556bea517c9dfe1961a8/install/gguf.py#L438)和[草稿组件](https://github.com/incoai/splash/blob/4250b8664936b2cfb21d556bea517c9dfe1961a8/install/upstream.py#L2090)。以下为公开 Hugging Face 清单的近似十进制体积，实际以当前模型源清单为准。
+
+| 主模型家族 | 自动获取的草稿 | 预计下载 |
+|---|---|---:|
+| Qwen3.8-27B | incoai/Qwen3.8-27B-DFlash2 | 3.85 GB |
+| Qwen3.6-35B-A3B | incoai/Qwen3.6-35B-A3B-DFlash2 | 1.05 GB |
+| Qwen3.5-122B-A10B、Ornith-1.5-122B | incoai/Ornith-1.5-122B-DFlash2 | 1.86 GB |
+| Qwen3.8-Flash-Next | incoai/Qwen3.8-Flash-Next-DFlash2 | 1.21 GB |
+| Qwen4-35B-A3B | incoai/Qwen4-35B-A3B-DFlash2 | 0.79 GB |
+| Flint | incoai/Flint-DFlash2 | 0.81 GB |
+| Inkling-2-Mini | incoai/Inkling-2-Mini-DFlash2 | 0.99 GB |
+| Muse-Glimmer-1.5-30B | meta-models/Muse-Glimmer-1.5-30B-assistant | 5.54 GB |
+
+- GGUF 和目录模型都要匹配架构、宽度、层数、词表、原生上下文、注意力头数及维度。GGUF 扣除 MTP，Inkling 2 两种布局归一到 24 层权重、48 次应用。Qwen4 与 Qwen3.6 的尺寸相近，按架构和上下文区分，并检查草稿的因果注意力配置。
+- 优先检查已有缓存快照、下载目录及已登记的本地目录，Qwen4 也能复用已缓存的 `RadixArk/Qwen4-35B-A3B-Dflash2`。自动匹配会核对草稿的掩码令牌、目标层序列及关键张量。离线使用时先准备完整目录。已有文件若与清单冲突会保留并报错，可手动指定另一份完整目录。
+- 自动下载沿用当前 Hugging Face 端点或 ModelScope 同名仓库，安装器仅取 `config.json`、`model.safetensors` 和 Ornith 的 `mask_embedding.safetensors`。清单不符、来源无该仓库、需要权限或离线时请检查网络、权限、手动目录或自行切换模型源。不会自动切源、使用备用镜像或向 ModelScope 发送 HF 令牌。其他格式或自定义分片请手动准备完整目录和索引。
+- 下载使用 BQTrain 模型缓存和下载历史。下载前校验配置，文件按固定提交版本取回并校验长度、摘要和 Safetensors 头。取消加载或在下载队列取消后，可再次加载续传。历史中的「重新下载」只补齐草稿，不主动启动模型。缓存命中时无需联网，只读取配置与张量头，最终模型检查由 Splash 完成。
 
 ## 适用范围
 
@@ -48,4 +68,4 @@ go test -race ./internal/native -run '^TestSplash' -count=1
 go test . -run '^TestSplashInference$' -v -count=1
 ```
 
-浏览器复验另设 `BQ_NATIVE_PLAYWRIGHT`（模块路径）和 `BQ_NATIVE_CHROMIUM`（可执行文件），执行 `go test . -run '^TestSplashBrowser$' -v -count=1`。多引擎复验按[本机推理定向验收](native-inference.md#离线定向验收)准备 `BQ_NATIVE_ENGINE` 和 `BQ_NATIVE_FIXTURE`，执行 `go test . -run '^TestSplashAlongsideGGUF$' -v -count=1`。浏览器使用临时工作区及桌面桥替身，Vue、Go、Splash 和 Metal 均实际运行。零权重可验证请求链路、调度与资源回收，无法验证真实回答质量或作为性能基准。
+浏览器复验另设 `BQ_NATIVE_PLAYWRIGHT`（模块路径）和 `BQ_NATIVE_CHROMIUM`（可执行文件），执行 `go test . -run '^TestSplashBrowser$' -v -count=1`。多引擎复验按[本机推理定向验收](native-inference.md#离线定向验收)准备 `BQ_NATIVE_ENGINE` 和 `BQ_NATIVE_FIXTURE`，执行 `go test . -run '^TestSplashAlongsideGGUF$' -v -count=1`。浏览器使用临时工作区及桌面桥替身，在临时 HOME 安放启动器，用回环 HTTP 服务传输合成草稿，首次中断后续传。需约 4 GB 额外临时磁盘空间。Vue、Go、Splash 和 Metal 均实际运行。零权重可验证请求链路、调度与资源回收，无法验证真实回答质量或作为性能基准。

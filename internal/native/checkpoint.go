@@ -91,6 +91,7 @@ func tensorFormat(files []string) string {
 
 func (w *weight) classifyCheckpoint(config bool) {
 	cfg := configAt(join(w.path, "config.json"))
+	w.splashDraft = encode(cfg["architectures"]) == `["DFlash2DraftModel"]`
 	quant := obj(cfg["quantization"])
 	if len(quant) == 0 {
 		quant = obj(cfg["quantization_config"])
@@ -230,7 +231,10 @@ func (s *Service) describeWith(v weight, row, prefs M) M {
 	row["context_estimated"] = num(info, "context_length") != window(info)
 	caps := obj(row["capabilities"])
 	row["engine"] = "studio"
-	if v.format == "gguf" && info["general.type"] == "adapter" {
+	if v.splashDraft {
+		row["engine"] = "DFlash2"
+		caps["can_chat"], caps["can_train"] = false, false
+	} else if v.format == "gguf" && info["general.type"] == "adapter" {
 		row["model_format"] = "adapter"
 		caps["can_chat"] = false
 		row["engine"] = "llama.cpp · LoRA"

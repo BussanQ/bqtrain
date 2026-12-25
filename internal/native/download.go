@@ -361,7 +361,7 @@ func (d *download) status() M {
 		"expected_bytes":   d.total,
 		"complete_on_disk": d.state == "complete",
 		"owner":            d.owner,
-		"load_attached":    d.owner == "load",
+		"load_attached":    d.owner == "load" || d.owner == "splash",
 	}
 }
 
@@ -439,11 +439,13 @@ func (s *Service) startDownload(o modelOrigin, repo, q, dir, update, owner, engr
 		s.historyMu.Lock()
 		defer s.historyMu.Unlock()
 		s.mu.Lock()
-		if e == nil {
+		// The queue may accept cancellation after publication while history
+		// is locked. Keep the verified snapshot but never resume that load.
+		if d.state == "cancelling" || ctx.Err() != nil {
+			d.state = "cancelled"
+		} else if e == nil {
 			d.state = "complete"
 			d.path = path
-		} else if ctx.Err() != nil {
-			d.state = "cancelled"
 		} else {
 			d.state = "error"
 			d.problem = downloadError(e)
@@ -545,7 +547,16 @@ func (s *Service) transfer(r *http.Request, p string, m M) (any, error) {
 		if e != nil {
 			return nil, e
 		}
-		d, attached, e := s.startDownload(o, repo, q, str(m, "download_dir"), str(m, "update_cache_path"), "hub", str(m, "engram_precision"), str(m, "revision"), files)
+		owner := "hub"
+		if q == draftScope {
+			family, ok := familyForDraft(repo)
+			if !s.owner() || !ok || !slices.Equal(files, family.draftFiles()) || str(m, "hub_source") == "" {
+				return nil, noAccess
+			}
+			o.mirror = ""
+			owner = "splash"
+		}
+		d, attached, e := s.startDownload(o, repo, q, str(m, "download_dir"), str(m, "update_cache_path"), owner, str(m, "engram_precision"), str(m, "revision"), files)
 		if e != nil {
 			return nil, e
 		}
@@ -634,13 +645,19 @@ func (s *Service) fetch(ctx context.Context, d *download, o modelOrigin, folder 
 	// No file becomes visible in snapshots until every member has passed
 	// its own digest and the index agrees with the complete pinned manifest.
 	d.staged = map[string]string{}
-	if whisper {
+	family, isDraft := familyForDraft(d.repo)
+	isDraft = isDraft && d.owner == "splash"
+	if isDraft && planSize(files) > family.bytes+(8<<20) {
+		return "", errors.New("草稿下载大小与官方清单不符")
+	}
+	required := map[string]bool{}
+	if whisper || isDraft {
 		for _, meta := range files {
 			if meta.Name != "config.json" {
 				continue
 			}
 			if meta.Size > 2<<20 {
-				return "", errors.New("转写模型配置过大")
+				return "", errors.New("模型配置过大")
 			}
 			if e = s.transferMember(ctx, d, root, o, x.SHA, folder, meta); e != nil {
 				return "", e
@@ -649,13 +666,35 @@ func (s *Service) fetch(ctx context.Context, d *download, o modelOrigin, folder 
 			if tmp := d.staged[name]; tmp != "" {
 				name = tmp
 			}
-			if e = checkWhisper(root, name); e != nil {
+			if isDraft {
+				e = checkStagedDraft(root, name, family, true, required)
+			} else {
+				e = checkWhisper(root, name)
+			}
+			if e != nil {
 				return "", e
 			}
 		}
 	}
-	if e = s.fetchMembers(ctx, d, root, o, x.SHA, folder, files, whisper); e != nil {
+	if e = s.fetchMembers(ctx, d, root, o, x.SHA, folder, files, whisper || isDraft); e != nil {
 		return "", e
+	}
+	if isDraft {
+		for _, meta := range files {
+			if meta.Name == "config.json" {
+				continue
+			}
+			name := join(snap, meta.Name)
+			if tmp := d.staged[name]; tmp != "" {
+				name = tmp
+			}
+			if e = checkStagedDraft(root, name, family, false, required); e != nil {
+				return "", e
+			}
+		}
+	}
+	if len(required) != 0 {
+		return "", incompleteDraft
 	}
 	if e = validateIndices(root, folder, x.SHA, files, d.staged); e != nil {
 		return "", e

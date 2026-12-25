@@ -118,7 +118,6 @@ function numbers(raw: string, ids: boolean) {
 export function launchBody(prefs: LaunchPreferences): Dict {
   if (prefs.engine === 'splash') {
     const draft = prefs.splash_draft.trim()
-    if (!draft) throw new Error('请指定本地 DFlash2 草稿目录。')
     return {
       engine: 'splash',
       splash_draft: draft,

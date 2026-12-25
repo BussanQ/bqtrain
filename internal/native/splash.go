@@ -18,17 +18,19 @@ import (
 	"time"
 )
 
-// Only an explicit owner setting selects a trusted launcher. Never search a
-// model directory, inherit Hub credentials or rely on a running Splash app.
-func (s *Service) splashPath() string { return str(obj(s.get("bq_runtime", nil)), "splash") }
-
-func checkSplashPath(path string) error {
+func splashPlatform() error {
 	if runtime.GOOS != "darwin" || runtime.GOARCH != "arm64" {
 		return errors.New("官方 Splash 需要 Apple M3 或更新芯片及 macOS 26.4+")
 	}
+	return nil
+}
+func checkSplashPath(path string) error {
+	if e := splashPlatform(); e != nil {
+		return e
+	}
 	st, err := os.Stat(path)
 	if err != nil || !filepath.IsAbs(path) || filepath.Base(path) != "splash" || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
-		return errors.New("请在设置 → 推理与资源中指定可信的 Splash CLI 绝对路径（如 /opt/homebrew/bin/splash）")
+		return errors.New("未找到可执行的 Splash CLI，请检查绝对路径和执行权限（如 /opt/homebrew/bin/splash）")
 	}
 	return nil
 }
@@ -47,7 +49,7 @@ func splashCommand(ctx context.Context, path, home string, args ...string) *exec
 	return cmd
 }
 
-func probeSplash(ctx context.Context, path string) (string, error) {
+func (s *Service) probeSplash(ctx context.Context, path string, auto bool) (string, error) {
 	if err := checkSplashPath(path); err != nil {
 		return "", err
 	}
@@ -59,95 +61,58 @@ func probeSplash(ctx context.Context, path string) (string, error) {
 	fmt.Sscanf(string(chip), "Apple M%d", &gen)
 	fmt.Sscanf(string(osVersion), "%d.%d", &major, &minor)
 	if gen < 3 || major < 26 || major == 26 && minor < 4 {
-		return "", errors.New("官方 Splash 需要 Apple M3 或更新芯片及 macOS 26.4+")
+		return "", fmt.Errorf("当前 %s、macOS %s 不兼容或无法检测。Splash 需要 Apple M3 或更新芯片及 macOS 26.4+", strings.TrimSpace(string(chip)), strings.TrimSpace(string(osVersion)))
 	}
 	home, err := os.MkdirTemp("", "bq-splash-probe-")
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(home)
-	b, err := splashCommand(ctx, path, home, "--version").Output()
-	var patch int
-	if n, _ := fmt.Sscanf(string(b), "Splash %d.%d.%d", &major, &minor, &patch); err != nil || n != 3 || major != 1 || minor < 9 || minor == 9 && patch < 1 {
-		return "", errors.New("需要官方 Splash CLI 1.9.1 或更新的 1.x 版本，请检查路径与安装")
+	if err := s.trustedSplash(path, auto); err != nil {
+		return "", err
 	}
-	return fmt.Sprintf("%d.%d.%d", major, minor, patch), nil
+	b, err := splashCommand(ctx, path, home, "--version").Output()
+	if err != nil {
+		return "", errors.New("Splash 版本检测失败，请检查安装与执行权限")
+	}
+	return parseSplashVersion(strings.TrimSpace(string(b)))
+}
+
+func parseSplashVersion(output string) (string, error) {
+	var major, minor, patch int
+	n, _ := fmt.Sscanf(output, "Splash %d.%d.%d", &major, &minor, &patch)
+	version := fmt.Sprintf("%d.%d.%d", major, minor, patch)
+	if n != 3 || output != "Splash "+version || minor < 0 || major < 0 || patch < 0 {
+		return "", errors.New("无法识别版本，请使用官方 Splash CLI")
+	}
+	if major != 1 || minor < 9 || minor == 9 && patch < 1 {
+		return "", fmt.Errorf("Splash %s 版本过旧或不兼容，需要 1.9.1 或更新的 1.x", version)
+	}
+	return version, nil
 }
 
 // Header preflight only. Splash's model-check is authoritative for the
 // full architecture, quantization, tokenizer, tensor shapes and draft.
-func splashFamily(v weight, info M) bool {
-	arch := str(info, "general.architecture")
-	if v.format != "gguf" {
-		cfg := configAt(join(v.path, "config.json"))
-		text := obj(cfg["text_config"])
-		if len(text) == 0 {
-			text = cfg
-		}
-		arch = str(text, "model_type")
-	}
-	width, layers := num(info, "embedding_length"), num(info, "block_count")
-	if v.format == "gguf" {
-		// GGUF block_count includes MTP layers that Splash skips.
-		layers -= num(info, "nextn_predict_layers")
-	}
-	switch arch {
-	case "qwen35", "qwen3_5_text":
-		return width == 5120 && layers == 64
-	case "qwen35moe", "qwen3_5_moe_text":
-		return width == 2048 && layers == 40 || width == 3072 && layers == 48
-	case "qwen4exp", "qwen4_exp_text", "qwen4_moe_text":
-		return width == 2560 && layers == 48 || width == 2048 && layers == 40
-	case "flint":
-		return width == 2048 && layers == 49
-	case "inkling2", "inkling2_loop", "inkling2_loop_text":
-		return width == 2304 && (layers == 24 || layers == 48)
-	case "muse-glimmer", "muse_glimmer_text":
-		return width == 6656 && layers == 52
-	}
-	return false
-}
-
-func checkSplash(v weight, info, m M) (weight, error) {
+func checkSplash(v weight, info, m M) (splashFamily, error) {
 	if v.partial || !filepath.IsAbs(v.path) || !slices.Contains([]string{"gguf", "mlx", "safetensors"}, v.format) || v.size <= 0 {
-		return weight{}, errors.New("Splash 需要完整的本地 GGUF 文件或 MLX / Safetensors 目录")
+		return splashFamily{}, errors.New("Splash 需要完整的本地 GGUF 文件或 MLX / Safetensors 目录")
 	}
 	if m["trust_remote_code"] == true || info["model_file"] != nil || m["is_lora"] == true || str(m, "chat_template_override") != "" || len(list(m["llama_extra_args"])) != 0 || str(m, "engram_precision") != "" {
-		return weight{}, errors.New("独立 Splash 仅加载原始文本模型，不支持自定义代码、模板、适配器、Engram 或 llama.cpp 参数")
-	}
-	if !splashFamily(v, info) {
-		return weight{}, errors.New("Splash 不支持此模型结构，请检查目标模型系列与尺寸（例如 Qwen3.8-27B）")
+		return splashFamily{}, errors.New("独立 Splash 仅加载原始文本模型，不支持自定义代码、模板、适配器、Engram 或 llama.cpp 参数")
 	}
 	if m["splash_memory_gib"] != nil {
 		n := num(m, "splash_memory_gib")
 		if n < 0 || n > 4096 || (m["splash_memory_gib"] != float64(n) && m["splash_memory_gib"] != n) {
-			return weight{}, errors.New("Splash Metal 预算应为 0 至 4096 之间的整数 GiB")
+			return splashFamily{}, errors.New("Splash Metal 预算应为 0 至 4096 之间的整数 GiB")
 		}
 	}
 	if n := num(m, "max_seq_length"); n > 1048576 {
-		return weight{}, errors.New("Splash 上下文不能超过 1048576，具体上限取决于模型")
+		return splashFamily{}, errors.New("Splash 上下文不能超过 1048576，具体上限取决于模型")
 	}
-	dir := str(m, "splash_draft")
-	if !filepath.IsAbs(dir) {
-		return weight{}, errors.New("请指定此模型配套的本地 DFlash2 草稿目录绝对路径")
+	if _, ok := m["splash_draft"].(string); m["splash_draft"] != nil && !ok {
+		return splashFamily{}, errors.New("草稿路径无效")
 	}
-	draft, ok := checkpointWeight(dir, "custom", "", "")
-	cfg := configAt(join(dir, "config.json"))
-	if !ok || draft.partial || (draft.format != "safetensors" && draft.format != "mlx") ||
-		cfg["model_file"] != nil || !slices.Contains(list(cfg["architectures"]), any("DFlash2DraftModel")) ||
-		num(cfg, "hidden_size") != num(info, "embedding_length") {
-		return weight{}, errors.New("DFlash2 草稿缺失、分片不完整或与目标模型不匹配，请检查 config.json 和 Safetensors 权重")
-	}
-	// Qwen4 drafts can omit num_target_layers. Inkling visits a
-	// subset of its layers repeatedly, giving 48 target layer visits.
-	layers := num(info, "block_count") - num(info, "nextn_predict_layers")
-	if num(info, "embedding_length") == 2304 {
-		layers = 48
-	}
-	if cfg["num_target_layers"] != nil && num(cfg, "num_target_layers") != layers {
-		return weight{}, errors.New("DFlash2 的目标层数与所选模型不匹配")
-	}
-	return draft, nil
+	return matchSplash(v, info)
 }
 
 func (s *Service) splashTarget(id, q string) (weight, M, error) {
@@ -156,13 +121,32 @@ func (s *Service) splashTarget(id, q string) (weight, M, error) {
 		v, ok = s.find(id, q)
 	}
 	if !ok {
-		return weight{}, nil, errors.New("Splash 只接受已下载的本地模型，请先在模型库选择完整权重")
+		return weight{}, nil, errors.New("Splash 只接受已下载的本地模型，请补齐 GGUF 文件或主模型目录中的 config.json 和 Safetensors 权重")
 	}
 	if v.format == "gguf" {
-		info, e := readBaseGGUF(v.path)
+		if v.partial || len(v.parts) == 0 {
+			return v, nil, errSplashTarget
+		}
+		info, e := splashGGUFMetadata(v)
+		if e == nil {
+			e = checkSplashGGUFTokenizer(info)
+		}
 		return v, info, e
 	}
+	if v.format != "mlx" && v.format != "safetensors" {
+		return v, nil, errors.New("Splash 需要完整的本地 GGUF 文件或 MLX / Safetensors 目录")
+	}
+	names := splashNames(v.path)
+	if err := checkSplashCheckpoint(v, names); err != nil {
+		return v, nil, err
+	}
+	if !names["config.json"] || len(configAt(join(v.path, "config.json"))) == 0 {
+		return v, nil, errors.New("请补齐 Splash 主模型根目录的 config.json")
+	}
 	info, e := v.metadata()
+	if e == nil {
+		info["splash_tokenizer_release"], e = s.splashTokenizer(v, names)
+	}
 	return v, info, e
 }
 
@@ -183,16 +167,43 @@ func (s *Service) loadSplash(ctx context.Context, job *loading, id, q string, m 
 	if err != nil {
 		return nil, err
 	}
-	draft, err := checkSplash(v, info, m)
+	family, err := checkSplash(v, info, m)
 	if err != nil {
 		return nil, err
 	}
-	path := s.splashPath()
-	if _, err = probeSplash(ctx, path); err != nil {
+	env, err := s.splashEnvironment(ctx, true)
+	if err != nil {
+		return nil, err
+	}
+	path := str(env, "splash_path")
+	draft, err := s.localDraft(family, str(m, "splash_draft"))
+	if err != nil {
+		return nil, err
+	}
+	if draft.path == "" {
+		if m["task_local_only"] == true {
+			return nil, errors.New("定时任务仅允许已有 DFlash2 草稿，请先主动加载模型")
+		}
+		draft, err = s.acquireDraft(ctx, job, id, family, str(m, "splash_download"))
+		if err != nil {
+			return nil, err
+		}
+		// The CLI setting or the active owner can change during a long transfer.
+		current, e := s.splashEnvironment(ctx, true)
+		if e != nil {
+			return nil, e
+		}
+		if str(current, "splash_path") != path {
+			return nil, errors.New("Splash 路径已变化，请重新加载")
+		}
+	}
+	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
 	srv := newResident(id, q, v, info, M{"disable_vision": true, "max_seq_length": m["max_seq_length"]})
 	srv.engine = "splash"
+	srv.splashAuto = env["splash_auto"] == true
+	srv.splashTokenizer = str(info, "splash_tokenizer_release")
 	srv.tools = s.cfg.Tools
 	srv.alias = "local/" + srv.alias
 	srv.dependencies = append(slices.Clone(v.parts), draft.parts...)
@@ -225,6 +236,14 @@ func (srv *server) splashProcess(ctx context.Context, path string, args []string
 	socket := join(home, "api.sock")
 	cmd := splashCommand(ctx, path, home, append(args, "--host", "unix:"+socket)...)
 	cmd.Env = append(cmd.Env, "SPLASH_API_KEY="+srv.key)
+	if srv.splashTokenizer != "" {
+		cache := join(home, "hub")
+		if err := linkSplashTokenizer(cache, srv.splashTokenizer); err != nil {
+			os.RemoveAll(home)
+			return nil, nil, err
+		}
+		cmd.Env = append(cmd.Env, "HF_HUB_CACHE="+cache)
+	}
 	srv.base = "http://localhost"
 	srv.client = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return (&net.Dialer{}).DialContext(ctx, "unix", socket)

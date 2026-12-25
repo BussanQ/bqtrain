@@ -27,6 +27,8 @@ import (
 )
 
 type server struct {
+	splashAuto                               bool
+	splashTokenizer                          string
 	client                                   *http.Client
 	vision                                   bool
 	name                                     string
@@ -218,7 +220,7 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 				return M{"status": "cancelled"}, nil
 			}
 			s.mu.Unlock()
-			if !gguf(id) && c != nil {
+			if m["engine"] != "splash" && !gguf(id) && c != nil {
 				return nil, pass
 			}
 			return nil, errors.New("没有匹配的加载任务")
@@ -246,15 +248,20 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		t := str(m, "template")
 		valid := len(t) < 1<<20 && strings.Count(t, "{{") == strings.Count(t, "}}") && strings.Count(t, "{%") == strings.Count(t, "%}") && strings.Contains(t, "messages")
 		return M{"valid": valid, "error": "请检查模板分隔符和 messages 输入"}, nil
-	case "inference/load", "inference/validate", "inference/estimate-memory", "picker/chat-template":
+	case "inference/splash-preview", "inference/load", "inference/validate", "inference/estimate-memory", "picker/chat-template":
 		if id == "" || r.Method != "POST" && p != "picker/chat-template" {
 			return nil, errors.New("未指定模型")
+		}
+		if p == "inference/splash-preview" && (!s.owner() || m["engine"] != "splash") {
+			return nil, noAccess
 		}
 		if m["use_saved_settings"] == true {
 			v, _ := s.override(id, q)
 			if v["kv_cache_dtype"] != nil {
 				v["cache_type_kv"] = v["kv_cache_dtype"]
 			}
+			delete(v, "splash_download")
+			delete(v, "load_request_id")
 			maps.Copy(v, m)
 			m = v
 		}
@@ -276,14 +283,29 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			if p == "picker/chat-template" {
 				return nil, errors.New("Splash 自动使用模型模板，不支持自定义模板")
 			}
-			draft, err := checkSplash(v, info, m)
+			family, err := checkSplash(v, info, m)
+			if err != nil {
+				return nil, err
+			}
+			draft, err := s.localDraft(family, str(m, "splash_draft"))
 			if err != nil {
 				return nil, err
 			}
 			if p == "inference/estimate-memory" {
 				return splashEstimate(v, draft, m), nil
 			}
-			if _, err = probeSplash(r.Context(), s.splashPath()); err != nil {
+			env, err := s.splashEnvironment(r.Context(), true)
+			if p == "inference/splash-preview" {
+				if !s.owner() {
+					return nil, noAccess
+				}
+				if err != nil {
+					env["splash_reason"] = err.Error()
+				}
+				maps.Copy(env, s.previewDraft(id, family, draft))
+				return env, nil
+			}
+			if err != nil {
 				return nil, err
 			}
 			return M{"valid": true, "engine": "splash", "context_length": window(info), "context_estimated": true, "is_gguf": v.format == "gguf", "is_vision": false, "warning": "预检通过。Splash 加载时校验张量和模板，并根据 Metal 预算确定可用上下文。"}, nil
@@ -871,6 +893,13 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 	cmd.Stdout = tail
 	cmd.Stderr = tail
 	cmd.WaitDelay = time.Second
+	if srv.splashAuto {
+		if err := s.trustedSplash(dir, true); err != nil {
+			cleanup()
+			cancel()
+			return err
+		}
+	}
 	if e := cmd.Start(); e != nil {
 		cleanup()
 		cancel()
