@@ -24,7 +24,7 @@
 
 - 本地启动创建带随机会话路径的回环 Go 网关。默认模式下，状态、聊天列表、模型库、GGUF 操作和监控由 Go 响应。未识别的请求、无匹配的取消请求和被动状态探测不会启动 Studio。训练等页面等待用户明确点击启动，Studio 就绪后才挂载。内部请求头只对已连接的服务起路由提示作用。进程属于当前应用时由应用回收。
 - 现有本机工作区使用 `studio/studio.db`、`studio/auth/auth.db` 和已有设置键。Go 读写聊天记录、扫描目录、加载偏好和 HF 凭据。只创建过令牌的新工作区仍能初始化 Studio。已有账户缺少托管密钥时需要手工登录，成员会话由 Studio 处理。远程连接沿用原身份验证与流式转发，不初始化本机聊天库。
-- 本机模型下载由 Go 处理，遵循工作区模型源和缓存设置。请只配置可信的 Hugging Face 镜像，镜像会收到授权。跨主机重定向去掉授权头。ModelScope 采用独立的公开清单和下载地址，不使用 HF 令牌。
+- 本机模型下载由 Go 处理，遵循工作区模型源和缓存设置。请只配置可信的 Hugging Face 镜像。保存的令牌绑定主端点，自动切换的备用镜像不接收令牌。跨主机重定向去掉授权头。ModelScope 采用独立的公开清单和下载地址，不使用 HF 令牌。
 - 模型删除重新扫描并校对物理副本。删除前检查加载、下载和依赖，不递归删目录。HF 符号链接只移除快照入口，共用 blob 保留，因此实际释放空间可能比权重大小小。Ollama 只读。移除扫描目录不删除原始文件。
 - 安装优先采用 GitHub 官方 release 的平台文件与摘要。匿名 API 限流时读取同一仓库的发布页及官方附件摘要。临时解包后验证可执行文件，升级在独立版本目录发布，最后切换 `llama-active`。旧版本保留，需重新加载模型才更换在用进程。明确选定的外部目录不自动覆盖。
 - Studio 专属能力需手动启动。兼容模式仅在 Studio 运行时生效，已有原生模型继续由 Go 管理。外部客户端使用的固定端口、API 密钥、模型别名和自动切换仍由 Studio 提供。桌面 GGUF 工具调用经用户确认启动 Studio，无需启用该模式。原生子进程使用临时端口和独立密钥。
@@ -120,6 +120,21 @@ go test -race -count=1 -v . ./internal/native ./internal/studio ./internal/gatew
 | `/{id}`、`/{id}/run` | GET 详情、PATCH 更新或启停、DELETE 返回 204。手动 POST 返回 202，同一任务已有未完成执行则 409。 |
 | `/runs?since=` | 保留毫秒游标、运行数、下次调度、每页至多 200 项、通知设置及结果对话。 |
 | 数据和抢占 | 在当前所有者的 `studio/studio.db` 就地补列，保留旧任务 ID、运行记录和会话。SQLite 写事务同时认领并推进计划，忙时等待。应用自管的 Python 子进程只接收 Go 指定给它的所有者任务，其他用户仍走原调度。未修改已安装的 Python 包和远端服务。不要用独立 Studio 进程同时打开同一数据目录。 |
-| 执行边界 | 普通任务由 Go 调用本地 llama-server，传入用户参数和文字上下文，将结果、用量和归档状态写入聊天库。复杂上下文和工具交回原 Studio 执行器。工具禁用、权限验证和依赖未就绪有单独提示，调度器不启动 Python。 |
+| 执行边界 | 普通任务由 Go 调用本地 llama-server 或已配置的兼容外部模型，传入用户参数和文字上下文，将结果、用量和归档状态写入聊天库。复杂上下文和工具交回原 Studio 执行器。工具禁用、权限验证和依赖未就绪有单独提示，调度器不启动 Python。 |
 
 `TestLocalAlwaysOn` 和 `TestScheduledNativeEngine` 隔离 Python 发现路径，使用临时工作区与合成 GGUF。`TestTaskCalendar`、`TestTaskLifecycle`、`TestTaskLegacyAndConcurrency`、`TestTaskTimerRestart` 检查时区、运行记录、旧表升级、并发认领与重启。`TestScheduledStudioHandoff` 在隔离的真实 Studio 中替换生成步骤，验证移交及落库，不调用外部工具。`TestServiceBrowser` 通过 Chromium 操作生产构建，使用真实网关和进程，桌面桥与原生确认框为替身。未触发用户任务或真实系统通知，未实测公网服务、所有模型模板、实际睡眠唤醒或不同版本的 Studio 内部接口。
+
+## V0.2 本机属主验证
+
+本轮基线为 `dev/arch_20261224` 的 `bb852f5b403b6b748425921f3344556122812480`。起始工作区干净。版本信息更新为 0.2.0。变更集中在 `app.go`、`local.go`、`internal/native`、`internal/studio/provider.go`、Vue 对话、模型库与设置页，以及相关测试、浏览器脚本和说明。目录 `.openidea` 未修改。
+
+| 检查 | 本轮结果及边界 |
+|---|---|
+| 提供商与密钥 | `TestNativeProviderLifecycle`、`TestProviderLegacy` 在临时 SQLite 库检查增删改查、停用、加密保存、重启、旧表补列和旧格式密文、清除、地址变更、拒绝重定向和上游错误脱敏。合成密钥未出现在返回配置或工作区文件明文中。 |
+| 对话与身份 | `TestProviderStudioTransition`、`TestProviderMemberBoundary` 经真实网关和模拟启动器验证托管 Studio 启停、兼容模式、非托管成员与登录前拒绝访问、历史改名、稍后和唤醒、归档恢复、旧平铺消息分叉、删除和重开。研究与工具路由交回模拟 Studio。远端转发另由 `TestNativeRemote` 验证。 |
+| 协议与恢复 | `TestExternalProtocols` 将五种预设分别指向回环端点，检查 Chat Completions 和 Responses 的流式与非流式结果、图片与文本、参数及用量。协议组合测试不代表各家公网产品均支持两种协议。`TestExternalRunRecovery` 检查 429、重放、部分输出与取消。`TestCrashRecovery` 检查原生未完成消息的重启结算。 |
+| 实际引擎与任务 | 用本地 gguf 库预先生成约 250 KiB 合成随机权重。应用测试清空 Python 发现路径。`TestNativeEngine`、`TestScheduledNativeEngine` 运行真实 llama-server。`TestExternalTimerOwnership` 验证失去属主权限时不认领、Studio 可用时 Go 仍认领普通外部任务、错过多次只执行一次，结果保留外部模型标识。 |
+| 下载 | `TestLocalSnapshotMatrix` 在两个模拟源逐文件核对整仓、分片与索引、MLX、GGUF、mmproj、MTP、独立附件范围、取消重开续传与无效清单拒绝发布。`TestTransferPool` 检查文件并发和合计限速。`TestTransferRetryMirror` 检查短读续传、退避、备用地址、摘要冲突、令牌隔离及 403 停止重试。 |
+| 浏览器 | Chromium 运行 Vite 生产构建。实际 Vue 与 Go 网关、SQLite 配合桌面桥替身。`TestProviderBrowser` 从连接服务进入设置，完成读取、手工补充、测试、保存、选模同步、发送、重生成、重开历史、失败重试、停止及双模型比较。`TestNativeBrowser` 使用真实 llama-server 生成 8 个 token。两源下载与 Studio 按需提示另由 `TestSnapshotBrowser`、`TestNativeModelScopeBrowser`、`TestModelStudioBrowser`、`TestTaskStudioBrowser` 覆盖。 |
+
+定向运行 Go 竞态检测的 40 个顶层用例和前端对话、模型库协议的 22 个用例，均通过且无跳过。Vue 类型检查、Vite 临时目录构建、相关 Go 包的 vet 和差异空白检查通过。本轮未跑全量测试，未启动真实 Python Studio，未调用商业服务、使用用户密钥或任务、下载大型权重、实测公网镜像或验证签名版原生窗口。单文件内仍为顺序续传，多线程并发以文件为单位。

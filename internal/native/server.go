@@ -27,6 +27,7 @@ import (
 )
 
 type server struct {
+	external                                 *connection
 	tools                                    bool
 	dependencies                             []string
 	id, q, file, proj, ple, base, key, alias string

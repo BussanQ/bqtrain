@@ -64,7 +64,7 @@ func one(db reader, query string, args ...any) (M, error) {
 	return v[0], nil
 }
 
-const threads = "SELECT id,title,model_type modelType,model_id modelId,model_gguf_variant modelGgufVariant,pair_id pairId,project_id projectId,archived,created_at createdAt,updated_at updatedAt,settings_json,modified_at modifiedAt,forked_from_thread_id forkedFromThreadId FROM chat_threads"
+const threads = "SELECT id,title,sleep_until sleepUntil,model_type modelType,model_id modelId,model_gguf_variant modelGgufVariant,pair_id pairId,project_id projectId,archived,created_at createdAt,updated_at updatedAt,settings_json,modified_at modifiedAt,forked_from_thread_id forkedFromThreadId FROM chat_threads"
 const messages = "SELECT id,thread_id threadId,parent_id parentId,role,content_json,attachments_json,metadata_json,created_at createdAt FROM chat_messages WHERE thread_id=?"
 const ordered = " ORDER BY created_at,rowid"
 
@@ -89,14 +89,23 @@ func putMessage(db writer, m M) error {
 }
 
 func putThread(db writer, m M) error {
-	_, e := db.Exec(`INSERT INTO chat_threads(id,title,model_type,model_id,model_gguf_variant,pair_id,project_id,archived,created_at,updated_at,settings_json,modified_at,forked_from_thread_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, m["id"], m["title"], m["modelType"], m["modelId"], m["modelGgufVariant"], m["pairId"], m["projectId"], m["archived"] == true, m["createdAt"], m["updatedAt"], encode(m["settings"]), now(), m["forkedFromThreadId"])
+	_, e := db.Exec(`INSERT INTO chat_threads(id,title,model_type,model_id,model_gguf_variant,pair_id,project_id,archived,created_at,updated_at,settings_json,modified_at,forked_from_thread_id,sleep_until) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, m["id"], m["title"], m["modelType"], m["modelId"], m["modelGgufVariant"], m["pairId"], m["projectId"], m["archived"] == true, m["createdAt"], m["updatedAt"], encode(m["settings"]), now(), m["forkedFromThreadId"], m["sleepUntil"])
 	return e
 }
 
 func (s *Service) history(r *http.Request, p string, m M) (any, error) {
 	method := r.Method
+	if v := m["sleepUntil"]; v != nil {
+		n, ok := v.(float64)
+		if !ok || n < 0 || n > 9007199254740991 || n != float64(int64(n)) {
+			return nil, errors.New("唤醒时间无效")
+		}
+	}
 	switch p {
 	case "chat/settings":
+		if method != "GET" && method != "PUT" {
+			return nil, pass
+		}
 		if method == "PUT" {
 			tx, e := s.db.Begin()
 			if e != nil {
@@ -168,6 +177,9 @@ func (s *Service) history(r *http.Request, p string, m M) (any, error) {
 	id := fields[0]
 	switch {
 	case len(fields) == 1:
+		if method != "GET" && method != "PATCH" {
+			return nil, pass
+		}
 		if method == "PATCH" {
 			tx, e := s.db.Begin()
 			if e != nil {
@@ -189,7 +201,7 @@ func (s *Service) history(r *http.Request, p string, m M) (any, error) {
 					old[k] = v
 				}
 			}
-			_, e = tx.Exec("UPDATE chat_threads SET title=?,model_type=?,model_id=?,model_gguf_variant=?,project_id=?,archived=?,updated_at=?,settings_json=?,modified_at=? WHERE id=?", old["title"], old["modelType"], old["modelId"], old["modelGgufVariant"], old["projectId"], old["archived"], old["updatedAt"], encode(old["settings"]), now(), id)
+			_, e = tx.Exec("UPDATE chat_threads SET title=?,model_type=?,model_id=?,model_gguf_variant=?,project_id=?,archived=?,updated_at=?,settings_json=?,modified_at=?,sleep_until=? WHERE id=?", old["title"], old["modelType"], old["modelId"], old["modelGgufVariant"], old["projectId"], old["archived"], old["updatedAt"], encode(old["settings"]), now(), old["sleepUntil"], id)
 			if e != nil {
 				return nil, e
 			}
@@ -198,10 +210,10 @@ func (s *Service) history(r *http.Request, p string, m M) (any, error) {
 			}
 		}
 		return one(s.db, threads+" WHERE id=?", id)
-	case fields[1] == "messages" && len(fields) == 2:
+	case fields[1] == "messages" && len(fields) == 2 && method == "GET":
 		data, e := rows(s.db, messages+ordered, id)
 		return M{"messages": data}, e
-	case fields[1] == "messages" && len(fields) == 3:
+	case fields[1] == "messages" && len(fields) == 3 && (method == "GET" || method == "PUT"):
 		if method == "PUT" {
 			if m["id"] != fields[2] || m["threadId"] != id {
 				return nil, errors.New("消息路径不匹配")
@@ -224,11 +236,34 @@ func (s *Service) history(r *http.Request, p string, m M) (any, error) {
 		old["forkedFromThreadId"] = id
 		old["id"] = m["newThreadId"]
 		old["pairId"] = nil
+		old["sleepUntil"] = nil
 		old["title"] = str(old, "title") + " · 分支"
 		old["createdAt"] = now()
 		old["updatedAt"] = now()
 		if e = putThread(tx, old); e != nil {
 			return nil, e
+		}
+		// Old imports have no parent links. Reconstruct the linear prefix
+		// only when the whole thread is flat, never include a sibling branch.
+		entries, e := rows(tx, messages+ordered, id)
+		if e != nil {
+			return nil, e
+		}
+		flat := true
+		byID := map[string]M{}
+		for _, msg := range entries {
+			byID[str(msg, "id")] = msg
+			if str(msg, "parentId") != "" {
+				flat = false
+			}
+		}
+		if flat {
+			for i := 1; i < len(entries); i++ {
+				entries[i]["parentId"] = entries[i-1]["id"]
+			}
+		}
+		if byID[str(m, "messageId")] == nil {
+			return nil, errors.New("分支起点不存在")
 		}
 		chain := []M{}
 		seen := map[string]bool{}
@@ -237,9 +272,9 @@ func (s *Service) history(r *http.Request, p string, m M) (any, error) {
 				return nil, errors.New("消息链异常")
 			}
 			seen[k] = true
-			msg, e := one(tx, messages+" AND id=?", id, k)
-			if e != nil {
-				return nil, e
+			msg := byID[k]
+			if msg == nil {
+				return nil, errors.New("消息链不完整")
 			}
 			chain = append(chain, msg)
 			k = str(msg, "parentId")

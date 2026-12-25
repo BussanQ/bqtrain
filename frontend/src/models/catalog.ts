@@ -16,6 +16,8 @@ export interface DownloadInput {
   scope_id?: string
 }
 export interface DownloadJob {
+  retries?: number
+  mirror?: boolean
   input: DownloadInput
   state: TransferState
   generation: number

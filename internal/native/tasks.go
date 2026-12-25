@@ -148,12 +148,12 @@ func (s *Service) taskSummary(tx *sql.Tx, t M) error {
 	if len(rr) > 0 {
 		t["lastRun"] = rr[0]
 	}
-	maps.Copy(t, s.taskRequirements(t))
+	maps.Copy(t, s.taskRequirements(tx, t))
 	return nil
 }
 
-func (s *Service) taskRequirements(t M) M {
-	reason := s.taskStudioReason(t)
+func (s *Service) taskRequirements(db reader, t M) M {
+	reason := s.taskStudioReason(db, t)
 	result := M{"requiresStudio": reason != "", "studioReason": reason}
 	if s.taskBlocked(t) {
 		result["blockedReason"] = "当前运行环境禁用了工具，请开启工具或移除工具、技能与连接器。"
@@ -332,7 +332,7 @@ func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string,
 			return true
 		}
 		payload["studioContext"] = required
-		respond(w, 200, s.taskRequirements(payload))
+		respond(w, 200, s.taskRequirements(s.db, payload))
 		return true
 	}
 	if e := s.scheduler.ready(); e != nil {

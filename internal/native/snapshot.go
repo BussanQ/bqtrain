@@ -20,13 +20,15 @@ import (
 // Captured once per request. Neither a settings change nor a redirect can
 // select a different provider or carry Hub credentials to ModelScope.
 type modelOrigin struct {
-	source, endpoint, repo, token string
+	source, endpoint, repo, token, mirror string
 }
 
 func (s *Service) modelOrigin(r *http.Request, repo, expected string) (modelOrigin, error) {
 	if !validRepo(repo) {
 		return modelOrigin{}, errors.New("无效仓库 ID")
 	}
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
 	o := modelOrigin{repo: repo, source: s.source()}
 	if expected != "" && expected != o.source {
 		return o, errors.New("模型源已更改，请重新打开仓库或切回原来源")
@@ -37,7 +39,11 @@ func (s *Service) modelOrigin(r *http.Request, repo, expected string) (modelOrig
 		return o, nil
 	}
 	o.endpoint = s.endpoint()
-	token, e := s.auth(r)
+	o.mirror, _ = s.get("bq_fallback_endpoint", "").(string)
+	if !validHubEndpoint(o.endpoint) || !validHubEndpoint(o.mirror) {
+		return o, errors.New("无效的模型源端点")
+	}
+	token, e := s.auth(r, o.endpoint)
 	if e != nil {
 		return o, errors.New("无法读取 Hugging Face 凭据，请重新设置令牌")
 	}
@@ -46,6 +52,17 @@ func (s *Service) modelOrigin(r *http.Request, repo, expected string) (modelOrig
 }
 
 func (o modelOrigin) manifest(ctx context.Context) (manifest, error) {
+	for attempt := 0; ; attempt++ {
+		x, e := o.listing(ctx)
+		if e == nil || ctx.Err() != nil || !retryable(e) || attempt >= 2 {
+			return x, e
+		}
+		if e = waitRetry(ctx, attempt); e != nil {
+			return manifest{}, e
+		}
+	}
+}
+func (o modelOrigin) listing(ctx context.Context) (manifest, error) {
 	if o.source != "modelscope" {
 		return metadata(ctx, o.endpoint, o.repo, o.token)
 	}
@@ -331,7 +348,7 @@ func scopeInput(m M) (string, []string, error) {
 // non-owner sessions and remote Studio sessions retain their own routes.
 func ModelTransfer(p string) bool {
 	switch strings.TrimPrefix(p, "/api/") {
-	case "health", sttRoute, sttRoute + "/cancel", sttRoute + "-status", "hub/download-history", "hub/download", "hub/download/cancel", "hub/active-downloads", "hub/download-status", "hub/transport-status", "hub/download-progress", "hub/gguf-download-progress", "hub/gguf-variants", "hub/models-folder", "hub/checkpoint-update", "models/download-progress", "models/browse-folders", "settings/download-transport", "settings/download-speed-limit", "hub/cached-models", "hub/cached-gguf":
+	case "settings/hub", "settings/hub/source", "settings/hugging-face-token", "health", sttRoute, sttRoute + "/cancel", sttRoute + "-status", "hub/download-history", "hub/download", "hub/download/cancel", "hub/active-downloads", "hub/download-status", "hub/transport-status", "hub/download-progress", "hub/gguf-download-progress", "hub/gguf-variants", "hub/models-folder", "hub/checkpoint-update", "models/download-progress", "models/browse-folders", "settings/download-transport", "settings/download-speed-limit", "hub/cached-models", "hub/cached-gguf":
 		return true
 	}
 	return strings.HasPrefix(p, "/api/hub/modelscope/api/") || strings.HasPrefix(p, "/api/hub/proxy/native/")

@@ -15,6 +15,14 @@ import (
 )
 
 func (s *Service) scheduledAnswer(ctx context.Context, t, r M) (M, error) {
+	if strings.HasPrefix(str(t, "model"), "external::") {
+		id, model := externalTarget(str(t, "model"))
+		srv, e := s.externalServer(id, model)
+		if e != nil {
+			return nil, e
+		}
+		return s.taskCompletion(ctx, t, srv)
+	}
 	id, quant := taskModel(t)
 	s.mu.Lock()
 	srv := s.resident(id)
@@ -50,6 +58,10 @@ func (s *Service) scheduledAnswer(ctx context.Context, t, r M) (M, error) {
 	s.active[key] = &generation{srv: srv, cancel: cancel}
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); delete(s.active, key); s.mu.Unlock() }()
+	return s.taskCompletion(ctx, t, srv)
+}
+
+func (s *Service) taskCompletion(ctx context.Context, t M, srv *server) (M, error) {
 	req, parent, e := s.taskPrompt(t, srv)
 	if e != nil {
 		return nil, e
@@ -74,7 +86,12 @@ func (s *Service) scheduledAnswer(ctx context.Context, t, r M) (M, error) {
 	if str(message, "content") == "" {
 		return nil, errors.New("模型未返回文本")
 	}
-	return M{"model": srv.id, "quant": srv.q, "parent": parent, "text": message["content"], "reasoning": message["reasoning_content"], "usage": body["usage"]}, nil
+	model, kind := srv.id, "local"
+	if srv.external != nil {
+		model = str(t, "model")
+		kind = str(srv.external.config, "provider_type")
+	}
+	return M{"model": model, "providerType": kind, "quant": srv.q, "parent": parent, "text": message["content"], "reasoning": message["reasoning_content"], "usage": body["usage"]}, nil
 }
 
 var taskVariable = regexp.MustCompile(`{{\s*([a-zA-Z_$][a-zA-Z0-9_$.-]*)\s*}}`)
@@ -211,7 +228,11 @@ func (s *Service) taskPrompt(t M, srv *server) (M, any, error) {
 		params := obj(saved["inferenceParams"])
 		if saved["rememberParamsPerModel"] != false {
 			prompt, vars := params["systemPrompt"], params["systemVariables"]
-			params = obj(obj(saved["inferenceParamsByModel"])[srv.id])
+			key := srv.id
+			if srv.external != nil {
+				key = str(t, "model")
+			}
+			params = obj(obj(saved["inferenceParamsByModel"])[key])
 			params["systemPrompt"], params["systemVariables"] = prompt, vars
 		}
 		for k, v := range obj(thread["settings"]) {
@@ -254,6 +275,7 @@ func (s *Service) taskPrompt(t M, srv *server) (M, any, error) {
 	}
 	return req, parent, nil
 }
+
 func saveScheduledChat(tx *sql.Tx, t, r, a M) (string, error) {
 	tid := str(t, "threadId")
 	start := int64(num(r, "startedAt"))
@@ -279,6 +301,6 @@ func saveScheduledChat(tx *sql.Tx, t, r, a M) (string, error) {
 		parts = append(parts, M{"type": "reasoning", "text": a["reasoning"]})
 	}
 	parts = append(parts, M{"type": "text", "text": a["text"]})
-	meta := M{"scheduledTask": source, "usage": a["usage"], "responseDetails": M{"modelId": a["model"], "modelLabel": a["model"], "responseModelId": a["model"], "providerType": "local", "startedAt": start, "finishedAt": end, "durationMs": end - start}}
+	meta := M{"scheduledTask": source, "usage": a["usage"], "responseDetails": M{"modelId": a["model"], "modelLabel": a["model"], "responseModelId": a["model"], "providerType": a["providerType"], "startedAt": start, "finishedAt": end, "durationMs": end - start}}
 	return tid, putMessage(tx, M{"id": randomID(), "parentId": uid, "threadId": tid, "role": "assistant", "content": parts, "metadata": meta, "createdAt": end})
 }

@@ -583,9 +583,10 @@ export function useChat() {
       const page = route.key
       for (const l of targets) if (!(await checkExternal(l))) return
       // Check once for both lanes, before creating threads or consuming the draft.
-      if (targets.some((l) => l.model?.provider)) {
+      const studioProvider = targets.some((l) => l.model?.provider?.native === false)
+      if (studioProvider || config.ragEnabled || asResearch) {
         const current = () => !destroyed && !stopRequested && route.key === page
-        if (!(await ensureModelStudio('向外部模型发送消息', current))) return
+        if (!(await ensureModelStudio(studioProvider ? '使用此提供商' : asResearch ? '深入研究' : '检索知识库', current))) return
       }
       const first = targets.find((l) => l.model && !l.model.provider && !models.loaded(l.model))
       if (first?.model) {

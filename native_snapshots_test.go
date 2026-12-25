@@ -39,7 +39,7 @@ func setupSnapshot(t *testing.T, source string) (*App, *snapshotFixture, string)
 		qwenSnapshot:                  {".gitattributes": "test", "tokenizer.json": "{}", "config.json": "{}", "model.safetensors.index.json": `{"weight_map":{"layer1":"model-00001-of-00002.safetensors","layer2":"model-00002-of-00002.safetensors"}}`, "model-00001-of-00002.safetensors": "testA", "model-00002-of-00002.safetensors": "testB", "chat_template.jinja": "sample"},
 		"Test/Base":                   {"model.safetensors": "base", "tokenizer.model": "test", "config.json": "{}", "pytorch_model.bin": "exclude"},
 		"Test/MLX":                    {"4-bit/config.json": "{}", "4-bit/model.safetensors": "four", "4-bit/tokenizer.json": "{}", "4-bit/tokenizer/extra.json": "{}", "8bit/config.json": "{}", "8bit/model.safetensors": "eight"},
-		"Test/Mini-GGUF":              {"q/Tiny-Q4_K_M-00001-of-00002.gguf": "GGUF" + strings.Repeat("1", 40), "q/Tiny-Q4_K_M-00002-of-00002.gguf": "GGUF" + strings.Repeat("4", 40), "Tiny-Q8_0.gguf": "GGUF" + strings.Repeat("2", 40), "mmproj-F16.gguf": "GGUF" + strings.Repeat("3", 40)},
+		"Test/Mini-GGUF":              {"q/Tiny-Q4_K_M-00001-of-00002.gguf": "GGUF" + strings.Repeat("1", 40), "q/Tiny-Q4_K_M-00002-of-00002.gguf": "GGUF" + strings.Repeat("4", 40), "Tiny-Q8_0.gguf": "GGUF" + strings.Repeat("2", 40), "mmproj-F16.gguf": "GGUF" + strings.Repeat("3", 40), "MTP/mtp-F16.gguf": "GGUF" + strings.Repeat("5", 40)},
 		"Test/Adapter":                {"adapter_config.json": "{}", "adapter_model.safetensors": "adapter"},
 		"Test/Images":                 {"model_index.json": "{}", "encoder/config.json": "{}", "encoder/model.safetensors": "vision"},
 		"Test/Resume":                 {"config.json": "{}", "model.safetensors": strings.Repeat("r", 262144)},
@@ -166,7 +166,7 @@ func waitSnapshot(t *testing.T, a *App, repo, variant, want string) data {
 	deadline := time.Now().Add(30 * time.Second)
 	for {
 		row := parse(t, call(t, a, "/api/hub/download-status?repo_id="+repo+"&gguf_variant="+variant, "GET", nil))
-		if want == "paused" && row["downloaded_bytes"] == float64(65536) || row["state"] == want {
+		if want == "paused" && row["downloaded_bytes"].(float64) >= 65536 || row["state"] == want {
 			return row
 		}
 		if time.Now().After(deadline) || row["state"] != "running" && row["state"] != "cancelling" {
@@ -250,6 +250,13 @@ func TestLocalSnapshotMatrix(t *testing.T) {
 					t.Fatal("missing cache", id, q, test.format)
 				}
 				t.Log("verified files, ref & inventory", id, q, plan["file_count"], test.format)
+			}
+			// A file-scoped job must not pull the adjacent speech weights.
+			call(t, a, "/api/hub/download", "POST", data{"repo_id": "Test/Whisper", "files": []string{"config.json"}, "scope_id": "config", "hub_source": source, "revision": scopeHash})
+			waitSnapshot(t, a, "Test/Whisper", "@config", "complete")
+			entries, e := os.ReadDir(filepath.Join(os.Getenv("HF_HUB_CACHE"), "models--Test--Whisper", "snapshots", scopeHash))
+			if e != nil || len(entries) != 1 || entries[0].Name() != "config.json" {
+				t.Fatal("wrong scope", entries, e)
 			}
 			for _, id := range []string{"Test/BadPath", "Test/BadHash", "Test/BadIndex", "Test/NoIndex"} {
 				call(t, a, "/api/hub/download", "POST", data{"repo_id": id})

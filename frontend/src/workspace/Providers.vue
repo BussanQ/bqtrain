@@ -12,7 +12,7 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-vue-next'
-import { api, copy, desktop, external, confirmAction, navigate, notify } from '../api'
+import { api, copy, desktop, external, confirmAction, navigate, notify, studioConnected } from '../api'
 import { esc, lines, useAction, useLoad, errorText } from './common'
 import Sheet from './Sheet.vue'
 import Blank from './Blank.vue'
@@ -139,7 +139,9 @@ async function credentials() {
     api_type: apiType.value,
     extra_headers: extra,
     encrypted_api_key:
-      key.value.trim() && !clearKey.value ? await desktop().EncryptCredential(key.value.trim()) : undefined,
+      key.value.trim() && !clearKey.value ? await (catalog.value?.native && apiType.value !== 'systemone'
+        ? desktop().EncryptCredential(key.value.trim())
+        : desktop().EncryptStudioCredential(key.value.trim())) : undefined,
   }
 }
 function checkConnection(fetchModels = false) {
@@ -188,7 +190,7 @@ function save() {
             request_usage: usage.value,
             remote_tools_only: serverTools.value,
             ...(kind.value === 'custom'
-              ? { reasoning_config: reasoning.value ? { enabled: true, style: reasoning.value } : null }
+              ? { reasoning_config: apiType.value === 'chat_completions' && reasoning.value ? { enabled: true, style: reasoning.value } : null }
               : {}),
           }),
       first_token_timeout_minutes: timeouts.value ? Number(timeouts.value) : null,
@@ -275,6 +277,10 @@ function setAll(checked: boolean) {
       </div>
     </div>
     <p class="hint">接入云端模型、本地 Ollama 或兼容 OpenAI 的服务，在对话、任务与翻译中使用。</p>
+    <p v-if="!studioConnected()" class="hint">
+      本机可直接使用以下兼容接口。其他提供商与账户登录需要
+      <button @click="navigate('runtime')">启动 Studio</button>
+    </p>
     <p v-if="error" class="failure">{{ error }}</p>
     <template v-else-if="saved.length">
       <section class="panel stack" v-for="p in saved" :key="p.id">
@@ -286,7 +292,8 @@ function setAll(checked: boolean) {
               {{ p.shared_by_owner ? '· 共享连接' : '' }}
             </span>
           </div>
-          <template v-if="!p.shared_by_owner">
+          <button v-if="p.native === false && !studioConnected()" @click="navigate('runtime')">需要 Studio</button>
+          <template v-else-if="!p.shared_by_owner">
             <label class="check">
               <input
                 type="checkbox"
@@ -342,7 +349,7 @@ function setAll(checked: boolean) {
         <button
           class="secondary"
           v-for="p of filtered.filter((x) =>
-            ['openai', 'custom', 'anthropic', 'ollama', 'deepseek', 'gemini'].includes(x.provider_type)
+            ['openai', 'custom', 'anthropic', 'ollama', 'deepseek', 'qwen', 'gemini'].includes(x.provider_type)
           )"
           @click="start(p)"
         >
@@ -383,6 +390,7 @@ function setAll(checked: boolean) {
             服务地址
             <input
               v-model.trim="url"
+              @input="edit && (headers = '')"
               type="url"
               :readonly="catalog.base_url_editable === false"
               :required="!catalog.base_url"
@@ -415,7 +423,7 @@ function setAll(checked: boolean) {
             清除已存密钥
           </label>
           <label
-            v-if="['openai', 'custom', 'vllm', 'azure', 'llama_cpp', 'ollama', 'unsloth_studio'].includes(kind)"
+            v-if="['openai', 'custom', 'qwen', 'deepseek', 'vllm', 'azure', 'llama_cpp', 'ollama', 'unsloth_studio'].includes(kind)"
           >
             请求协议
             <select v-model="apiType">
@@ -437,6 +445,7 @@ function setAll(checked: boolean) {
         <p v-else-if="isSubscription" class="callout">
           保存后使用供应商的登录页面完成授权。该连接由当前 Studio 运行时管理。
         </p>
+        <p v-if="catalog.native" class="hint">选择模型后，测试连接会发送一条简短请求，可能产生费用。附加请求头仅用于非敏感信息。</p>
         <div v-if="result" :class="result.success ? 'callout' : 'failure'">{{ result.message }}</div>
         <div v-if="available.length" class="stack">
           <div class="tools">
@@ -482,7 +491,7 @@ function setAll(checked: boolean) {
                 <input type="number" min="1" v-model.number="maxTokens" placeholder="模型默认" />
               </label>
             </div>
-            <label v-if="kind === 'custom'">
+            <label v-if="kind === 'custom' && apiType === 'chat_completions'">
               思考模式参数
               <select v-model="reasoning">
                 <option value="">默认</option>

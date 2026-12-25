@@ -15,7 +15,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
-	"strconv"
+
 	"strings"
 	"time"
 )
@@ -38,13 +38,25 @@ var hfClient = &http.Client{Transport: func() *http.Transport {
 	return nil
 }}
 
-func (s *Service) auth(r *http.Request) (string, error) {
+func (s *Service) auth(r *http.Request, endpoint string) (string, error) {
 	for _, k := range []string{"X-Unsloth-HF-Token", "X-HF-Token"} {
 		if v := r.Header.Get(k); v != "" {
 			return v, nil
 		}
 	}
-	return s.token("")
+	tx, e := s.db.BeginTx(r.Context(), nil)
+	if e != nil {
+		return "", e
+	}
+	defer tx.Rollback()
+	var bound string
+	if e = tx.QueryRow("SELECT COALESCE((SELECT json_extract(value_json,'$') FROM app_settings WHERE key='bq_hf_token_endpoint'),'https://huggingface.co')").Scan(&bound); e != nil {
+		return "", e
+	}
+	if bound != endpoint {
+		return "", nil
+	}
+	return s.secret(tx, "hf_token", "default", "")
 }
 
 func hfGet(ctx context.Context, endpoint, path, token string, offset int64) (*http.Response, error) {
@@ -63,7 +75,7 @@ func hfGet(ctx context.Context, endpoint, path, token string, offset int64) (*ht
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("无法连接模型源，请检查网络和镜像地址")
+		return nil, temporaryFailure{errors.New("无法连接模型源，请检查网络和镜像地址")}
 	}
 	return res, nil
 }
@@ -73,13 +85,14 @@ func (s *Service) proxy(w http.ResponseWriter, r *http.Request) (any, error) {
 	if r.Method != "GET" || !regexp.MustCompile(`^/api/(models|datasets)(/[\w.-]+/[\w.-]+)?$`).MatchString(p) {
 		return nil, errors.New("无效的目录请求")
 	}
-	token, e := s.auth(r)
+	endpoint := s.endpoint()
+	token, e := s.auth(r, endpoint)
 	if e != nil {
 		return nil, e
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 	defer cancel()
-	res, e := hfGet(ctx, s.endpoint(), p+"?"+r.URL.RawQuery, token, 0)
+	res, e := hfGet(ctx, endpoint, p+"?"+r.URL.RawQuery, token, 0)
 	if e != nil {
 		return nil, e
 	}
@@ -121,10 +134,13 @@ func metadata(ctx context.Context, endpoint, repo, token string) (manifest, erro
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		return x, fmt.Errorf("获取仓库清单失败 HTTP %d", res.StatusCode)
+		return x, transportStatus("获取仓库清单失败", res.StatusCode)
 	}
 	raw, e := io.ReadAll(io.LimitReader(res.Body, (32<<20)+1))
-	if e != nil || len(raw) > 32<<20 || json.Unmarshal(raw, &x) != nil {
+	if e != nil {
+		return manifest{}, temporaryFailure{errors.New("仓库清单传输中断")}
+	}
+	if len(raw) > 32<<20 || json.Unmarshal(raw, &x) != nil {
 		return manifest{}, errors.New("模型源返回的文件清单无效或过大")
 	}
 	return x, nil
@@ -315,9 +331,11 @@ func (s *Service) variants(r *http.Request, online *manifest) (any, error) {
 }
 
 type download struct {
-	source, revision, endpoint, dir, update string
-	files                                   []string
-	staged                                  map[string]string
+	retries                                         int
+	switched                                        bool
+	source, revision, endpoint, mirror, dir, update string
+	files                                           []string
+	staged                                          map[string]string
 
 	repo, q, base, state, problem, path, owner, engram string
 	generation, bytes, total                           int64
@@ -329,6 +347,7 @@ func (d *download) working() bool { return d.state == "running" || d.state == "c
 
 func (d *download) status() M {
 	return M{
+		"retry_count": d.retries, "mirror_switched": d.switched,
 		"engram_precision": d.engram,
 		"files":            d.files, "hub_source": d.source, "revision": d.revision,
 		"download_dir": d.dir, "update_cache_path": d.update,
@@ -390,7 +409,7 @@ func (s *Service) startDownload(o modelOrigin, repo, q, dir, update, owner, engr
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if old := s.jobs[repo+":"+q]; old != nil && old.working() {
-		if old.base != base || old.engram != engram || old.source != o.source || old.endpoint != o.endpoint || rev != "" && rev != old.revision || (old.owner == "stt") != (owner == "stt") || !slices.Equal(old.files, files) && owner != "stt" {
+		if old.base != base || old.engram != engram || old.source != o.source || old.endpoint != o.endpoint || old.mirror != o.mirror || rev != "" && rev != old.revision || (old.owner == "stt") != (owner == "stt") || !slices.Equal(old.files, files) && owner != "stt" {
 			return nil, false, errors.New("同一模型正以其他来源、版本、文件范围或位置下载")
 		}
 		return old, true, nil
@@ -398,7 +417,7 @@ func (s *Service) startDownload(o modelOrigin, repo, q, dir, update, owner, engr
 	s.generation = max(s.generation+1, now())
 	ctx, cancel := context.WithCancel(s.ctx)
 	d := &download{
-		repo: repo, source: o.source, endpoint: o.endpoint, revision: rev, files: files, dir: dir, update: update,
+		repo: repo, source: o.source, endpoint: o.endpoint, mirror: o.mirror, revision: rev, files: files, dir: dir, update: update,
 		q:          q,
 		base:       base,
 		generation: s.generation,
@@ -623,7 +642,7 @@ func (s *Service) fetch(ctx context.Context, d *download, o modelOrigin, folder 
 			if meta.Size > 2<<20 {
 				return "", errors.New("转写模型配置过大")
 			}
-			if e = s.fetchFile(ctx, d, root, o.endpoint, o.token, x.SHA, folder, meta); e != nil {
+			if e = s.transferMember(ctx, d, root, o, x.SHA, folder, meta); e != nil {
 				return "", e
 			}
 			name := join(snap, meta.Name)
@@ -635,16 +654,8 @@ func (s *Service) fetch(ctx context.Context, d *download, o modelOrigin, folder 
 			}
 		}
 	}
-	for i := len(files) - 1; i >= 0; i-- {
-		if e = ctx.Err(); e != nil {
-			return "", e
-		}
-		if whisper && files[i].Name == "config.json" {
-			continue
-		}
-		if e = s.fetchFile(ctx, d, root, o.endpoint, o.token, x.SHA, folder, files[i]); e != nil {
-			return "", e
-		}
+	if e = s.fetchMembers(ctx, d, root, o, x.SHA, folder, files, whisper); e != nil {
+		return "", e
 	}
 	if e = validateIndices(root, folder, x.SHA, files, d.staged); e != nil {
 		return "", e
@@ -769,12 +780,18 @@ func verify(ctx context.Context, f *os.File, meta file) error {
 	return nil
 }
 
-func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, endpoint, token, rev, folder string, meta file) error {
+func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, endpoint, token, rev, folder string, meta file) (result error) {
 	final := join(folder, "snapshots", rev, meta.Name)
 	if e := cacheDir(root, filepath.Dir(final)); e != nil {
 		return e
 	}
-	progress := func(n int64) { s.mu.Lock(); d.bytes += n; s.mu.Unlock() }
+	var counted int64
+	progress := func(n int64) { s.mu.Lock(); d.bytes += n; counted += n; s.mu.Unlock() }
+	defer func() {
+		if result != nil && ctx.Err() == nil && retryable(result) {
+			progress(-counted)
+		}
+	}()
 	if _, e := root.Lstat(final); e == nil {
 		st, err := root.Stat(final)
 		if err != nil || !st.Mode().IsRegular() {
@@ -830,6 +847,9 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 		defer timeout.Stop()
 		res, e := o.open(transferCtx, rev, meta.Name, off)
 		if e != nil {
+			if transferCtx.Err() != nil && ctx.Err() == nil {
+				return temporaryFailure{transferCtx.Err()}
+			}
 			return e
 		}
 		defer res.Body.Close()
@@ -856,36 +876,48 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 				return errors.New("续传范围不正确")
 			}
 		default:
-			return fmt.Errorf("下载失败 HTTP %d", res.StatusCode)
+			return transportStatus("下载失败", res.StatusCode)
+		}
+		if res.ContentLength >= 0 && res.ContentLength < meta.Size-off {
+			return temporaryFailure{io.ErrUnexpectedEOF}
 		}
 		if res.ContentLength >= 0 && res.ContentLength != meta.Size-off {
 			return errors.New("文件长度与清单不一致")
 		}
 		progress(off)
-		speed, _ := strconv.ParseFloat(fmt.Sprint(s.get("download_speed_limit_mbps", 0)), 64)
-		buf := make([]byte, 128<<10)
-		start := time.Now()
+		buf := make([]byte, 64<<10)
+		var speed float64
+		var refresh time.Time
 		var written int64
 		rd := io.LimitReader(res.Body, meta.Size-off+1)
 		for {
+			if e = ctx.Err(); e != nil {
+				return e
+			}
+			if time.Now().After(refresh) {
+				speed, _ = s.get("download_speed_limit_mbps", 0).(float64)
+				refresh = time.Now().Add(time.Second)
+			}
+			// Keep the queue short at low limits so a live limit change or
+			// cancellation cannot leave several minutes of unused reservations.
+			size := len(buf)
+			if speed > 0 && speed < 8 {
+				size = min(size, max(1, int(speed*12500)))
+			}
 			timeout.Reset(90 * time.Second)
-			n, err := rd.Read(buf)
+			n, err := rd.Read(buf[:size])
 			timeout.Stop()
 			if n > 0 {
+				if off+written+int64(n) > meta.Size {
+					return errors.New("文件长度超过清单")
+				}
 				if _, e = f.Write(buf[:n]); e != nil {
 					return e
 				}
 				written += int64(n)
 				progress(int64(n))
-				if speed > 0 {
-					delay := time.Duration(float64(written)*8000/speed) - time.Since(start)
-					if delay > 0 {
-						select {
-						case <-ctx.Done():
-							return ctx.Err()
-						case <-time.After(delay):
-						}
-					}
+				if e = s.bandwidth.wait(ctx, n, speed); e != nil {
+					return e
 				}
 			}
 			if err == io.EOF {
@@ -893,9 +925,9 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 			}
 			if err != nil {
 				if transferCtx.Err() != nil {
-					return transferCtx.Err()
+					return temporaryFailure{transferCtx.Err()}
 				}
-				return errors.New("模型文件传输中断，请重试续传")
+				return temporaryFailure{errors.New("模型文件传输中断，请重试续传")}
 			}
 		}
 		if written+off != meta.Size {
@@ -923,7 +955,9 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 		return e
 	}
 	if d.staged != nil {
+		s.mu.Lock()
 		d.staged[final] = part
+		s.mu.Unlock()
 		return nil
 	}
 	if e = root.Link(part, final); e != nil {
@@ -933,5 +967,9 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 }
 
 func partialName(endpoint, rev string, meta file) string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(endpoint+"|"+rev+"|"+meta.Name+"|"+meta.LFS.SHA256)))
+	digest := meta.LFS.SHA256
+	if digest == "" {
+		digest = meta.BlobID
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(endpoint+"|"+rev+"|"+meta.Name+"|"+digest)))
 }

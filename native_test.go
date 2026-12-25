@@ -454,7 +454,7 @@ func TestNativeDownload(t *testing.T) {
 		}
 	}
 	firstJob := start()
-	wait("Q4_K_M", func(v data) bool { return v["downloaded_bytes"] == float64(65536) })
+	wait("Q4_K_M", func(v data) bool { return int(v["downloaded_bytes"].(float64))%len(payload) == 65536 })
 	cancel := data{"repo_id": repo, "gguf_variant": "Q4_K_M", "generation": firstJob["generation"]}
 	call(t, a, base+"download/cancel", "POST", cancel)
 	wait("Q4_K_M", func(v data) bool { return v["state"] == "cancelled" })

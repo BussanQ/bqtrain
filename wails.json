@@ -10,7 +10,7 @@
   "info": {
     "companyName": "BQTrain",
     "productName": "BQTrain",
-    "productVersion": "0.1.0",
+    "productVersion": "0.2.0",
     "comments": "本地模型训练与推理工作台"
   }
 }

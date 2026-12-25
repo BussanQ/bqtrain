@@ -115,7 +115,7 @@ func (l *localSession) route(w http.ResponseWriter, r *http.Request) *studio.Cli
 	}
 	// Explicit compatibility mode lets Studio own its complete inference stack.
 	// Cold background checks still cannot trigger Python.
-	studioMode := c != nil && l.cfg.StudioInference && !native.ModelTransfer(r.URL.Path) && !strings.HasPrefix(r.URL.Path, "/api/scheduled-tasks") && r.URL.Path != "/api/system" && r.URL.Path != "/api/system/live" && r.URL.Path != "/api/system/hardware"
+	studioMode := c != nil && l.cfg.StudioInference && !native.ModelTransfer(r.URL.Path) && !native.OwnerRoute(r.URL.Path) && !strings.HasPrefix(r.URL.Path, "/api/scheduled-tasks") && r.URL.Path != "/api/system" && r.URL.Path != "/api/system/live" && r.URL.Path != "/api/system/hardware"
 	// Starting Studio must not strand the resident model or its in-flight
 	// streams, even if compatibility mode is configured.
 	if studioMode && (strings.HasPrefix(r.URL.Path, "/api/inference/") || strings.HasPrefix(r.URL.Path, "/v1/")) {

@@ -1,4 +1,4 @@
-// Package native serves local GGUF requests behind the desktop gateway.
+// Package native serves the local owner workspace behind the desktop gateway.
 // Remote sessions never construct a Service.
 package native
 
@@ -64,6 +64,9 @@ var pass = errors.New("Studio route")
 var sent = errors.New("stream handled")
 
 type Service struct {
+	transfers                    chan struct{}
+	bandwidth                    bandwidth
+	credentials                  credentialEnvelope
 	msDetail                     msSnapshot
 	scheduler                    *taskScheduler
 	ctx                          context.Context
@@ -117,12 +120,15 @@ func New(parent context.Context, root string, cfg studio.Config, log func(string
 	if e != nil {
 		return nil, e
 	}
-	if _, e = db.Exec(schema); e != nil {
+	if _, e = db.Exec(schema); e == nil {
+		e = ownerSchema(db)
+	}
+	if e != nil {
 		db.Close()
 		return nil, e
 	}
 	ctx, cancel := context.WithCancel(parent)
-	// Only GGUF turns explicitly marked by this backend can be recovered.
+	// Only turns explicitly marked by this backend can be recovered.
 	// A crash may leave the most recent checkpoint without a terminal event.
 	if _, e = db.Exec(`UPDATE chat_messages
  SET metadata_json=json_remove(json_set(metadata_json,'$.generationStatus','failed','$.generationSettled',json('true'),'$.incomplete.reason','interrupted'),'$.bqNativePending')
@@ -133,7 +139,8 @@ func New(parent context.Context, root string, cfg studio.Config, log func(string
 		return nil, e
 	}
 	s := &Service{
-		root: root, fetchLatest: studio.Latest,
+		transfers: make(chan struct{}, transferWorkers),
+		root:      root, fetchLatest: studio.Latest,
 		cfg:        cfg,
 		ctx:        ctx,
 		cancel:     cancel,
@@ -214,7 +221,7 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 	}
 	m := M{}
 	// Preserve the original body when a shared endpoint belongs to Studio.
-	if r.Body != nil && r.Body != http.NoBody && r.Method != "GET" && (strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "hub/") || strings.HasPrefix(p, "chat/") || strings.HasPrefix(p, "settings/") || strings.HasPrefix(p, "llama/") || strings.HasPrefix(p, "picker/") || strings.HasPrefix(p, "models/")) && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") && !strings.HasPrefix(p, "hub/datasets/") {
+	if r.Body != nil && r.Body != http.NoBody && r.Method != "GET" && (strings.HasPrefix(p, "providers/") || strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "hub/") || strings.HasPrefix(p, "chat/") || strings.HasPrefix(p, "settings/") || strings.HasPrefix(p, "llama/") || strings.HasPrefix(p, "picker/") || strings.HasPrefix(p, "models/")) && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") && !strings.HasPrefix(p, "hub/datasets/") {
 		b, e := io.ReadAll(io.LimitReader(r.Body, (128<<20)+1))
 		if e != nil || len(b) > 128<<20 {
 			http.Error(w, "请求过大或已中断", 413)
@@ -222,7 +229,7 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 		}
 		r.Body = io.NopCloser(bytes.NewReader(b))
 		if len(b) > 0 && (json.Unmarshal(b, &m) != nil || m == nil) {
-			if ModelTransfer(p) || strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") {
+			if strings.HasPrefix(p, "providers/") || ModelTransfer(p) || strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") {
 				http.Error(w, "无效 JSON 请求", 400)
 				return true
 			}
@@ -261,7 +268,7 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c
 			return M{"status": "ok", "hub_source": "modelscope", "native": true, "modelscope_pages": msPages}, nil
 		}
 		return M{"status": "ok", "hub_source": source, "hub_proxy": "/api/hub/proxy/native", "native": true, "mirror": s.endpoint() != "https://huggingface.co"}, nil
-	case "providers/", "rag/knowledge-bases", "mcp/servers/":
+	case "rag/knowledge-bases", "mcp/servers/":
 		if c != nil || r.Header.Get("X-BQ-Studio") != "" || r.Method != "GET" {
 			return nil, pass
 		}
@@ -280,8 +287,10 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c
 		return s.engine(r, p, m)
 	case strings.HasPrefix(p, "settings/"):
 		return s.settings(r, p, m, c)
+	case strings.HasPrefix(p, "providers/"):
+		return s.providers(r, strings.TrimPrefix(p, "providers/"), m, c)
 	case strings.HasPrefix(p, "chat/"):
-		if c != nil {
+		if c != nil && p == "chat/projects" {
 			return nil, pass
 		}
 		return s.history(r, p, m)

@@ -152,6 +152,8 @@ onMounted(() => {
             <span v-if="job.input.hub_source">{{ job.input.hub_source === 'modelscope' ? 'ModelScope' : 'Hugging Face' }}</span>
             <span v-if="job.transport">{{ job.transport.toUpperCase() }}</span>
             <span v-if="job.attempt && job.attempt > 1">第 {{ job.attempt }} 次尝试</span>
+            <span v-if="job.retries">已重试 {{ job.retries }} 次</span>
+            <span v-if="job.mirror">已使用备用镜像</span>
             <span v-if="job.attached">模型正在使用</span>
           </div>
         </div>

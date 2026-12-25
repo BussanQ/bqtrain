@@ -41,7 +41,7 @@ function saveHub() {
   perform(async () => {
     const h = s.hub
     const { hf_endpoint, datasets_server_follows_endpoint, source } = h
-    await api(settingsBase + 'hub', { hf_endpoint: hf_endpoint.trim(), datasets_server_follows_endpoint }, 'PUT')
+    await api(settingsBase + 'hub', { hf_endpoint: hf_endpoint.trim(), fallback_endpoint: h.fallback_endpoint?.trim(), datasets_server_follows_endpoint }, 'PUT')
     if (source !== h.active_source) await api(settingsBase + 'hub/source', { source }, 'PUT')
     await fetchSetting('hub')
     notify('模型源已保存')
@@ -84,6 +84,10 @@ function updatePath(p: (typeof locations)[number], reset = false) {
           <input type="checkbox" v-model="s.hub.datasets_server_follows_endpoint" />
           数据集预览服务器跟随端点
         </label>
+        <template v-if="s.hub.fallback_endpoint !== undefined">
+          <label>备用下载镜像（可选）<input type="url" v-model="s.hub.fallback_endpoint" placeholder="https://huggingface.co" /></label>
+          <p class="hint">文件传输连续失败时，用备用镜像下载相同提交的文件并核对摘要。备用镜像不接收令牌。切换主端点后，如需凭据请重新保存令牌。</p>
+        </template>
         <p v-if="s.hub.hf_endpoint" class="callout">请确认自定义端点可信，模型请求可能附带凭据。</p>
       </template>
       <div class="between">

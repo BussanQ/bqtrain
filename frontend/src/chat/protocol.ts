@@ -4,6 +4,7 @@ import { separateSources, type Reference } from './retrieval.ts'
 export interface Provider {
   id: string
   display_name: string
+  native?: boolean
   provider_type: string
   api_type: 'responses' | 'chat_completions'
   is_enabled: boolean

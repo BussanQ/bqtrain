@@ -61,6 +61,7 @@ interface Desktop {
   SaveText(filename: string, value: string): Promise<boolean>
   Download(path: string, filename: string, body: string): Promise<boolean>
   EncryptCredential(value: string): Promise<string>
+  EncryptStudioCredential(value: string): Promise<string>
   Confirm(message: string, title: string): Promise<boolean>
 }
 declare global {

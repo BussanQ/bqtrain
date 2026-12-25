@@ -35,6 +35,10 @@ func (c *Client) EncryptCredential(ctx context.Context, value string) (string, e
 	if !ok || key.Size() < 256 {
 		return "", errors.New("不支持此 Studio 公钥")
 	}
+	return SealCredential(key, value)
+}
+
+func SealCredential(key *rsa.PublicKey, value string) (string, error) {
 	raw := make([]byte, 32)
 	rand.Read(raw)
 	defer clear(raw)

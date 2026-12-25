@@ -390,6 +390,16 @@ func (a *App) Stop() error {
 	}
 }
 func (a *App) EncryptCredential(value string) (string, error) {
+	a.mu.Lock()
+	l := a.local
+	owner := l != nil && a.state.Phase == "running" && !l.stopping && ((!l.loginRequired && (a.client == nil || a.state.StudioLogin)) || (a.state.ManagedLogin && !a.state.StudioLogin))
+	a.mu.Unlock()
+	if owner {
+		return l.native.EncryptCredential(value)
+	}
+	return a.EncryptStudioCredential(value)
+}
+func (a *App) EncryptStudioCredential(value string) (string, error) {
 	c, err := a.connected()
 	if err != nil {
 		return "", err

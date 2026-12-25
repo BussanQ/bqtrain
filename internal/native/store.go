@@ -61,9 +61,32 @@ func (s *Service) endpoint() string {
 }
 
 func (s *Service) token(save string) (string, error) {
+	if save == "" {
+		return s.secret(s.db, "hf_token", "default", "")
+	}
+	tx, e := s.db.Begin()
+	if e != nil {
+		return "", e
+	}
+	defer tx.Rollback()
+	if _, e = s.secret(tx, "hf_token", "default", save); e != nil {
+		return "", e
+	}
+	if _, e = tx.Exec(`INSERT OR REPLACE INTO app_settings(key,value_json,updated_at) VALUES('bq_hf_token_endpoint',COALESCE((SELECT NULLIF(value_json,'""') FROM app_settings WHERE key='hub_hf_endpoint'),'"https://huggingface.co"'),datetime('now'))`); e != nil {
+		return "", e
+	}
+	return save, tx.Commit()
+}
+
+type secretStore interface {
+	writer
+	QueryRow(string, ...any) *sql.Row
+}
+
+func (s *Service) secret(store secretStore, kind, scope, save string) (string, error) {
 	var nonce, data []byte
 	if save == "" {
-		e := s.db.QueryRow("SELECT nonce,ciphertext FROM credential_secrets WHERE credential_kind='hf_token' AND scope_id='default' AND format_version=1").Scan(&nonce, &data)
+		e := store.QueryRow("SELECT nonce,ciphertext FROM credential_secrets WHERE credential_kind=? AND scope_id=? AND format_version=1", kind, scope).Scan(&nonce, &data)
 		if e == sql.ErrNoRows {
 			return "", nil
 		}
@@ -108,7 +131,7 @@ func (s *Service) token(save string) (string, error) {
 	if e != nil {
 		return "", e
 	}
-	aad := []byte("unsloth-studio-credential\x00hf_token\x00default")
+	aad := []byte("unsloth-studio-credential\x00" + kind + "\x00" + scope)
 	if save == "" {
 		if len(nonce) != a.NonceSize() {
 			return "", errors.New("令牌格式错误")
@@ -119,7 +142,7 @@ func (s *Service) token(save string) (string, error) {
 	nonce = make([]byte, a.NonceSize())
 	rand.Read(nonce)
 	data = a.Seal(nil, nonce, []byte(save), aad)
-	_, e = s.db.Exec("INSERT OR REPLACE INTO credential_secrets VALUES('hf_token','default',1,?,?,datetime('now'),datetime('now'))", nonce, data)
+	_, e = store.Exec("INSERT OR REPLACE INTO credential_secrets VALUES(?,?,1,?,?,datetime('now'),datetime('now'))", kind, scope, nonce, data)
 	return save, e
 }
 
@@ -154,7 +177,7 @@ func (s *Service) override(id, q string) (M, string) {
 func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (any, error) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	if c != nil && p != "settings/download-transport" && p != "settings/download-speed-limit" && p != "settings/llama-cpp-path" {
+	if c != nil && p != "settings/hub" && p != "settings/hub/source" && p != "settings/hugging-face-token" && p != "settings/download-transport" && p != "settings/download-speed-limit" && p != "settings/llama-cpp-path" {
 		return nil, pass
 	}
 	put := r.Method == "PUT"
@@ -178,18 +201,24 @@ func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (an
 	case "settings/hub":
 		if put {
 			ep := strings.TrimRight(str(m, "hf_endpoint"), "/")
-			u, e := url.Parse(ep)
-			if ep != "" && (e != nil || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost"))) {
+			mirror := strings.TrimRight(str(m, "fallback_endpoint"), "/")
+			if !validHubEndpoint(ep) || !validHubEndpoint(mirror) {
 				return nil, errors.New("镜像需使用可信 HTTPS 地址")
 			}
-			if e = s.set("hub_hf_endpoint", ep); e != nil {
+			if e := s.set("hub_hf_endpoint", ep); e != nil {
 				return nil, e
 			}
-			if e = s.set("hub_datasets_server_follows_endpoint", m["datasets_server_follows_endpoint"]); e != nil {
+			if _, ok := m["fallback_endpoint"]; ok {
+				if e := s.set("bq_fallback_endpoint", mirror); e != nil {
+					return nil, e
+				}
+			}
+			if e := s.set("hub_datasets_server_follows_endpoint", m["datasets_server_follows_endpoint"]); e != nil {
 				return nil, e
 			}
 		}
 		return M{
+			"fallback_endpoint":                s.get("bq_fallback_endpoint", ""),
 			"hf_endpoint":                      s.get("hub_hf_endpoint", ""),
 			"active_source":                    s.source(),
 			"source":                           s.source(),
@@ -269,6 +298,11 @@ func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (an
 		}
 		key, field, def = "download_transport_mode", "mode", "auto"
 	case "settings/download-speed-limit":
+		if put && m["mbps"] != nil {
+			if n, ok := m["mbps"].(float64); !ok || n < 0 || n > 0 && n < 0.001 {
+				return nil, errors.New("限速至少为 0.001 Mbps，0 表示不限")
+			}
+		}
 		key, field = "download_speed_limit_mbps", "mbps"
 	case "settings/llama-cpp-path":
 		key, field, def = "custom_llama_cpp_path", "path", ""
@@ -333,7 +367,7 @@ func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (an
 }
 
 // These lists are fetched while opening chat. Read only non-secret metadata;
-// any action using a provider, knowledge base or MCP service runs in Studio.
+// knowledge bases and MCP execution still require Studio.
 func (s *Service) catalogResources(p string) (any, error) {
 	query := func(q string) ([]M, error) {
 		v, e := rows(s.db, q)
@@ -343,8 +377,6 @@ func (s *Service) catalogResources(p string) (any, error) {
 		return v, e
 	}
 	switch p {
-	case "providers/":
-		return query("SELECT id,provider_type,display_name,api_type,is_enabled,models_json,manual_models_json,available_models_json,request_usage,remote_tools_only FROM llm_providers")
 	case "mcp/servers/":
 		return query("SELECT id,display_name,is_enabled FROM mcp_servers")
 	case "rag/knowledge-bases":

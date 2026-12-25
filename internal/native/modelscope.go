@@ -5,7 +5,6 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -88,7 +87,7 @@ func msRead(ctx context.Context, path string, q url.Values, limit int64) ([]byte
 		return nil, msMissing
 	}
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("ModelScope 返回 HTTP %d", res.StatusCode)
+		return nil, transportStatus("ModelScope 返回", res.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(res.Body, limit+1))
 	if err != nil {

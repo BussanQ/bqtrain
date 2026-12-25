@@ -13,6 +13,8 @@ import {
 } from './catalog'
 
 interface TransferRef {
+  retry_count?: number
+  mirror_switched?: boolean
   download_dir?: string
   update_cache_path?: string
   revision?: string
@@ -80,6 +82,8 @@ export function useTransfers(kind: Kind, completed: () => void) {
         job.measured = undefined
       }
       job.attempt = state.attempt
+      job.retries = state.retry_count
+      job.mirror = state.mirror_switched
       job.state = state.state
       job.note = !urls.progress && !progress
         ? '正在下载所选文件'
@@ -158,6 +162,8 @@ export function useTransfers(kind: Kind, completed: () => void) {
           state: row.state,
           generation: row.generation,
           transport: row.transport,
+          retries: row.retry_count,
+          mirror: row.mirror_switched,
           bytes: row.downloaded_bytes || 0,
           total: row.expected_bytes || 0,
           error: row.error,

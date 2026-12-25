@@ -126,7 +126,7 @@ func (s *Service) taskBlocked(t M) bool {
 }
 
 // Use the same decision for dispatch, saved tasks and unsaved drafts.
-func (s *Service) taskStudioReason(t M) string {
+func (s *Service) taskStudioReason(db reader, t M) string {
 	switch {
 	case t["access"] == "full":
 		return "完全访问需由 Studio 验证权限。"
@@ -135,7 +135,11 @@ func (s *Service) taskStudioReason(t M) string {
 	case t["studioContext"] == true:
 		return "学习记忆或项目目录上下文需要 Studio 处理。"
 	case strings.HasPrefix(str(t, "model"), "external::"):
-		return "外部模型由 Studio 连接。"
+		id, _ := externalTarget(str(t, "model"))
+		if p, e := providerByID(db, id); e == nil && p["native"] == true {
+			return ""
+		}
+		return "此提供商需要 Studio，或连接已移除。"
 	}
 	id, q := taskModel(t)
 	s.mu.Lock()
@@ -181,14 +185,14 @@ func (q *taskScheduler) claim(ts int64, studioWorker string) (M, M, error) {
 	if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM scheduled_task_runs WHERE status='running')").Scan(&running); e != nil || running {
 		return nil, nil, e
 	}
-	candidates, e := taskRows(tx, `WHERE id IN (SELECT task_id FROM scheduled_task_runs WHERE status='queued')
- OR (enabled=1 AND next_run_at<=?) ORDER BY NOT EXISTS (SELECT 1 FROM scheduled_task_runs r WHERE r.task_id=scheduled_tasks.id AND r.status='queued'),
+	candidates, e := taskRows(tx, `WHERE owner_subject='unsloth' AND (id IN (SELECT task_id FROM scheduled_task_runs WHERE status='queued')
+ OR (enabled=1 AND next_run_at<=?)) ORDER BY NOT EXISTS (SELECT 1 FROM scheduled_task_runs r WHERE r.task_id=scheduled_tasks.id AND r.status='queued'),
  (SELECT min(created_at) FROM scheduled_task_runs r WHERE r.task_id=scheduled_tasks.id AND r.status='queued'),next_run_at,created_at`, ts)
 	if e != nil {
 		return nil, nil, e
 	}
 	for _, t := range candidates {
-		delegate := q.service.taskStudioReason(t) != ""
+		delegate := q.service.taskStudioReason(tx, t) != ""
 		if studioWorker != "" && str(t, "model") == "" {
 			count, _ := q.service.ModelState()
 			delegate = delegate || count == 0
@@ -208,6 +212,10 @@ func (q *taskScheduler) claim(ts int64, studioWorker string) (M, M, error) {
 				return nil, nil, nil
 			}
 			worker = studioWorker
+		} else if q.access != nil {
+			if owner, _ := q.access(); !owner {
+				return nil, nil, nil
+			}
 		}
 		switch e {
 		case nil:

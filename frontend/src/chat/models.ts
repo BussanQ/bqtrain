@@ -66,7 +66,7 @@ function localEntry(m: Entry, resident?: ResidentInfo): Model {
 // Browsing the local catalog never requires starting Python. Ask only for
 // explicit operations, and never continue a pending action in another session.
 export async function ensureModelStudio(
-  action: '加载此模型' | '同步提供商模型' | '向外部模型发送消息',
+  action: '加载此模型' | '同步提供商模型' | '使用此提供商' | '深入研究' | '检索知识库',
   active: () => boolean,
   onStarting?: () => void
 ) {

@@ -145,13 +145,30 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 	if id == "" {
 		id = randomID()
 	}
-	if str(req, "provider_id") != "" || str(req, "external_model") != "" {
-		r.Header.Set("X-BQ-Studio", "1")
-		return nil, pass
-	}
 	model := str(req, "model")
+	var srv *server
+	if str(req, "provider_id") != "" || str(req, "external_model") != "" {
+		if req["enable_tools"] == true || req["mcp_enabled"] == true || len(list(req["tools"])) > 0 || p == "inference/chat/count_tokens" {
+			return nil, pass
+		}
+		model = str(req, "external_model")
+		var err error
+		srv, err = s.externalServer(str(req, "provider_id"), model)
+		if err != nil {
+			return nil, err
+		}
+		if v := req["provider_type"]; v != nil && v != srv.external.config["provider_type"] {
+			return nil, errors.New("提供商配置已更改，请重新选择模型")
+		}
+	}
 	s.mu.Lock()
-	srv := s.resident(model)
+	if srv == nil {
+		if c != nil && s.cfg.StudioInference && len(s.models) == 0 && s.loading == nil {
+			s.mu.Unlock()
+			return nil, pass
+		}
+		srv = s.resident(model)
+	}
 	if srv == nil {
 		s.mu.Unlock()
 		if c != nil && !gguf(model) {
@@ -163,7 +180,7 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 		s.mu.Unlock()
 		return nil, errors.New("生成标识重复")
 	}
-	if s.loading != nil {
+	if s.loading != nil && srv.external == nil {
 		s.mu.Unlock()
 		return nil, errors.New("正在切换模型")
 	}
@@ -292,6 +309,10 @@ func (b *timedResponse) Close() error {
 }
 
 func (s *Service) complete(ctx context.Context, srv *server, m M) (*http.Response, error) {
+	if srv.external != nil {
+		m["model"] = srv.id
+		return srv.external.complete(ctx, m)
+	}
 	if m["enable_tools"] == true {
 		return s.toolCompletion(ctx, srv, m)
 	}
@@ -419,7 +440,7 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 			j.emit("chunk", chunk)
 			j.mu.Unlock()
 			if time.Since(lastSave) > time.Second {
-				if _, e := s.db.Exec("UPDATE chat_messages SET content_json=? WHERE id=? AND thread_id=?", encode(parts), j.assistant, j.thread); e != nil {
+				if _, e := s.db.Exec("UPDATE chat_messages SET content_json=? WHERE id=? AND thread_id=? AND json_extract(metadata_json,'$.generationRunId')=?", encode(parts), j.assistant, j.thread, j.id); e != nil {
 					return e
 				}
 				lastSave = time.Now()
@@ -462,7 +483,8 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 		}
 	}
 	msg["content"] = parts
-	if e = putMessage(s.db, msg); e != nil {
+	// A deleted assistant or thread must not be recreated by a late response.
+	if _, e = s.db.Exec("UPDATE chat_messages SET content_json=?,metadata_json=? WHERE id=? AND thread_id=? AND json_extract(metadata_json,'$.generationRunId')=?", encode(parts), encode(meta), j.assistant, j.thread, j.id); e != nil {
 		j.status = "failed"
 		j.problem = e.Error()
 	}
