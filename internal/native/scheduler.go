@@ -163,6 +163,10 @@ func (s *Service) taskStudioReason(db reader, t M) string {
 	// The scheduler can hold a DB transaction here. Resolve local paths
 	// without inventory or settings queries on the same connection.
 	if filepath.IsAbs(id) && !gguf(id) {
+		row, _ := one(db, "SELECT value_json FROM app_settings WHERE key=?", overrides)
+		if prefs, _ := resolveOverride(obj(row["value"]), id, q, ""); prefs["engine"] == "splash" {
+			return ""
+		}
 		if v, ok := checkpointWeight(id, "custom", "", ""); ok && v.nativeMLX("auto") {
 			return ""
 		}

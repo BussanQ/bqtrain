@@ -17,6 +17,9 @@ interface Resident {
   stopping: boolean
 }
 interface Runtime {
+  splash: string
+  splash_version?: string
+  splash_reason?: string
   python: string
   idle_seconds: number
   reason?: string
@@ -27,6 +30,8 @@ interface Runtime {
 }
 const endpoint = '/api/settings/native-runtime'
 const status = ref<Runtime>()
+const splash = ref('')
+const splashVersion = ref('')
 const python = ref('')
 const idle = ref(0)
 const port = ref(0)
@@ -46,9 +51,12 @@ async function update(body?: object, method?: string) {
     if (current !== seq) return
     if (!status.value || method === 'PUT') {
       idle.value = result.idle_seconds
+      splash.value = result.splash || ''
+      splashVersion.value = ''
       python.value = result.python
       version.value = ''
     }
+    if (result.splash_version) splashVersion.value = result.splash_version
     if (result.version) version.value = result.version
     if (result.key) {
       secret.value = result.key
@@ -108,10 +116,19 @@ onBeforeUnmount(() => {
       </div>
       <button class="secondary" :disabled="busy || !!m.active || m.stopping" @click="unload(m)">卸载</button>
     </div>
-    <form class="stack" @submit.prevent="update({ python: python.trim(), idle_seconds: idle }, 'PUT')">
+    <form class="stack" @submit.prevent="update({ python: python.trim(), splash: splash.trim(), idle_seconds: idle }, 'PUT')">
       <label>空闲卸载（秒，0 关闭）
         <input v-model.number="idle" type="number" min="0" max="604800" required />
       </label>
+      <label>独立 Splash CLI（可选）
+        <input :disabled="!status || busy" v-model="splash" placeholder="/opt/homebrew/bin/splash" spellcheck="false" />
+      </label>
+      <p class="hint">Apple M3 及更新芯片 · macOS 26.4+。通过 <code>brew install incoai/tap/splash</code> 安装官方 1.9.1+，仅填写可信启动器路径，保存后检测。模型库 → 加载设置中选择 Splash 和配套本地 DFlash2 草稿目录。</p>
+      <p class="hint" v-if="status?.splash_reason">{{ status.splash_reason }}</p>
+      <div class="between">
+        <button type="button" class="secondary" :disabled="busy || !status || !splash || splash !== status.splash" @click="update({ action: 'probe_splash' })">检测 Splash 环境</button>
+        <b v-if="splashVersion && splash === status?.splash">Splash {{ splashVersion }}</b>
+      </div>
       <label>独立 MLX Python
         <input v-model="python" placeholder="/绝对路径/venv/bin/python" spellcheck="false" />
       </label>

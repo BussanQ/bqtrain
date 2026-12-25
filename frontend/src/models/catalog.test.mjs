@@ -160,3 +160,20 @@ test('invalid GPU placement and batch settings fail before being submitted', () 
     assert.throws(() => launchBody({ ...readLaunch(), ...patch }))
   }
 })
+
+test('Splash requires its own draft and isolates runtime flags across engine changes', () => {
+  const prefs = readLaunch({ engine: 'splash', llama_extra_args: ['--seed', '1'], chat_template_override: 'custom' })
+  assert.throws(() => launchBody(prefs), /DFlash2/)
+  Object.assign(prefs, { splash_draft: '/draft', splash_memory_gib: 24, max_seq_length: 4096, n_parallel: 2 })
+  const body = launchBody(prefs)
+  assert.deepEqual(body, {
+    engine: 'splash', splash_draft: '/draft', splash_memory_gib: 24, max_seq_length: 4096, n_parallel: 2,
+  })
+  const saved = storedPreferences(body, { unrelated: true }, 'target')
+  assert.equal(saved.unrelated, true)
+  assert.deepEqual(launchBody(readLaunch(saved)), body)
+  prefs.engine = 'llama.cpp'
+  assert.equal('splash_draft' in launchBody(prefs), false)
+  assert.equal('splash_memory_gib' in launchBody(prefs), false)
+  assert.deepEqual(launchBody(prefs).llama_extra_args, ['--seed', '1'])
+})

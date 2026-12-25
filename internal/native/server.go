@@ -27,6 +27,7 @@ import (
 )
 
 type server struct {
+	client                                   *http.Client
 	vision                                   bool
 	name                                     string
 	engine, format                           string
@@ -93,7 +94,7 @@ func (srv *server) row() M {
 		"loaded":         true,
 		"task":           "text-generation",
 		"context_length": srv.ctx,
-		"is_gguf":        srv.engine != "mlx-lm",
+		"is_gguf":        srv.format == "gguf",
 		"engine":         srv.engine, "model_format": srv.format, "context_estimated": srv.contextEstimated,
 		"estimated_bytes": srv.estimated,
 		"pid":             srv.pid,
@@ -147,6 +148,7 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		}
 		s.mu.Unlock()
 		if p == "inference/models" {
+			all := obj(s.get(overrides, nil))
 			for _, v := range s.inventory() {
 				name := filepath.Base(v.path)
 				if v.repo != "" && v.format != "gguf" {
@@ -155,8 +157,9 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 				if v.label != "" {
 					name = v.label
 				}
-				if !included[v.path] && !v.partial && (v.format != "gguf" || companion(v.path) == "") && (v.format == "gguf" || v.format == "mlx" || c == nil) {
-					row := s.describe(v, M{"id": v.path, "display_name": name, "quant": v.q, "loaded": false, "task": "text-generation", "is_gguf": v.format == "gguf"})
+				prefs, _ := resolveOverride(all, v.path, v.q, v.repo)
+				if !included[v.path] && !v.partial && (v.format != "gguf" || companion(v.path) == "") && (v.format == "gguf" || v.format == "mlx" || c == nil || prefs["engine"] == "splash") {
+					row := s.describeWith(v, M{"id": v.path, "display_name": name, "quant": v.q, "loaded": false, "task": "text-generation", "is_gguf": v.format == "gguf"}, prefs)
 					if obj(row["capabilities"])["can_chat"] != false {
 						rows = append(rows, row)
 					}
@@ -180,7 +183,7 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			}
 			qs = append(qs, variant)
 			if i == 0 {
-				out["is_gguf"] = srv.engine != "mlx-lm"
+				out["is_gguf"] = srv.format == "gguf"
 				out["engine"] = srv.engine
 				out["active_model"] = srv.id
 				out["model_identifier"] = srv.id
@@ -259,6 +262,32 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			return nil, err
 		}
 		choice := str(m, "engine")
+		if choice == "splash" {
+			if !s.owner() {
+				return nil, noAccess
+			}
+			if p == "inference/load" {
+				return s.loadNative(r, id, q, m, nil)
+			}
+			v, info, err := s.splashTarget(id, q)
+			if err != nil {
+				return nil, err
+			}
+			if p == "picker/chat-template" {
+				return nil, errors.New("Splash 自动使用模型模板，不支持自定义模板")
+			}
+			draft, err := checkSplash(v, info, m)
+			if err != nil {
+				return nil, err
+			}
+			if p == "inference/estimate-memory" {
+				return splashEstimate(v, draft, m), nil
+			}
+			if _, err = probeSplash(r.Context(), s.splashPath()); err != nil {
+				return nil, err
+			}
+			return M{"valid": true, "engine": "splash", "context_length": window(info), "context_estimated": true, "is_gguf": v.format == "gguf", "is_vision": false, "warning": "预检通过。Splash 加载时校验张量和模板，并根据 Metal 预算确定可用上下文。"}, nil
+		}
 		checkpoint, known := s.checkpoint(id, q)
 		if known && checkpoint.nativeMLX(choice) && m["is_lora"] != true {
 			if m["use_saved_settings"] == true {
@@ -367,7 +396,13 @@ func (s *Service) loadNative(r *http.Request, id, q string, m M, checkpoint *wei
 		s.mu.Unlock()
 		return nil, errors.New("当前模型已变更，请刷新后重试")
 	}
-	if current := s.resident(id); current != nil && (checkpoint != nil) == (current.engine == "mlx-lm") && (q == "" || current.q == q) && m["force_reload"] != true {
+	engine := "llama.cpp"
+	if m["engine"] == "splash" {
+		engine = "splash"
+	} else if checkpoint != nil {
+		engine = "mlx-lm"
+	}
+	if current := s.resident(id); current != nil && engine == current.engine && (q == "" || current.q == q) && m["force_reload"] != true {
 		out := current.row()
 		out["status"] = "already_loaded"
 		s.mu.Unlock()
@@ -377,6 +412,9 @@ func (s *Service) loadNative(r *http.Request, id, q string, m M, checkpoint *wei
 	s.loading = job
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); s.loading = nil; s.mu.Unlock() }()
+	if engine == "splash" {
+		return s.loadSplash(ctx, job, id, q, m)
+	}
 	if checkpoint != nil {
 		v := *checkpoint
 		info, _ := v.metadata()
@@ -515,6 +553,11 @@ func (s *Service) activate(ctx context.Context, job *loading, srv *server, dir s
 	if vmErr == nil && total > srv.estimated && (uint64(total) > vm.Total || uint64(srv.estimated) > vm.Available) {
 		s.mu.Unlock()
 		return nil, errors.New("并存内存不足，请先卸载其他模型或缩短上下文")
+	}
+	// Each Splash instance otherwise plans against the entire Mac.
+	if srv.engine == "splash" && total > srv.estimated && vmErr == nil && num(m, "splash_memory_gib") == 0 {
+		remaining := min(vm.Available, vm.Total-uint64(total-srv.estimated))
+		args = append(args, "--max-memory", strconv.FormatUint(remaining, 10))
 	}
 	for _, g := range s.active {
 		if slices.Contains(evict, g.srv) || m["require_idle"] == true && !keep {
@@ -747,6 +790,13 @@ func (srv *server) do(ctx context.Context, path string, body M) (*http.Response,
 	var data io.Reader
 	if body != nil {
 		method = "POST"
+		if srv.engine == "splash" {
+			var err error
+			body, err = srv.splashPayload(body)
+			if err != nil {
+				return nil, err
+			}
+		}
 		b, e := json.Marshal(body)
 		if e != nil {
 			return nil, e
@@ -759,6 +809,9 @@ func (srv *server) do(ctx context.Context, path string, body M) (*http.Response,
 	}
 	req.Header.Set("Authorization", "Bearer "+srv.key)
 	req.Header.Set("Content-Type", "application/json")
+	if srv.client != nil {
+		return srv.client.Do(req)
+	}
 	return loopback.Do(req)
 }
 
@@ -772,40 +825,54 @@ func (t *logTail) Write(b []byte) (int, error) {
 }
 
 func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []string) error {
-	listener, e := net.Listen("tcp4", "127.0.0.1:0")
-	if e != nil {
-		return e
-	}
-	srv.base = "http://" + listener.Addr().String()
-	port := listener.Addr().(*net.TCPAddr).Port
 	lifetime, cancel := context.WithCancel(s.ctx)
 	srv.cancel = cancel
-	bin := "llama-server"
-	if runtime.GOOS == "windows" {
-		bin += ".exe"
-	}
-	cmd := exec.CommandContext(lifetime, join(dir, bin), append(args, "--host", "127.0.0.1", "--port", strconv.Itoa(port))...)
-	if srv.engine == "mlx-lm" {
-		cmd = exec.CommandContext(lifetime, dir, "-IB", "-c", mlxWorker, srv.file, srv.alias, strconv.Itoa(srv.ctx), strconv.Itoa(port))
-		cmd.Stdin = strings.NewReader(args[0])
-		cmd.Env = append(mlxEnv(), "BQ_MLX_KEY="+srv.key)
-	} else {
-		cmd.Dir = dir
-		for _, v := range os.Environ() {
-			key, _, _ := strings.Cut(v, "=")
-			if !strings.HasPrefix(key, "LLAMA_") && !strings.HasPrefix(key, "HF_") && !strings.HasPrefix(key, "HUGGINGFACE_") &&
-				!strings.HasSuffix(key, "_API_KEY") && !strings.HasSuffix(key, "_TOKEN") && !strings.HasSuffix(key, "_SECRET") {
-				cmd.Env = append(cmd.Env, v)
-			}
+	var cmd *exec.Cmd
+	cleanup := func() {}
+	if srv.engine == "splash" {
+		var err error
+		cmd, cleanup, err = srv.splashProcess(lifetime, dir, args)
+		if err != nil {
+			cancel()
+			return err
 		}
-		cmd.Env = append(cmd.Env, "LLAMA_API_KEY="+srv.key)
+	} else {
+		listener, e := net.Listen("tcp4", "127.0.0.1:0")
+		if e != nil {
+			cancel()
+			return e
+		}
+		srv.base = "http://" + listener.Addr().String()
+		port := listener.Addr().(*net.TCPAddr).Port
+
+		bin := "llama-server"
+		if runtime.GOOS == "windows" {
+			bin += ".exe"
+		}
+		cmd = exec.CommandContext(lifetime, join(dir, bin), append(args, "--host", "127.0.0.1", "--port", strconv.Itoa(port))...)
+		if srv.engine == "mlx-lm" {
+			cmd = exec.CommandContext(lifetime, dir, "-IB", "-c", mlxWorker, srv.file, srv.alias, strconv.Itoa(srv.ctx), strconv.Itoa(port))
+			cmd.Stdin = strings.NewReader(args[0])
+			cmd.Env = append(mlxEnv(), "BQ_MLX_KEY="+srv.key)
+		} else {
+			cmd.Dir = dir
+			for _, v := range os.Environ() {
+				key, _, _ := strings.Cut(v, "=")
+				if !strings.HasPrefix(key, "LLAMA_") && !strings.HasPrefix(key, "HF_") && !strings.HasPrefix(key, "HUGGINGFACE_") &&
+					!strings.HasSuffix(key, "_API_KEY") && !strings.HasSuffix(key, "_TOKEN") && !strings.HasSuffix(key, "_SECRET") {
+					cmd.Env = append(cmd.Env, v)
+				}
+			}
+			cmd.Env = append(cmd.Env, "LLAMA_API_KEY="+srv.key)
+		}
+		listener.Close()
 	}
 	tail := &logTail{}
 	cmd.Stdout = tail
 	cmd.Stderr = tail
 	cmd.WaitDelay = time.Second
-	listener.Close()
-	if e = cmd.Start(); e != nil {
+	if e := cmd.Start(); e != nil {
+		cleanup()
 		cancel()
 		return e
 	}
@@ -815,7 +882,14 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 		defer s.wg.Done()
 		err := cmd.Wait()
 		unexpected := lifetime.Err() == nil
+		if srv.engine == "splash" {
+			if unexpected {
+				_ = cmd.Cancel()
+			}
+			tail.last = strings.ReplaceAll(tail.last, srv.key, "[hidden]")
+		}
 		cancel()
+		cleanup()
 		s.mu.Lock()
 		s.models = slices.DeleteFunc(s.models, func(x *server) bool { return x == srv })
 		close(srv.done)
@@ -839,11 +913,13 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 		case <-ticker.C:
 			probe, done := context.WithTimeout(ready, time.Second)
 			healthy := false
-			if res, e := srv.do(probe, "/health", nil); e == nil {
+			if srv.engine == "splash" {
+				healthy = srv.splashReady(probe)
+			} else if res, e := srv.do(probe, "/health", nil); e == nil {
 				healthy = res.StatusCode == 200
 				res.Body.Close()
 			}
-			if healthy {
+			if healthy && srv.engine != "splash" {
 				healthy = false
 				if res, e := srv.do(probe, "/v1/models", nil); e == nil {
 					b, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
@@ -871,6 +947,9 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 				s.mu.Lock()
 				if lifetime.Err() == nil && ready.Err() == nil {
 					srv.lastUsed = time.Now()
+					if srv.engine == "splash" {
+						s.wg.Go(func() { s.monitorSplash(lifetime, srv) })
+					}
 					s.models = append([]*server{srv}, s.models...)
 					s.mu.Unlock()
 					return nil

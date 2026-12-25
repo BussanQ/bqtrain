@@ -116,7 +116,7 @@ async function verify() {
     }
   }, state)
   try {
-    if (['modelscope', 'snapshot', 'model-studio', 'providers', 'runtime', 'agent'].includes(process.argv[2]))
+    if (['modelscope', 'snapshot', 'model-studio', 'providers', 'runtime', 'agent', 'splash'].includes(process.argv[2]))
       await page.route('**/*', (route) => {
         const url = route.request().url()
         if (url.startsWith(state.base + '/') || url.startsWith('http://localhost:34115/')) return route.continue()
@@ -297,6 +297,57 @@ async function verify() {
       return
     }
     await page.locator('button[title="模型库"]').click()
+    if (process.argv[2] === 'splash') {
+      const button = name => page.getByRole('button', { name, exact: true })
+      const settings = async () => {
+        await page.locator('button[title="设置"]').click()
+        await button('推理与资源').click()
+        await page.locator('button:enabled').filter({ hasText: '保存本机设置' }).waitFor()
+      }
+      const target = path.basename(process.env.BQ_SPLASH_TARGET)
+      await settings()
+      await page.getByLabel(/独立 Splash CLI/).fill(process.env.BQ_SPLASH_CLI)
+      await button('保存本机设置').click()
+      await button('检测 Splash 环境').click()
+      await page.getByText(/^Splash 1[.]/).waitFor()
+      await page.locator('button[title="模型库"]').click()
+      await page.locator('.entry').filter({ hasText: target }).locator('button.title').click()
+      await button('加载设置').click()
+      const dialog = page.getByRole('dialog').last()
+      const standalone = dialog.getByText('使用独立 Splash 加载文本模型')
+      if (await standalone.isVisible()) await standalone.click()
+      await dialog.getByLabel('推理引擎').selectOption('splash')
+      await dialog.getByLabel(/DFlash2 草稿目录/).fill(process.env.BQ_SPLASH_DRAFT)
+      await dialog.getByLabel(/上下文长度/).fill('4096')
+      await dialog.getByLabel('并行请求数').fill('1')
+      await dialog.getByText('保存偏好', { exact: true }).click()
+      await page.getByText('已保存此模型的启动偏好。').waitFor()
+      await dialog.getByText('检查模型与内存', { exact: true }).click()
+      await dialog.getByText(/预检通过/).waitFor()
+      const loaded = page.waitForResponse(r => r.url().endsWith('/inference/load'), { timeout: 180000 })
+      await dialog.getByRole('button', { name: '加载', exact: true }).click()
+      assert.equal((await (await loaded).json()).engine, 'splash')
+      await page.locator('button[title="对话"]').click()
+      await page.locator('button.choose').click()
+      await page.getByRole('dialog').locator('button.model').filter({ hasText: target }).click()
+      await page.getByLabel('消息内容', { exact: true }).fill('apple')
+      await button('发送').click()
+      const cancel = page.waitForResponse(r => r.url().endsWith('/cancel'))
+      await button('停止生成').click()
+      assert.ok((await cancel).ok())
+      await button('重新生成').last().click()
+      await page.locator('main.chat').getByText(/128 tokens .*tok.s/).first().waitFor({ timeout: 40000 })
+      await page.reload()
+      await button('历史对话').click()
+      await page.getByRole('dialog').getByText(/apple/).first().click()
+      await page.locator('main.chat').getByText(/128 tokens .*tok.s/).first().waitFor()
+      await settings()
+      await page.locator('.resident').filter({ hasText: 'splash' }).getByText('卸载').click()
+      await page.getByText(/在模型库加载 GGUF 或 MLX/).waitFor()
+      assert.deepEqual(errors, [])
+      console.log('Splash settings, validation, load, cancel, retry, timings, history and unload passed')
+      return
+    }
     if (process.argv[2] === 'runtime') {
       const button = name => page.getByRole('button', { name, exact: true })
       const entry = page.locator('.entry').filter({ hasText: 'MLX-Test' })

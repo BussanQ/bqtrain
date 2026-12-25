@@ -76,7 +76,16 @@ func (s *Service) runtimeSettings(r *http.Request, m M) (any, error) {
 		if py != "" && !filepath.IsAbs(py) || m["idle_seconds"] != float64(n) || n < 0 || n > 604800 {
 			return nil, errors.New("请输入 Python 绝对路径及 0 至 604800 之间的整数秒数")
 		}
-		if err := s.set("bq_runtime", M{"python": py, "idle_seconds": n}); err != nil {
+		cfg := obj(s.get("bq_runtime", nil))
+		if value, ok := m["splash"]; ok {
+			path, valid := value.(string)
+			if !valid || path != "" && (!filepath.IsAbs(path) || filepath.Base(path) != "splash") {
+				return nil, errors.New("请填写 splash 可执行文件的绝对路径")
+			}
+			cfg["splash"] = path
+		}
+		cfg["python"], cfg["idle_seconds"] = py, n
+		if err := s.set("bq_runtime", cfg); err != nil {
 			return nil, err
 		}
 		s.mu.Lock()
@@ -84,6 +93,15 @@ func (s *Service) runtimeSettings(r *http.Request, m M) (any, error) {
 		s.mu.Unlock()
 	case "POST":
 		switch str(m, "action") {
+		case "probe_splash":
+			if !s.owner() {
+				return nil, noAccess
+			}
+			version, err := probeSplash(r.Context(), s.splashPath())
+			if err != nil {
+				return nil, err
+			}
+			out["splash_version"] = version
 		case "probe":
 			version, err := probeMLX(r.Context(), s.mlxPython())
 			if err != nil {
@@ -108,6 +126,12 @@ func (s *Service) runtimeSettings(r *http.Request, m M) (any, error) {
 	case "GET":
 	default:
 		return nil, errors.New("不支持的操作")
+	}
+	out["splash"] = s.splashPath()
+	if out["splash"] != "" {
+		if err := checkSplashPath(str(out, "splash")); err != nil {
+			out["splash_reason"] = err.Error()
+		}
 	}
 	out["python"] = s.mlxPython()
 	if err := checkPython(str(out, "python")); err != nil {

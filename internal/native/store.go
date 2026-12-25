@@ -148,32 +148,38 @@ func (s *Service) secret(store secretStore, kind, scope, save string) (string, e
 
 const overrides = "openai_api_auto_switch_overrides"
 
-func (s *Service) savedMLX(v weight) bool {
-	prefs, _ := s.override(v.path, v.q)
-	return prefs["engine"] == "mlx-lm"
-}
-
-func (s *Service) override(id, q string) (M, string) {
-	all := obj(s.get(overrides, nil))
+// Resolve the same local and variant preferences for inventory, launch
+// and scheduling. A scheduler transaction must not query s.db again.
+func resolveOverride(all M, id, q, repo string) (M, string) {
 	keys := []string{id + ":" + q, id}
 	if filepath.IsAbs(id) {
 		if gguf(id) && q == "" {
 			q = quant(id)
 			keys = append(keys, id+":"+q)
 		}
-		for _, w := range s.inventory() {
-			if id == w.path && w.repo != "" {
-				if snap := snapshotRoot(join(w.path, "config.json")); snap != "" {
-					keys = append(keys, snap+":"+q, snap)
-				}
-				keys = append(keys, w.repo+":"+q, w.repo)
-				break
+		if repo != "" {
+			if snap := snapshotRoot(join(id, "config.json")); snap != "" {
+				keys = append(keys, snap+":"+q, snap)
 			}
+			keys = append(keys, repo+":"+q, repo)
 		}
 	}
 	for _, k := range keys {
 		if v, ok := all[k].(M); ok {
 			return v, k
+		}
+	}
+	return M{}, ""
+}
+
+func (s *Service) override(id, q string) (M, string) {
+	all := obj(s.get(overrides, nil))
+	if v, k := resolveOverride(all, id, q, ""); k != "" || !filepath.IsAbs(id) || len(all) == 0 {
+		return v, k
+	}
+	for _, w := range s.inventory() {
+		if id == w.path && w.repo != "" {
+			return resolveOverride(all, id, q, w.repo)
 		}
 	}
 	return M{}, ""

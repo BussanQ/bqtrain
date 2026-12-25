@@ -38,22 +38,21 @@ func (s *Service) scheduledAnswer(ctx context.Context, t, r M) (M, error) {
 	s.mu.Unlock()
 	if (srv == nil || quant != "" && srv.q != quant) && id != "" && r["load"] == true {
 		// A timer must not implicitly fetch weights or replace an active chat.
-		ggufWeight, ok := s.find(id, quant)
+		opts, _ := s.override(id, quant)
 		var checkpoint *weight
-		if !ok {
-			v, found := s.checkpoint(id, quant)
-			if !found || v.partial || !v.nativeMLX("auto") {
-				return nil, errors.New("请先在模型库下载完整 GGUF 或 MLX 文本模型")
+		if opts["engine"] != "splash" {
+			ggufWeight, ok := s.find(id, quant)
+			if !ok {
+				v, found := s.checkpoint(id, quant)
+				if !found || v.partial || !v.nativeMLX("auto") {
+					return nil, errors.New("请先在模型库下载完整 GGUF 或 MLX 文本模型")
+				}
+				checkpoint = &v
+			} else if ggufWeight.partial {
+				return nil, errors.New("请先在模型库下载完整 GGUF")
 			}
-			checkpoint = &v
-		} else if ggufWeight.partial {
-			return nil, errors.New("请先在模型库下载完整 GGUF")
 		}
 		req, _ := http.NewRequestWithContext(ctx, "POST", "/api/inference/load", nil)
-		opts, _ := s.override(id, quant)
-		if opts == nil {
-			opts = M{}
-		}
 		opts["require_idle"], opts["alongside"], opts["task_local_only"] = true, true, true
 		if e := validateNumbers(opts); e != nil {
 			return nil, e

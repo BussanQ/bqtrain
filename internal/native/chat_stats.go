@@ -59,7 +59,10 @@ func (s *chatStats) observe(chunk M, engine string) {
 	if n := tokenCount(u, "prompt_tokens"); n > 0 {
 		s.input = n
 	} else if s.input == 0 {
-		s.input = tokenCount(t, "prompt_n") + tokenCount(t, "cache_n")
+		s.input = tokenCount(t, "prompt_n")
+		if engine != "splash" {
+			s.input += tokenCount(t, "cache_n")
+		}
 	}
 	n, predicted := tokenCount(u, "completion_tokens"), tokenCount(t, "predicted_n")
 	// Studio's external tool loop can pair cumulative usage with only the

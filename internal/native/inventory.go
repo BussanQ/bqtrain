@@ -352,6 +352,7 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M, c *
 		rows := []M{}
 		active := s.cache()
 		weights := s.inventory()
+		all := obj(s.get(overrides, nil))
 		for _, v := range weights {
 			part := companion(v.path)
 			if key == "adapters" {
@@ -366,11 +367,12 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M, c *
 				}
 				continue
 			}
-			if part != "" && v.format == "gguf" || c != nil && v.format != "gguf" && v.format != "mlx" && key == "models" {
+			prefs, _ := resolveOverride(all, v.path, v.q, v.repo)
+			if part != "" && v.format == "gguf" || c != nil && v.format != "gguf" && v.format != "mlx" && key == "models" && prefs["engine"] != "splash" {
 				continue
 			}
 			if p == "hub/local" && v.cache == "" && v.source != "unsloth" || p == "hub/unsloth-models" && v.source == "unsloth" || key == "cached" && v.cache != "" && (p == "hub/cached-gguf") == (v.format == "gguf") {
-				rows = append(rows, s.describe(v, v.row(active)))
+				rows = append(rows, s.describeWith(v, v.row(active), prefs))
 			}
 		}
 		if key == "models" {

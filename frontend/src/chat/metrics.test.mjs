@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { acceptEvent, settleMessage, turnMetrics } from './events.ts'
-import { metricsText, studioMetrics } from './metrics.ts'
+import { mergeStats, metricsText, studioMetrics } from './metrics.ts'
 import { readHistory } from './history.ts'
 
 const original = () => ({
@@ -107,4 +107,15 @@ test('只对已知引擎的同帧解码窗口做标注推算，真实速率优�
     acceptEvent(m, state, JSON.stringify(timing(49)), false)
     assert.equal(metricsText(turnMetrics(state, 0, 5500)), '101 tokens · 49.0 tok/s · 总耗时 5.5s')
   }
+})
+
+test('Splash 的 prompt_n 已包含缓存，推测解码只使用引擎报告的速率', () => {
+  const stats = {}
+  mergeStats(stats, { timings: { prompt_n: 42, cache_n: 27, predicted_n: 8, predicted_ms: 250 } }, 'splash')
+  assert.equal(stats.input, 42)
+  assert.equal(stats.decodeTps, undefined)
+  mergeStats(stats, { timings: { predicted_n: 8, predicted_ms: 250, predicted_per_second: 20 } }, 'splash')
+  mergeStats(stats, { usage: { completion_tokens: 8 } }, 'splash')
+  assert.equal(stats.decodeTps, 20)
+  assert.equal(stats.tokens, 8)
 })

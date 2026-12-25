@@ -76,6 +76,7 @@ function replayEarlyCancel(job: Job) {
 
 function statsEngine(model?: Model) {
   if (!model || model.provider) return
+  if (model.engine === 'splash') return 'splash'
   return model.isGGUF ? 'llama.cpp' : model.engine
 }
 
@@ -337,7 +338,10 @@ export async function runTurn(
       Object.assign(request, { provider_version: model.provider.updated_at })
     if (!studioConnected() && answer.metadata?.bq?.citations)
       Object.assign(request, { native_citations: answer.metadata.bq.citations })
-    if (request.enable_tools && !studioConnected() && !s.codeToolsEnabled && !model.provider?.remote_tools_only) {
+    if (model.engine === 'splash' && !model.provider) Object.assign(request, { native_engine: 'splash' })
+    if (model.engine === 'splash' && !model.provider && request.enable_tools && s.codeToolsEnabled)
+      throw new Error('Splash 不支持 Studio 代码工具，请关闭代码工具后重试。')
+    if (request.enable_tools && (!studioConnected() || model.engine === 'splash') && !s.codeToolsEnabled && !model.provider?.remote_tools_only) {
       Object.assign(request, { native_tools: true, share_tool_results: !!model.provider })
     } else if (request.enable_tools && !studioConnected()) {
       if (settings.ragEnabled || settings.mcpEnabledForChat)

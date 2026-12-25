@@ -40,7 +40,7 @@ export function mergeStats(state: ChatMetrics, chunk: StatsChunk, engine?: strin
     state.estimated = undefined
   }
   state.input =
-    count(usage?.prompt_tokens) ?? state.input ?? count((count(t?.prompt_n) ?? 0) + (count(t?.cache_n) ?? 0))
+    count(usage?.prompt_tokens) ?? state.input ?? count((count(t?.prompt_n) ?? 0) + (engine === 'splash' ? 0 : count(t?.cache_n) ?? 0))
   const completion = count(usage?.completion_tokens)
   const predicted = count(t?.predicted_n)
   // Studio external tool summaries may contain just the last pass's timings.

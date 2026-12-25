@@ -184,11 +184,15 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 	}
 	s.mu.Lock()
 	if srv == nil {
-		if !nativeTools && c != nil && s.cfg.StudioInference && len(s.models) == 0 && s.loading == nil {
+		if req["native_engine"] != "splash" && !nativeTools && c != nil && s.cfg.StudioInference && len(s.models) == 0 && s.loading == nil {
 			s.mu.Unlock()
 			return nil, pass
 		}
 		srv = s.resident(model)
+		if req["native_engine"] == "splash" && (srv == nil || srv.engine != "splash") {
+			s.mu.Unlock()
+			return nil, errors.New("所选 Splash 模型已卸载或引擎已变更，请重新加载")
+		}
 	}
 	if srv == nil {
 		s.mu.Unlock()
@@ -301,6 +305,10 @@ func (srv *server) count(ctx context.Context, m M) (int, error) {
 		e = json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&data)
 		return data, e
 	}
+	if srv.engine == "splash" {
+		v, e := get("/v1/chat/completions/count_tokens", m)
+		return num(v, "input_tokens"), e
+	}
 	a, e := get("/apply-template", M{"messages": m["messages"], "chat_template_kwargs": m["chat_template_kwargs"]})
 	if e != nil {
 		return 0, e
@@ -344,19 +352,26 @@ func (s *Service) complete(ctx context.Context, srv *server, m M) (*http.Respons
 		return srv.external.complete(ctx, m)
 	}
 	if m["enable_tools"] == true {
+		if srv.engine == "splash" {
+			return nil, errors.New("Splash 不支持 Studio 工具转发，请关闭代码工具并使用本机工具")
+		}
 		if srv.engine == "mlx-lm" {
 			return nil, errors.New("独立 MLX 仅支持文本对话，请关闭工具")
 		}
 		return s.toolCompletion(ctx, srv, m)
 	}
 	m["model"] = srv.alias
-	if v := m["repetition_penalty"]; v != nil {
-		m["repeat_penalty"] = v
-	}
-	if v, ok := m["enable_thinking"].(bool); ok {
-		kwargs := obj(m["chat_template_kwargs"])
-		kwargs["enable_thinking"] = v
-		m["chat_template_kwargs"] = kwargs
+	if srv.engine != "splash" {
+		if v := m["repetition_penalty"]; v != nil {
+			m["repeat_penalty"] = v
+		}
+		if v, ok := m["enable_thinking"].(bool); ok {
+			kwargs := obj(m["chat_template_kwargs"])
+			kwargs["enable_thinking"] = v
+			m["chat_template_kwargs"] = kwargs
+		}
+		delete(m, "repetition_penalty")
+		delete(m, "enable_thinking")
 	}
 	if m["stream"] == true && m["stream_options"] == nil {
 		m["stream_options"] = M{"include_usage": true}
@@ -369,8 +384,6 @@ func (s *Service) complete(ctx context.Context, srv *server, m M) (*http.Respons
 		"enable_tools",
 		"enabled_tools",
 		"mcp_enabled",
-		"repetition_penalty",
-		"enable_thinking",
 	} {
 		delete(m, k)
 	}

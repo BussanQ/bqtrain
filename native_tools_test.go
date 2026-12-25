@@ -198,7 +198,11 @@ func TestToolBrowser(t *testing.T) {
 func browserFixture(t *testing.T, a *App, mode string) {
 	t.Helper()
 	raw, _ := json.Marshal(a.State())
-	ctx, cancel := context.WithTimeout(t.Context(), 70*time.Second)
+	timeout := 70 * time.Second
+	if mode == "splash" {
+		timeout = 4 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "node", "scripts/smoke_native.cjs", mode)
 	cmd.Stdin = bytes.NewReader(raw)

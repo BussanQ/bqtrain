@@ -17,6 +17,10 @@
 
 GGUF 读取文件头并尽量用运行中 /props 返回的实际窗口和视觉状态更新。视觉预检检查投影头，工具提示依赖模板中的工具定义和调用字段及属主开关，不能保证生成质量。目录模型读取 config.json 的文本配置、tokenizer_config.json 和 chat_template.jinja。忽略超大分词器占位值，窗口未知时标记为约 4096。独立 MLX 仅支持文本，不声明视觉或工具能力。自定义模型代码交给 Studio 审查。
 
+## 独立 Splash
+
+在 macOS 26.4+ 的 M3 或更新机型上，可明确选择 Splash 运行部分本地 GGUF、MLX 和 Safetensors 模型。需要官方 CLI 及匹配的本地草稿目录。详见[安装、模型兼容性和复验](splash.md)。
+
 ## 独立 MLX
 
 在 Apple Silicon Mac 的可信 Python 虚拟环境中安装依赖。以下命令仅供需要创建新环境时使用。测试使用 Python 3.13 和 mlx-lm 0.32.2。

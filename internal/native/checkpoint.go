@@ -219,6 +219,11 @@ func templateTools(template string) bool {
 }
 
 func (s *Service) describe(v weight, row M) M {
+	prefs, _ := s.override(v.path, v.q)
+	return s.describeWith(v, row, prefs)
+}
+
+func (s *Service) describeWith(v weight, row, prefs M) M {
 	info, _ := v.metadata()
 	row["model_format"] = v.format
 	row["context_length"] = window(info)
@@ -229,17 +234,25 @@ func (s *Service) describe(v weight, row M) M {
 		row["model_format"] = "adapter"
 		caps["can_chat"] = false
 		row["engine"] = "llama.cpp · LoRA"
+	} else if prefs["engine"] == "splash" {
+		row["engine"] = "splash"
+		if n := num(prefs, "max_seq_length"); n > 0 {
+			row["context_length"] = n
+		}
+		caps["tools"] = s.cfg.Tools
+		caps["vision"] = false
+		row["context_estimated"] = true
 	} else if v.format == "gguf" {
 		row["engine"] = "llama.cpp"
 		caps["vision"] = visionProjector(sidecar(v.path, "mmproj"))
 		caps["tools"] = s.cfg.Tools && templateTools(str(info, "tokenizer.chat_template"))
 	} else if (v.format == "mlx" || v.format == "safetensors") && info["vision_config"] != true && info["model_file"] == nil &&
-		(v.format == "mlx" || s.savedMLX(v)) {
+		(v.format == "mlx" || prefs["engine"] == "mlx-lm") {
 		row["engine"] = "mlx-lm"
 		caps["vision"] = false
 		caps["tools"] = false
 	}
-	caps["supports_vision"] = caps["vision"] == true || info["vision_config"] == true
+	caps["supports_vision"] = row["engine"] != "splash" && (caps["vision"] == true || info["vision_config"] == true)
 	caps["template_tools"] = templateTools(str(info, "tokenizer.chat_template"))
 	row["capabilities"] = caps
 	return row

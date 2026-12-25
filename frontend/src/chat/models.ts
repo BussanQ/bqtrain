@@ -63,7 +63,7 @@ function localEntry(m: Entry, resident?: ResidentInfo): Model {
     quant: m.quant,
     capabilities: {
       ...m.capabilities,
-      replayAudio: !!(single && (resident?.is_gguf || resident?.chat_audio)),
+      replayAudio: m.engine !== 'splash' && !!(single && (resident?.is_gguf || resident?.chat_audio)),
       speaks: !!(single && resident?.speaks),
     },
     context: m.context_length || m.max_context_length,
@@ -220,13 +220,14 @@ export function useModels() {
         is_lora: model.isLora,
         load_request_id: id,
         use_saved_settings: true,
+        engine: model.engine === 'splash' ? 'splash' : undefined,
         expected_resident: expected,
         alongside: alongside && local.value.some((m) => m.loaded),
       }).finally(() => clearTimeout(timer))
     }
     try {
       const offline = !engine.value?.config.remote && !studioConnected()
-      const needsStudio = model.isGGUF === false && model.engine !== 'mlx-lm'
+      const needsStudio = model.isGGUF === false && model.engine !== 'mlx-lm' && model.engine !== 'splash'
       if (offline && needsStudio && !(await prepareStudio())) return false
       let result
       try {
@@ -234,7 +235,7 @@ export function useModels() {
       } catch (err) {
         // Manual IDs and restored conversations can lack catalog metadata.
         // Only the local gateway can say that a load was never forwarded.
-        if (!offline || needsStudio || !(err instanceof ApiError)) throw err
+        if (!offline || needsStudio || model.engine === 'splash' || !(err instanceof ApiError)) throw err
         if (err.status !== 503 || err.detail?.code !== 'model_requires_studio') throw err
         if (!(await prepareStudio())) return false
         result = await submit()

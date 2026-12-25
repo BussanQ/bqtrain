@@ -1,6 +1,8 @@
 // API field names differ slightly between persisted overrides, a memory quote
 // and the runtime load request. Keep conversion here so the quote matches load.
 export interface LaunchPreferences {
+  splash_draft: string
+  splash_memory_gib?: number
   engine: string
   engine_precision: string
   engine_parallelism: string
@@ -47,6 +49,8 @@ export interface LaunchPreferences {
 type Dict = Record<string, unknown>
 export function readLaunch(source: Dict = {}): LaunchPreferences {
   const defaults: LaunchPreferences = {
+    splash_draft: '',
+    splash_memory_gib: undefined,
     engine: 'auto',
     engine_precision: 'auto',
     engine_parallelism: 'tensor',
@@ -112,7 +116,20 @@ function numbers(raw: string, ids: boolean) {
   return values
 }
 export function launchBody(prefs: LaunchPreferences): Dict {
+  if (prefs.engine === 'splash') {
+    const draft = prefs.splash_draft.trim()
+    if (!draft) throw new Error('请指定本地 DFlash2 草稿目录。')
+    return {
+      engine: 'splash',
+      splash_draft: draft,
+      splash_memory_gib: prefs.splash_memory_gib || undefined,
+      max_seq_length: prefs.max_seq_length,
+      n_parallel: prefs.n_parallel || undefined,
+    }
+  }
   const body: Dict = Object.fromEntries(Object.entries(prefs).filter(([, value]) => value !== '' && value != null))
+  delete body.splash_draft
+  delete body.splash_memory_gib
   if (prefs.n_batch && prefs.n_ubatch && prefs.n_ubatch > prefs.n_batch)
     throw new Error('物理微批次不能超过逻辑批次。')
   if (prefs.gpu_ids.trim()) body.gpu_ids = numbers(prefs.gpu_ids, true)
