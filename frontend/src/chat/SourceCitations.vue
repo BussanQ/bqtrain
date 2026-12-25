@@ -60,6 +60,9 @@ summary {
 summary::-webkit-details-marker {
   display: none;
 }
+summary::before {
+  display: none;
+}
 summary b {
   font-weight: 500;
   margin-right: auto;

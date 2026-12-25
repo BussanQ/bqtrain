@@ -60,22 +60,23 @@ onDeactivated(() => {
 .sheet[open] {
   display: flex;
   flex-direction: column;
+  animation: bq-pop 0.18s ease-out;
 }
 .sheet::backdrop {
   background: #0b201d47;
-  backdrop-filter: blur(2px);
+  backdrop-filter: blur(3px);
 }
 header {
-  padding: 15px 18px 15px 23px;
+  padding: 16px 18px 16px 24px;
   border-bottom: 1px solid var(--border);
 }
 .body {
-  padding: 21px 23px;
+  padding: 22px 24px;
   overflow: auto;
 }
 footer {
   background: var(--bg);
-  padding: 14px 22px;
+  padding: 14px 24px;
   border-top: 1px solid var(--border);
 }
 </style>

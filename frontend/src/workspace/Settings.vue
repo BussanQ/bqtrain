@@ -218,6 +218,9 @@ const mac = computed(() => engine.value?.platform === 'darwin')
   color: var(--muted);
   padding: 9px 13px;
 }
+.options button:hover:not(:disabled, .chosen) {
+  color: var(--text);
+}
 .options button.chosen {
   background: var(--tint);
   color: var(--accent);
@@ -243,6 +246,10 @@ const mac = computed(() => engine.value?.platform === 'darwin')
 .section :deep(.switches label) {
   padding: 2px 0;
 }
+.section .panel.stack > .between + .between {
+  border-top: 1px solid var(--border);
+  padding-top: 16px;
+}
 .themes {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -250,11 +257,15 @@ const mac = computed(() => engine.value?.platform === 'darwin')
 }
 .themes button {
   display: grid;
-  padding: 7px;
+  gap: 8px;
+  padding: 7px 7px 10px;
   font-size: 13px;
   border: 1px solid var(--border);
   border-radius: 12px;
   grid-template-columns: 1fr;
+}
+.themes button:hover:not(:disabled, .active) {
+  border-color: var(--border-strong);
 }
 .themes .active {
   border-color: var(--accent);

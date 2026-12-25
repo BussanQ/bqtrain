@@ -499,8 +499,11 @@ section + section .toolbar:first-child {
   width: auto;
   border: none;
   color: var(--accent);
-  background: transparent;
+  background-color: transparent;
   font-weight: 550;
+}
+.toolbar select:hover:not(:disabled) {
+  background-color: var(--soft);
 }
 .swap {
   position: absolute;

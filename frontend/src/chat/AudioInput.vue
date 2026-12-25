@@ -230,7 +230,9 @@ async function saveVoice() {
 }
 .title select {
   font-size: 12px;
-  padding: 3px 7px;
+  padding: 3px 24px 3px 8px;
+  background-position: right 6px center;
+  background-size: 12px;
   width: auto;
   max-width: 49%;
 }

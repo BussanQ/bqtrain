@@ -94,6 +94,7 @@
   border: 1px solid var(--border);
   background: var(--surface);
   border-radius: 12px;
+  box-shadow: var(--shadow-xs);
 }
 .space table,
 .sheet table {
@@ -125,6 +126,9 @@
 }
 .space .selectable {
   cursor: pointer;
+}
+.space .selectable {
+  transition: background-color 0.12s;
 }
 .space .selectable:hover {
   background: var(--soft);
@@ -212,6 +216,7 @@
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 7%, var(--surface));
   overflow-wrap: anywhere;
+  border: 1px solid color-mix(in srgb, var(--danger) 18%, transparent);
   border-radius: 9px;
   padding: 10px 14px;
   font-size: 13px;

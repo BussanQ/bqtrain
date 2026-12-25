@@ -556,6 +556,9 @@ summary {
 summary::-webkit-details-marker {
   display: none;
 }
+summary::before {
+  display: none;
+}
 details[open] summary svg:last-child {
   transform: rotate(90deg);
 }

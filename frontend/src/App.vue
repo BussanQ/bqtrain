@@ -498,6 +498,11 @@ onUnmounted(() => {
   gap: 9px;
   margin: 0 1px;
 }
+.search-trigger:hover:not(:disabled) {
+  background: var(--surface);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
 .search-trigger kbd {
   margin-left: auto;
   padding: 0 5px;
@@ -537,11 +542,15 @@ nav::-webkit-scrollbar {
 .nav-btn svg {
   color: color-mix(in srgb, var(--muted) 75%, var(--text));
 }
+.nav-btn:hover:not(:disabled, .active) {
+  color: var(--text);
+}
 .nav-btn.active,
 .nav-btn.active:hover {
   background: var(--tint);
   font-weight: 600;
   color: var(--accent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 9%, transparent);
 }
 .nav-btn.active svg {
   color: inherit;
@@ -550,6 +559,9 @@ nav::-webkit-scrollbar {
 footer {
   padding: 8px 0 12px;
   border-top: 1px solid var(--border);
+}
+.connection:hover:not(:disabled) .label b {
+  color: var(--accent);
 }
 .connection {
   width: 100%;
@@ -734,13 +746,14 @@ main {
   border: 1px solid var(--border);
   border-radius: 15px;
   overflow: hidden;
+  animation: bq-pop 0.16s ease-out;
 }
 .palette-input {
   padding: 12px 16px;
   color: var(--muted);
   border-bottom: 1px solid var(--border);
 }
-.palette-input input {
+.palette .palette-input input {
   font-size: 16px;
   background: none;
   color: var(--text);
@@ -757,6 +770,9 @@ main {
   justify-content: flex-start;
   gap: 11px;
   height: 39px;
+}
+.search-list button {
+  border-radius: 9px;
 }
 .search-list button.chosen {
   background: var(--tint);
@@ -801,6 +817,7 @@ main {
   max-width: 460px;
   box-shadow: var(--shadow);
   font-size: 13px;
+  animation: bq-rise 0.2s ease-out;
 }
 .toast > svg {
   flex-shrink: 0;

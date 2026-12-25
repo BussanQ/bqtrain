@@ -416,6 +416,11 @@ function maybeClose(e: FocusEvent) {
   width: auto;
   padding: 5px 9px;
 }
+.autoplay select {
+  padding-right: 26px;
+  background-position: right 7px center;
+  background-size: 12px;
+}
 .composer {
   width: 100%;
   color: var(--muted);

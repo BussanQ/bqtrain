@@ -73,6 +73,7 @@ onBeforeUnmount(() => {
   place-items: center;
   padding: 24px;
   background: rgb(12 27 26 / 25%);
+  backdrop-filter: blur(3px);
   -webkit-app-region: no-drag;
 }
 section {
@@ -87,6 +88,7 @@ section {
   background: var(--surface);
   box-shadow: 0 18px 80px rgb(10 30 28 / 16%);
   border: 1px solid var(--border);
+  animation: bq-pop 0.18s ease-out;
 }
 header {
   display: flex;
@@ -119,6 +121,7 @@ footer {
   justify-items: end;
 }
 .drawer section {
+  animation-name: bq-slide;
   border-radius: 0;
   height: 100dvh;
   max-height: 100dvh;
