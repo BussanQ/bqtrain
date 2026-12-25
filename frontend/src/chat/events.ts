@@ -1,3 +1,4 @@
+import { count, mergeStats, type ChatMetrics, type StatsChunk } from './metrics.ts'
 import { separateSources } from './retrieval.ts'
 import type { Generation, Message, Part, Tool } from './protocol.ts'
 
@@ -14,6 +15,7 @@ interface ToolEvent {
   prompt_tokens?: number
   completion_tokens?: number
   context_tokens?: number
+  display_only?: boolean
   result?: unknown
   output?: string
   text?: string
@@ -21,7 +23,11 @@ interface ToolEvent {
   error?: unknown
 }
 
-interface StreamChunk extends ToolEvent {
+interface StreamChunk extends ToolEvent, StatsChunk {
+  phase?: string
+  tokens?: number
+  tok_per_s?: number
+  estimated?: boolean
   _toolEvent?: ToolEvent
   choices?: {
     delta?: {
@@ -32,17 +38,17 @@ interface StreamChunk extends ToolEvent {
     }
     finish_reason?: string
   }[]
-  usage?: { prompt_tokens?: number; completion_tokens?: number }
-  timings?: { predicted_n?: number; prompt_n?: number }
 }
 
-export interface Cursor {
+export interface Cursor extends ChatMetrics {
+  engine?: string
   seq: number
   status: string
   phase?: string
   context?: number
-  input?: number
-  tokens?: number
+  firstAt?: number | null
+  progress?: ChatMetrics
+  contextOutput?: number
   error?: string
   finish?: string
   run?: Generation
@@ -114,7 +120,7 @@ function addTool(parts: Part[], ev: ToolEvent) {
   }
 }
 
-function applyChunk(m: Message, state: Cursor, chunk: StreamChunk) {
+function applyChunk(m: Message, state: Cursor, chunk: StreamChunk, at?: number) {
   if (!chunk || typeof chunk !== 'object') return
   if (chunk.error && !(chunk.type || '').startsWith('tool_')) {
     state.error =
@@ -123,6 +129,13 @@ function applyChunk(m: Message, state: Cursor, chunk: StreamChunk) {
         : (chunk.error as { message?: string }).message || JSON.stringify(chunk.error)
   }
   const choice = chunk.choices?.[0]
+  // The first nonblank reasoning or answer delta ends TTFT. Replays must
+  // use the original event clock, never the browser's reconnect time.
+  const delta = choice?.delta
+  if (
+    state.firstAt === undefined &&
+    [delta?.reasoning_content, delta?.reasoning, delta?.content].some((v) => typeof v === 'string' && v.trim())
+  ) state.firstAt = Number.isFinite(at) ? at : null
   append(m.content, 'reasoning', choice?.delta?.reasoning_content || choice?.delta?.reasoning)
   append(m.content, 'text', choice?.delta?.content)
   const speech = choice?.delta?.audio
@@ -130,14 +143,20 @@ function applyChunk(m: Message, state: Cursor, chunk: StreamChunk) {
     m.content.push({ type: 'audio', audio: { data: speech.data, format: speech.format || 'wav' } })
   }
   if (choice?.finish_reason) state.finish = choice.finish_reason
-  if (chunk.usage || chunk.timings) {
-    state.input = chunk.usage?.prompt_tokens ?? chunk.timings?.prompt_n ?? state.input
-    state.tokens = chunk.usage?.completion_tokens ?? chunk.timings?.predicted_n ?? state.tokens
-  }
   const ev = chunk._toolEvent || chunk
-  if (ev.type === 'context_usage') {
-    state.input = ev.prompt_tokens ?? state.input
-    state.tokens = ev.completion_tokens ?? state.tokens
+  if (chunk.type === 'generation_progress') {
+    state.progress = chunk.phase === 'decode'
+      ? { tokens: count(chunk.tokens), decodeTps: chunk.tok_per_s, estimated: chunk.estimated === true }
+      : undefined
+  }
+  if (ev.type === 'tool_start' || ev.type === 'tool_end') state.progress = undefined
+  if (chunk.usage || chunk.timings) {
+    mergeStats(state, chunk, state.engine)
+    if (state.tokens || state.decodeTps) state.progress = undefined
+  }
+  if (ev.type === 'context_usage' && !ev.display_only) {
+    state.input ??= count(ev.prompt_tokens)
+    state.contextOutput = count(ev.completion_tokens) ?? state.contextOutput
     state.context = ev.context_tokens
   }
   if (ev.type === 'tool_status' || ev.type === 'status') state.phase = ev.content || ev.text || ''
@@ -146,22 +165,43 @@ function applyChunk(m: Message, state: Cursor, chunk: StreamChunk) {
 }
 
 /** Both streams emit OpenAI deltas. Durable runs nest them in sequenced records. */
-export function acceptEvent(m: Message, state: Cursor, raw: string, durable: boolean) {
+export function acceptEvent(m: Message, state: Cursor, raw: string, durable: boolean, receivedAt?: number) {
   if (raw === '[DONE]') {
     state.status = state.error ? 'failed' : 'completed'
     return
   }
   if (!raw.trim()) return
   const event = JSON.parse(raw)
-  if (!durable) return applyChunk(m, state, event)
+  if (!durable) return applyChunk(m, state, event, receivedAt)
   if (!Number.isSafeInteger(event.seq) || event.seq <= state.seq) return
   if (event.seq !== state.seq + 1) throw new Error('响应事件不连续，正在恢复会话')
   state.seq = event.seq
-  if (event.type === 'chunk') applyChunk(m, state, event.payload)
+  if (event.type === 'chunk') applyChunk(m, state, event.payload, event.createdAt)
   else {
     if (event.run) state.run = event.run
     if (event.payload?.status) state.status = event.payload.status
     if (event.payload?.error) state.error = String(event.payload.error)
+  }
+}
+
+// A progress sample describes the current pass only. Never promote it to
+// the final rate or combine it with a previous tool pass's token count.
+export function turnMetrics(state: Cursor, start: number, end?: number, live = false): ChatMetrics {
+  const sample = live && state.progress ? state.progress : state
+  const firstMs = state.firstAt == null ? undefined : state.firstAt - start
+  const elapsed = end == null ? undefined : end - start
+  return {
+    input: state.input,
+    tokens: sample.tokens ?? (sample === state ? state.contextOutput : undefined),
+    decodeMs: sample.decodeMs,
+    decodeTps: sample.decodeTps,
+    estimated: sample.estimated,
+    partial: sample.partial,
+    firstMs:
+      firstMs != null && Number.isFinite(firstMs) && firstMs >= 0 && (elapsed == null || firstMs <= elapsed)
+        ? firstMs
+        : undefined,
+    elapsed: elapsed != null && Number.isFinite(elapsed) && elapsed > 0 ? elapsed : undefined,
   }
 }
 
@@ -184,10 +224,8 @@ export function settleMessage(original: Message, parts: Part[], state: Cursor, r
       bq: {
         ...original.metadata?.bq,
         model,
-        tokens: state.tokens,
-        input: state.input,
+        ...turnMetrics(state, run.createdAt ?? run.startedAt ?? NaN, run.completedAt),
         error: run.error || state.error || undefined,
-        elapsed: (run.completedAt || Date.now()) - (run.startedAt || run.createdAt),
       },
     },
   } satisfies Message

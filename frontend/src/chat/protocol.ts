@@ -1,3 +1,4 @@
+import type { ChatMetrics, StudioMetrics } from './metrics.ts'
 import { separateSources, type Reference } from './retrieval.ts'
 
 /** Wire formats shared by the conversation, generation and history panels. */
@@ -147,19 +148,16 @@ export interface Message {
   createdAt: number
   content: Part[]
   attachments?: Attachment[] | null
-  metadata?: {
+  metadata?: StudioMetrics & {
     generationRunId?: string
     generationSeq?: number
     generationStatus?: string
     generationSettled?: boolean
     serverManaged?: boolean
     modelId?: string
-    bq?: {
+    bq?: ChatMetrics & {
       citations?: Reference[]
       error?: string
-      tokens?: number
-      input?: number
-      elapsed?: number
       model?: string
     }
     incomplete?: { reason?: string }

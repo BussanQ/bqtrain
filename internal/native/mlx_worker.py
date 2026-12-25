@@ -1,6 +1,7 @@
 """Private single-model mlx-lm worker. The Go parent owns routing and lifetime."""
 import hmac
 import json
+import math
 import os
 import secrets
 import select
@@ -113,12 +114,24 @@ class Worker(BaseHTTPRequestHandler):
             self.streaming = True
             base["object"] = "chat.completion.chunk"
             self.event(dict(base, choices=[dict(index=0, delta={"role": "assistant"}, finish_reason=None)]))
+        # Private chat telemetry only. Sample decode gaps from the first token,
+        # but keep mlx-lm's own generation_tps as the final rate.
+        timed = self.streaming and body.get("timings_per_token") is True
+        first = None
         text = pending = ""
         for r in stream_generate(model, tokenizer, tokens, max_tokens=maximum,
                                  sampler=sampler, logits_processors=processors):
             # The parent closes its upstream socket on cancellation, including non-streaming turns.
             if select.select([self.connection], [], [], 0)[0]:
                 return
+            if timed:
+                now = time.perf_counter()
+                if first is None:
+                    first, first_count, last = now, r.generation_tokens, now
+                elif now - last >= 0.25 and r.generation_tokens > first_count:
+                    self.event(dict(type="generation_progress", phase="decode", tokens=r.generation_tokens,
+                                    tok_per_s=(r.generation_tokens - first_count) / (now - first)))
+                    last = now
             pending += r.text
             match = min((pending.index(s) for s in stops if s in pending), default=-1)
             finish = r.finish_reason
@@ -137,7 +150,14 @@ class Worker(BaseHTTPRequestHandler):
                      total_tokens=len(tokens) + r.generation_tokens)
         if self.streaming:
             if body.get("stream_options", {}).get("include_usage"):
-                self.event(dict(base, choices=[], usage=usage))
+                final = dict(base, choices=[], usage=usage)
+                rate = getattr(r, "generation_tps", None)
+                if timed and isinstance(rate, (float, int)) and math.isfinite(rate) and rate > 0:
+                    ms = 1000 * r.generation_tokens / rate
+                    if math.isfinite(ms) and ms > 0:
+                        final["timings"] = dict(predicted_n=r.generation_tokens, predicted_ms=ms,
+                                                predicted_per_second=rate)
+                self.event(final)
             self.wfile.write(b"data: [DONE]\n\n")
         else:
             self.reply(dict(base, object="chat.completion", usage=usage, choices=[

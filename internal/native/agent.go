@@ -201,9 +201,14 @@ func (s *Service) invoke(ctx context.Context, t toolSpec, args, scope M, budget 
 	return text, nil, nil
 }
 
+type toolRoundResult struct {
+	chatStats
+	finish string
+}
+
 // Read OpenAI tool call fragments in index order. Only text deltas are
 // forwarded directly. Model-generated event/approval fields are never trusted.
-func toolRound(ctx context.Context, srv *server, payload M, emit emitEvent) (M, M, error) {
+func toolRound(ctx context.Context, srv *server, payload M, emit emitEvent) (M, *toolRoundResult, error) {
 	var res *http.Response
 	var e error
 	if srv.external != nil {
@@ -235,7 +240,7 @@ func toolRound(ctx context.Context, srv *server, payload M, emit emitEvent) (M, 
 	scan := bufio.NewScanner(body)
 	scan.Buffer(make([]byte, 4096), 2<<20)
 	msg := M{"role": "assistant", "content": ""}
-	var usage M
+	var result toolRoundResult
 	calls := []any{}
 	finish := ""
 	for {
@@ -265,8 +270,11 @@ func toolRound(ctx context.Context, srv *server, payload M, emit emitEvent) (M, 
 		if srv.external != nil && srv.external.key != "" && strings.Contains(line, srv.external.key) {
 			return nil, nil, badReply
 		}
-		if chunk["usage"] != nil {
-			usage = obj(chunk["usage"])
+		result.observe(chunk, srv.engine)
+		if chunk["timings"] != nil && result.tokens > 0 && result.rate > 0 {
+			if e = emit(M{"type": "generation_progress", "phase": "decode", "tokens": result.tokens, "tok_per_s": result.rate, "estimated": result.estimated}); e != nil {
+				return nil, nil, e
+			}
 		}
 		if choices := list(chunk["choices"]); len(choices) > 0 {
 			choice := obj(choices[0])
@@ -325,9 +333,12 @@ func toolRound(ctx context.Context, srv *server, payload M, emit emitEvent) (M, 
 		if str(msg, "content") == "" {
 			return nil, nil, unsupportedTools
 		}
-		e = emit(M{"choices": []M{{"delta": M{}, "finish_reason": finish}}, "usage": usage})
+		result.finish = finish
+		if result.finish == "" {
+			result.finish = "stop"
+		}
 	}
-	return msg, usage, e
+	return msg, &result, nil
 }
 
 func (s *Service) agentLoop(parent context.Context, srv *server, m, task M, emit emitEvent) (M, M, error) {
@@ -378,6 +389,14 @@ func (s *Service) agentLoop(parent context.Context, srv *server, m, task M, emit
 		schemas = append(schemas, M{"type": "function", "function": M{"name": name, "description": t.description, "parameters": t.schema}})
 	}
 	payload := M{"tools": schemas, "messages": list(m["messages"]), "stream": true}
+	// External toolPayload applies the provider's request_usage capability.
+	if srv.external == nil {
+		payload["stream_options"] = M{"include_usage": true}
+		if m["timings_per_token"] == true {
+			payload["timings_per_token"] = true
+		}
+	}
+	var totals *chatStats
 	for _, k := range strings.Fields("temperature top_p max_tokens seed stop presence_penalty") {
 		if m[k] != nil {
 			payload[k] = m[k]
@@ -411,14 +430,23 @@ func (s *Service) agentLoop(parent context.Context, srv *server, m, task M, emit
 			}
 		}
 		round, cancel := context.WithTimeout(ctx, 10*time.Minute)
-		msg, usage, e := toolRound(round, srv, payload, emit)
+		msg, result, e := toolRound(round, srv, payload, emit)
 		cancel()
 		if e != nil {
 			return nil, nil, e
 		}
+		sum := result.chatStats
+		if totals != nil {
+			sum = totals.plus(sum)
+		}
+		totals = &sum
+		summary := sum.toolChunk(result.finish)
+		if e := emit(summary); e != nil {
+			return nil, nil, e
+		}
 		calls := list(msg["tool_calls"])
 		if len(calls) == 0 {
-			return msg, usage, nil
+			return msg, obj(summary["usage"]), nil
 		}
 		if len(calls) > limit {
 			return nil, nil, errors.New("已达到工具调用上限")

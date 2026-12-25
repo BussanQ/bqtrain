@@ -23,6 +23,7 @@ import {
 } from 'lucide-vue-next'
 import { api, blobURL, copy, download, external } from '../api'
 import { contentParts, textOf, visibleMessage, type Message, type Tool } from './protocol'
+import { metricsText, studioMetrics } from './metrics'
 import { pathID, type Lane } from './generation'
 import { attachmentURL } from './attachments'
 import type { Chat } from './useChat'
@@ -124,16 +125,7 @@ async function decide(p: Tool, decision: 'allow' | 'deny') {
     approving.value.delete(id)
   }
 }
-function usage(m: Message) {
-  const u = m.metadata?.bq
-  return [
-    u?.tokens && u.tokens + ' tokens',
-    u?.elapsed && u.elapsed > 0 ? (u.elapsed / 1000).toFixed(1) + ' s' : '',
-    u?.tokens && u.elapsed ? ((u.tokens / u.elapsed) * 1000).toFixed(1) + ' tok/s' : '',
-  ]
-    .filter(Boolean)
-    .join(' · ')
-}
+const liveUsage = computed(() => metricsText(props.lane.job?.metrics))
 function retry(m: Message) {
   const user = m.role === 'user' ? m : userFor(m)
   if (user) void props.chat.send({ lane: props.lane, user })
@@ -304,7 +296,10 @@ function retry(m: Message) {
               {{ errorReason[m.metadata.incomplete.reason || ''] || '响应未完成' }}
             </div>
           </div>
-          <div v-if="!streaming(m)" class="message-actions">
+          <div v-if="streaming(m)" class="message-actions">
+            <span v-if="liveUsage" class="usage">{{ liveUsage }}</span>
+          </div>
+          <div v-else class="message-actions">
             <template v-if="childrenOf(m).length > 1">
               <button
                 class="icon"
@@ -368,7 +363,9 @@ function retry(m: Message) {
             >
               <GitFork :size="14" />
             </button>
-            <span v-if="usage(m)" class="usage">{{ usage(m) }}</span>
+            <span v-if="m.role === 'assistant' && m.metadata" class="usage">{{
+              metricsText(m.metadata.bq ?? studioMetrics(m.metadata))
+            }}</span>
           </div>
         </article>
         <div v-if="lane.error" class="error">
@@ -539,10 +536,17 @@ article:last-child .message-actions {
   padding: 0;
   color: var(--muted);
 }
+.usage:empty {
+  display: none;
+}
 .usage {
-  margin-left: 8px;
+  text-wrap: pretty;
+  line-height: 1.6;
   font-size: 11px;
   font-variant-numeric: tabular-nums;
+}
+.icon + .usage {
+  margin-left: 8px;
 }
 summary {
   display: flex;

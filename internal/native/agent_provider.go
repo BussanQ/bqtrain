@@ -66,7 +66,7 @@ func (c connection) toolPayload(payload M) (M, error) {
 
 // Only completed Responses items are callable. Partial argument events,
 // provider-hosted actions and incomplete responses confer no permission.
-func (c connection) responseRound(ctx context.Context, body M, emit emitEvent) (M, M, error) {
+func (c connection) responseRound(ctx context.Context, body M, emit emitEvent) (M, *toolRoundResult, error) {
 	res, e := c.request(ctx, "/responses", body)
 	if e != nil {
 		return nil, nil, e
@@ -130,14 +130,15 @@ func (c connection) responseRound(ctx context.Context, body M, emit emitEvent) (
 		}
 		calls = append(calls, M{"type": "function", "id": item["call_id"], "function": M{"name": item["name"], "arguments": item["arguments"]}})
 	}
-	usage := responseUsage(final)
+	var result toolRoundResult
+	result.observe(M{"usage": responseUsage(final), "timings": final["timings"]}, "")
 	if len(calls) > 0 {
 		msg["tool_calls"] = calls
 	} else {
 		if text.Len() == 0 {
 			return nil, nil, unsupportedTools
 		}
-		e = emit(M{"choices": []M{{"delta": M{}, "finish_reason": "stop"}}, "usage": usage})
+		result.finish = "stop"
 	}
-	return msg, usage, e
+	return msg, &result, nil
 }

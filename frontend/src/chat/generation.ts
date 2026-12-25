@@ -1,5 +1,6 @@
 import { studioConnected, confirmAction, startStudio, api, stream, notify, request as sendRequest } from '../api'
-import { acceptEvent, appendReport, settleMessage, type Cursor } from './events'
+import { acceptEvent, appendReport, settleMessage, turnMetrics, type Cursor } from './events'
+import type { ChatMetrics } from './metrics'
 import { searchBody, asContext, retrievalBudget, type Reference } from './retrieval'
 import { isMediaTurn, humanError, isTerminal, newID, completionRequest, requestMessages, researchRequest, textOf } from './protocol'
 import type { ChatSettings, Generation, Message, Model, ResearchRun, Thread } from './protocol'
@@ -11,6 +12,7 @@ export interface Job {
   phase: string
   controller: AbortController
   cancelled?: boolean
+  metrics?: ChatMetrics
 }
 
 export interface Lane {
@@ -72,11 +74,16 @@ function replayEarlyCancel(job: Job) {
   void stopJob(job)
 }
 
+function statsEngine(model?: Model) {
+  if (!model || model.provider) return
+  return model.isGGUF ? 'llama.cpp' : model.engine
+}
+
 async function followGeneration(
   job: Job,
   m: Message,
   initial: Generation,
-  model: string,
+  model: Model | undefined,
   projectId?: string | null
 ) {
   const signal = job.controller.signal
@@ -84,7 +91,7 @@ async function followGeneration(
   job.kind = 'durable'
   job.phase = '正在生成'
   replayEarlyCancel(job)
-  const state: Cursor = { seq: 0, status: 'queued' }
+  const state: Cursor = { seq: 0, status: 'queued', engine: statsEngine(model) }
   m.content = []
   const path = base + '/' + pathID(run.id)
   for (let attempt = 0; !signal.aborted; attempt++) {
@@ -94,6 +101,7 @@ async function followGeneration(
         {},
         (raw) => {
           acceptEvent(m, state, raw, true)
+          job.metrics = turnMetrics(state, initial.createdAt ?? initial.startedAt ?? NaN, undefined, true)
           if (!job.cancelled) job.phase = state.phase || (state.status === 'queued' ? '队列中' : '正在生成')
           // A previously answered approval may still be in the replay buffer.
           if (state.seq <= initial.lastEventSeq && m.content.at(-1)?.type === 'tool-call') {
@@ -127,15 +135,15 @@ async function followGeneration(
   if (signal.aborted) return
   // The server owns createdAt, incomplete and attachment fields. Keep all three intact.
   const original = await api<Message>(messagePath(m.threadId, m.id))
-  const result = settleMessage(original, m.content, state, run, model)
+  const result = settleMessage(original, m.content, state, run, model?.name || '')
   if (m.metadata?.bq?.citations && result.metadata?.bq) result.metadata.bq.citations = m.metadata.bq.citations
   const saved = original.metadata?.generationSettled ? original : await saveMessage(result)
   Object.assign(m, saved)
 }
 
-async function liveTurn(job: Job, m: Message, request: ReturnType<typeof completionRequest>, model: string) {
-  const started = Date.now()
-  const state: Cursor = { seq: 0, status: 'running' }
+async function liveTurn(job: Job, m: Message, request: ReturnType<typeof completionRequest>, model: Model) {
+  const started = performance.now()
+  const state: Cursor = { seq: 0, status: 'running', engine: statsEngine(model) }
   job.kind = 'live'
   job.phase = '正在生成'
   replayEarlyCancel(job)
@@ -144,7 +152,8 @@ async function liveTurn(job: Job, m: Message, request: ReturnType<typeof complet
       '/api/inference/chat/completions',
       request,
       (raw) => {
-        acceptEvent(m, state, raw, false)
+        acceptEvent(m, state, raw, false, performance.now())
+        job.metrics = turnMetrics(state, started, undefined, true)
         if (!job.cancelled) job.phase = state.phase || '正在生成'
       },
       job.controller.signal
@@ -167,10 +176,8 @@ async function liveTurn(job: Job, m: Message, request: ReturnType<typeof complet
     bq: {
       ...m.metadata?.bq,
       error: state.error,
-      model,
-      elapsed: Date.now() - started,
-      input: state.input,
-      tokens: state.tokens,
+      model: model.name,
+      ...turnMetrics(state, started, performance.now()),
     },
     incomplete: reason ? { reason } : undefined,
   }
@@ -257,7 +264,7 @@ export async function recover(lane: Lane) {
       const job = begin(lane, meta.generationRunId, m.id)
       try {
         const run = await api<Generation>(base + '/' + pathID(job.id))
-        await followGeneration(job, m, run, lane.model?.name || '', lane.thread?.projectId)
+        await followGeneration(job, m, run, lane.model, lane.thread?.projectId)
       } catch (err) {
         if (!job.controller.signal.aborted) lane.error = humanError(err)
       } finally {
@@ -353,9 +360,9 @@ export async function runTurn(
         // Only a known pre-admission refusal is safe to resubmit. Other errors may follow admission.
         if (!/legacy streaming path/i.test(humanError(err))) throw err
       }
-      if (run) return await followGeneration(job, answer, run, model.name, thread.projectId)
+      if (run) return await followGeneration(job, answer, run, model, thread.projectId)
     }
-    await liveTurn(job, answer, request, model.name)
+    await liveTurn(job, answer, request, model)
   } catch (err) {
     if (!job.controller.signal.aborted) lane.error = humanError(err)
     if (job.kind === 'creating' || job.kind === 'retrieving') {

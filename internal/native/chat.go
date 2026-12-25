@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"strconv"
 	"strings"
@@ -39,8 +40,8 @@ func (j *run) snapshot() M {
 	}
 }
 
-func (j *run) emit(kind string, payload M) {
-	msg := M{"seq": len(j.events) + 1, "type": kind, "payload": payload}
+func (j *run) emit(kind string, payload M, at int64) {
+	msg := M{"createdAt": at, "seq": len(j.events) + 1, "type": kind, "payload": payload}
 	if j.ended != 0 {
 		snapshot := j.snapshot()
 		snapshot["lastEventSeq"] = len(j.events) + 1
@@ -252,6 +253,9 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 		n, e := srv.count(ctx, req)
 		return M{"input_tokens": n}, e
 	}
+	if p == "inference/chat/completions" && req["stream"] == true && srv.external == nil {
+		req["timings_per_token"] = true
+	}
 	res, e := s.complete(ctx, srv, req)
 	if e != nil {
 		return nil, e
@@ -406,6 +410,10 @@ func (s *Service) complete(ctx context.Context, srv *server, m M) (*http.Respons
 
 func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg M, release func()) {
 	req["stream"] = true
+	if srv.external == nil {
+		req["timings_per_token"] = true
+	}
+	var stats chatStats
 	parts := []M{}
 	usage := M{"model": srv.id}
 	if refs := list(req["native_citations"]); len(refs) > 0 && len(encode(refs)) <= 20000 {
@@ -438,6 +446,7 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 			if e = json.Unmarshal([]byte(line), &chunk); e != nil {
 				return e
 			}
+			at := now()
 			if !recordTool(&parts, chunk) && chunk["error"] != nil {
 				return errors.New(encode(chunk["error"]))
 			}
@@ -452,6 +461,9 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 					if t == "" {
 						continue
 					}
+					if usage["firstMs"] == nil && strings.TrimSpace(t) != "" && at >= j.started {
+						usage["firstMs"] = at - j.started
+					}
 					kind := "reasoning"
 					if k == "content" {
 						kind = "text"
@@ -464,15 +476,17 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 					}
 				}
 			}
-			if v := obj(chunk["usage"]); len(v) > 0 {
-				usage["tokens"] = v["completion_tokens"]
-				usage["input"] = v["prompt_tokens"]
-			}
+			stats.observe(chunk, srv.engine)
 			j.mu.Lock()
-			j.emit("chunk", chunk)
+			j.emit("chunk", chunk, at)
 			j.mu.Unlock()
 			if time.Since(lastSave) > time.Second {
-				if _, e := s.db.Exec("UPDATE chat_messages SET content_json=? WHERE id=? AND thread_id=? AND json_extract(metadata_json,'$.generationRunId')=?", encode(parts), j.assistant, j.thread, j.id); e != nil {
+				// A process restart can only recover this checkpoint. Keep timing
+				// and text together without claiming the whole turn has finished.
+				checkpoint := maps.Clone(usage)
+				stats.save(checkpoint)
+				checkpoint["partial"] = true
+				if _, e := s.db.Exec("UPDATE chat_messages SET content_json=?,metadata_json=json_set(metadata_json,'$.bq',json(?)) WHERE id=? AND thread_id=? AND json_extract(metadata_json,'$.generationRunId')=?", encode(parts), encode(checkpoint), j.assistant, j.thread, j.id); e != nil {
 					return e
 				}
 				lastSave = time.Now()
@@ -506,7 +520,10 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 	} else if finish == "length" {
 		reason = "length"
 	}
-	usage["elapsed"] = j.ended - j.started
+	stats.save(usage)
+	if j.ended > j.started {
+		usage["elapsed"] = j.ended - j.started
+	}
 	meta := obj(msg["metadata"])
 	delete(meta, "bqNativePending")
 	meta["bq"] = usage
@@ -528,7 +545,7 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 		j.problem = e.Error()
 	}
 	release()
-	j.emit("status", M{"status": j.status, "error": j.problem})
+	j.emit("status", M{"status": j.status, "error": j.problem}, j.ended)
 	j.mu.Unlock()
 	// Keep completed runs for reconnects. Settled history is already on disk.
 	j.expiry = time.AfterFunc(15*time.Minute, func() { s.mu.Lock(); delete(s.runs, j.id); s.mu.Unlock() })

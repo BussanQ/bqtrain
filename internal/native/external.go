@@ -355,6 +355,9 @@ func (c connection) stream(body io.Reader, w io.Writer, responses bool, stop fun
 					delta["content"] = responseText(data)
 				}
 				next["usage"] = responseUsage(data)
+				if data["timings"] != nil {
+					next["timings"] = data["timings"]
+				}
 				choice["finish_reason"] = "stop"
 				if chunk["type"] == "response.incomplete" {
 					choice["finish_reason"] = "length"

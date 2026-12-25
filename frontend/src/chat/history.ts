@@ -1,3 +1,4 @@
+import { studioMetrics } from './metrics.ts'
 import {
   defaults,
   newID,
@@ -144,7 +145,7 @@ function parseMessage(v: unknown, threadId: string, created: number): Message | 
   if (!content.length && !files.length) return
   const meta = row(m.metadata)
   const character = row(meta.roleplay)
-  const usage = row(meta.bq)
+  const usage = meta.bq ? row(meta.bq) : { ...studioMetrics(meta), model: undefined }
   const metadata: NonNullable<Message['metadata']> = {}
   if (text(character.speakerName) || ['opening', 'turn'].includes(text(character.kind)))
     metadata.roleplay = {
@@ -152,12 +153,17 @@ function parseMessage(v: unknown, threadId: string, created: number): Message | 
       speakerName: text(character.speakerName),
       greeting: number(character.greeting),
     }
-  if (text(usage.model) || number(usage.tokens))
+  if (text(usage.model) || number(usage.tokens) || number(usage.elapsed) || number(usage.decodeTps))
     metadata.bq = {
       model: text(usage.model),
       tokens: number(usage.tokens),
       input: number(usage.input),
       elapsed: number(usage.elapsed),
+      firstMs: number(usage.firstMs),
+      decodeMs: number(usage.decodeMs),
+      decodeTps: number(usage.decodeTps),
+      estimated: usage.estimated === true || undefined,
+      partial: usage.partial === true || undefined,
     }
   return {
     id: newID(),
