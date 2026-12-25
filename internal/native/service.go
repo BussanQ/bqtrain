@@ -68,6 +68,7 @@ type Service struct {
 	public                       *http.Server
 	idle                         time.Duration
 	OwnerActive                  func() bool
+	SaveLlamaDir                 func(string) error
 	transfers                    chan struct{}
 	bandwidth                    bandwidth
 	credentials                  credentialEnvelope
@@ -289,6 +290,8 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 
 func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c *studio.Client, pid int) (any, error) {
 	switch p {
+	case "settings/default-engine":
+		return s.defaultEngineSettings(r, m)
 	case "settings/native-runtime":
 		return s.runtimeSettings(r, m)
 	case sttRoute, sttRoute + "/cancel", sttRoute + "-status":

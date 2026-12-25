@@ -116,7 +116,7 @@ async function verify() {
     }
   }, state)
   try {
-    if (['modelscope', 'snapshot', 'model-studio', 'providers', 'runtime', 'agent', 'splash'].includes(process.argv[2]))
+    if (['modelscope', 'snapshot', 'model-studio', 'providers', 'runtime', 'agent', 'splash', 'engines'].includes(process.argv[2]))
       await page.route('**/*', (route) => {
         const url = route.request().url()
         if (url.startsWith(state.base + '/') || url.startsWith('http://localhost:34115/')) return route.continue()
@@ -125,6 +125,7 @@ async function verify() {
       })
     await page.goto('http://localhost:34115/')
     await page.locator('button.choose').waitFor()
+    if (process.argv[2] === 'engines') return await require('./smoke_engines.cjs')(page, state, requests, errors)
     if (process.argv[2] === 'agent') {
       const button = name => page.getByRole('button', { name, exact: true })
       const text = value => page.getByText(value, { exact: true }).first()
@@ -522,6 +523,8 @@ async function verify() {
       assert(loads[0].endsWith('/Demo-Checkpoint'))
       await verifyChooser(page)
       assert.equal(loads.length, 1)
+      await page.unroute(state.base + '/api/inference/load')
+      await require('./smoke_studio_backends.cjs')(page, state, errors)
       assert.deepEqual(errors, [])
       console.log('Chooser, provider sync and send, model library, GGUF settings, Studio prompt, draft on cancel and confirmed single load passed')
       return

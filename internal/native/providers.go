@@ -18,7 +18,11 @@ import (
 // OwnerRoute lets ordinary owner requests reach Go even in Studio inference mode.
 // Unsupported actions still fall through to the authenticated Studio client.
 func OwnerRoute(path string) bool {
-	return strings.HasPrefix(path, "/api/inference/tool-") || path == "/api/settings/native-runtime" || strings.HasPrefix(path, "/api/providers/") || strings.HasPrefix(path, "/api/chat/") || strings.HasPrefix(path, "/api/inference/chat") || path == "/api/inference/cancel" || path == "/api/inference/active-generations" || path == "/v1/chat/completions"
+	switch path {
+	case "/api/settings/llama-cpp-path", "/api/settings/default-engine", "/api/settings/native-runtime":
+		return true
+	}
+	return strings.HasPrefix(path, "/api/llama/") || strings.HasPrefix(path, "/api/inference/tool-") || strings.HasPrefix(path, "/api/providers/") || strings.HasPrefix(path, "/api/chat/") || strings.HasPrefix(path, "/api/inference/chat") || path == "/api/inference/cancel" || path == "/api/inference/active-generations" || path == "/v1/chat/completions"
 }
 
 const providerKey = "provider_api_key"

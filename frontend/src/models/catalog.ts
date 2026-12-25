@@ -78,6 +78,7 @@ export interface LocalModel {
   runtime?: string
   context_estimated?: boolean
   context_length?: number
+  engine_reason?: string
   engine?: string
   artifact_kind?: string
   task?: string

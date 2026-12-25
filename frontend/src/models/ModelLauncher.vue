@@ -2,6 +2,7 @@
 import { ref, shallowRef, computed, watch, onActivated, onDeactivated, onBeforeUnmount } from 'vue'
 import { CheckCheck, ChevronLeft, Cpu, Info, LoaderCircle, Play, RotateCcw, Save, X } from 'lucide-vue-next'
 import { api, studioConnected, confirmAction, engine, notify, route } from '../api'
+import { nativeInference, resolveEngine, type EngineChoice } from './engineChoice'
 import { errorText, query, size } from './catalog'
 import { draftNotice, previewSplash, type SplashPreview } from './splash'
 import { launchBody, readLaunch, memoryQuote, storedPreferences } from './launch'
@@ -56,12 +57,11 @@ const props = defineProps<{
   engram?: string
   isGGUF?: boolean
   format?: string
-  nativeEngine?: string
   isLora?: boolean
   remote?: boolean
   localPath?: string
 }>()
-const emit = defineEmits<{ close: []; loaded: [] }>()
+const emit = defineEmits<{ close: []; loaded: []; changed: [] }>()
 const saved = ref<Record<string, unknown>>({})
 const savedKey = ref('')
 const prefs = ref(readLaunch())
@@ -129,12 +129,15 @@ async function readSaved() {
   saved.value = result.resolved || {}
   savedKey.value = result.resolved_key || ''
   prefs.value = readLaunch(saved.value)
-  if (preferSplash.value && canSplash.value) prefs.value.engine = 'splash'
-  preferSplash.value = false
-  if (!splash.value) {
-    if (nativeMLX.value) prefs.value.engine = 'mlx-lm'
-    if (nativeGGUF.value) prefs.value.engine = 'llama.cpp'
+  if (localOwner.value) {
+    automatic.value = await resolveEngine({
+      engine: 'auto', model_path: props.model, gguf_variant: props.variant, is_lora: props.isLora,
+      use_saved_settings: true, engram_precision: props.engram || undefined,
+    })
+    if (['llama_cpp', 'llama-server'].includes(prefs.value.engine)) prefs.value.engine = 'llama.cpp'
+    if (prefs.value.engine === 'mlx') prefs.value.engine = 'mlx-lm'
   }
+  settingWarning.value = ''
   prefsReady.value = true
 }
 async function run(label: string, fn: () => Promise<void>) {
@@ -152,18 +155,16 @@ async function run(label: string, fn: () => Promise<void>) {
     if (!signal?.aborted) busy.value = ''
   }
 }
-const preferMLX = ref(false)
-const preferSplash = ref(false)
-function chooseSplash() {
-  if (prefsReady.value) prefs.value.engine = 'splash'
-  else preferSplash.value = true
-}
-const localOwner = computed(() => !engine.value?.config.remote && (!studioConnected() || engine.value?.managedLogin) && !(studioConnected() && engine.value?.config.studioInference))
-const nativeMLX = computed(() => localOwner.value && (preferMLX.value || props.nativeEngine === 'mlx-lm'))
-const nativeGGUF = computed(() => localOwner.value && props.isGGUF)
+const localOwner = computed(nativeInference)
+const automatic = ref<EngineChoice>()
+const effective = computed(() => localOwner.value && prefs.value.engine === 'auto'
+  ? automatic.value?.engine || 'auto' : prefs.value.engine)
+const nativeMLX = computed(() => localOwner.value && effective.value === 'mlx-lm')
+const nativeGGUF = computed(() => localOwner.value && effective.value === 'llama.cpp')
 const canSplash = computed(() => localOwner.value && !props.remote && !props.isLora &&
   (props.isGGUF || props.format === 'mlx' || props.format === 'safetensors'))
-const splash = computed(() => canSplash.value && prefs.value.engine === 'splash')
+const splash = computed(() => localOwner.value && effective.value === 'splash')
+const fallback = computed(() => localOwner.value && prefs.value.engine === 'auto' && automatic.value?.engine_reason)
 const preview = ref<SplashPreview>()
 const previewError = ref('')
 // KeepAlive hides the dialog without unmounting it. A returning page must
@@ -224,11 +225,9 @@ watch([lifetime, splash, () => props.model, () => props.variant, () => prefs.val
     request.abort()
   })
 }, { flush: 'sync' })
-const needsStudio = computed(() => !splash.value && !preferSplash.value &&
-  !(canSplash.value && !prefsReady.value && props.nativeEngine === 'splash') && !props.isGGUF && !nativeMLX.value && !studioConnected())
-watch(needsStudio, async (waiting) => {
-  if (waiting) return
-  if (studioConnected() && !nativeMLX.value && !nativeGGUF.value)
+const needsStudio = computed(() => prefsReady.value && !studioConnected() && !nativeMLX.value && !nativeGGUF.value && !splash.value)
+watch([studioConnected, localOwner], async () => {
+  if (studioConnected() && !props.isGGUF && !nativeMLX.value && !nativeGGUF.value)
     void api<ManagedEngine[]>(
       '/api/engines',
       undefined,
@@ -237,11 +236,11 @@ watch(needsStudio, async (waiting) => {
     )
       .then((list) => (engines.value = list))
       .catch(() => {})
-  if (prefsReady.value) return
+  prefsReady.value = false
   try {
     await readSaved()
   } catch (e) {
-    settingWarning.value = '未读取到启动偏好，将使用默认参数。' + errorText(e)
+    settingWarning.value = '未读取到启动偏好，请重新打开加载设置。' + errorText(e)
   }
 }, { immediate: true })
 onBeforeUnmount(() => {
@@ -249,12 +248,19 @@ onBeforeUnmount(() => {
   leaveSplash()
   clearTimeout(timer)
 })
+function settingsBody() {
+  // Show and submit the effective engine’s fields, keeping the user’s
+  // selection separate so saving a context length never pins a default.
+  return launchBody(splash.value ? { ...prefs.value, engine: 'splash' } : prefs.value)
+}
 function withModel() {
-  const settings = launchBody(prefs.value)
+  const settings = settingsBody()
   return {
     ...settings,
     ...(nativeMLX.value && !splash.value ? { n_parallel: 1, cache_type_kv: undefined, gpu_memory_mode: 'auto', n_ubatch: undefined } : {}),
-    engine: splash.value ? 'splash' : nativeMLX.value ? 'mlx-lm' : nativeGGUF.value ? 'llama.cpp' : settings.engine,
+    engine: prefs.value.engine,
+    expected_engine: localOwner.value ? effective.value : undefined,
+    is_lora: !!props.isLora,
     model_path: props.model,
     gguf_variant: props.variant || undefined,
     engram_precision: splash.value ? undefined : props.engram || undefined,
@@ -271,7 +277,7 @@ function getTemplate() {
   return run('template', async () => {
     if (prefs.value.chat_template_override && !(await confirmAction('覆盖当前模板编辑内容？'))) return
     const data = await api<{ chat_template?: string }>(
-      '/api/picker/chat-template/' + encodeURIComponent(props.model) + '?' + query({ gguf_variant: props.variant, engine: nativeMLX.value ? 'mlx-lm' : undefined })
+      '/api/picker/chat-template/' + encodeURIComponent(props.model) + '?' + query({ gguf_variant: props.variant, engine: localOwner.value ? prefs.value.engine : undefined })
     )
     if (!data.chat_template) throw new Error('模型没有可读取的默认模板。')
     prefs.value.chat_template_override = data.chat_template
@@ -293,13 +299,22 @@ function save() {
   return run('save', async () => {
     await validateTemplate()
     const body = storedPreferences(
-      { ...launchBody(prefs.value), engram_precision: splash.value ? undefined : props.engram },
+      { ...settingsBody(), engine: prefs.value.engine, engram_precision: splash.value ? undefined : props.engram },
       saved.value,
       overrideKey.value
     )
     await api(overrideURL, body, 'PUT')
     await readSaved()
+    emit('changed')
     notify('已保存此模型的启动偏好。')
+  })
+}
+function followGlobal() {
+  return run('follow', async () => {
+    await api(overrideURL, { ...saved.value, model_id: overrideKey.value, engine: 'auto', remove: false }, 'PUT')
+    await readSaved()
+    emit('changed')
+    notify('此模型已跟随全局引擎，其他偏好保留。')
   })
 }
 function clear() {
@@ -308,7 +323,8 @@ function clear() {
       if (!(await confirmAction('删除 ' + savedKey.value + ' 的启动偏好并恢复默认值？'))) return
       await api(overrideURL, { model_id: savedKey.value, remove: true }, 'PUT')
       await readSaved()
-    } else prefs.value = readLaunch({ engine: nativeMLX.value ? 'mlx-lm' : nativeGGUF.value ? 'llama.cpp' : 'auto' })
+      emit('changed')
+    } else prefs.value = readLaunch()
   })
 }
 async function sample(id: string) {
@@ -399,11 +415,14 @@ async function cancel() {
 </script>
 <template>
   <CatalogDialog v-if="needsStudio" title="加载模型" :width="640" @close="emit('close')">
+    <p v-if="fallback" class="note">{{ fallback }}</p>
     <ServicePrompt :title="name" reason="此格式默认使用 Python Studio">
       启动后可继续设置加载参数，等待 Studio 的定时任务也可能开始。
     </ServicePrompt>
-    <button v-if="canSplash" class="secondary" @click="chooseSplash">使用独立 Splash 加载文本模型</button>
-    <button v-if="(format === 'safetensors' || (format === 'mlx' && nativeEngine === 'splash')) && localOwner" class="secondary" @click="preferMLX = true; prefs.engine = 'mlx-lm'" >尝试用独立 mlx-lm 加载文本模型</button>
+    <button v-if="canSplash" class="secondary" @click="prefs.engine = 'splash'">使用独立 Splash 加载文本模型</button>
+    <button v-if="canSplash && !isGGUF" class="secondary" @click="prefs.engine = 'mlx-lm'" >尝试用独立 mlx-lm 加载文本模型</button>
+    <button v-if="localOwner && !!saved.engine && saved.engine !== 'auto'" class="secondary" :disabled="lock" @click="followGlobal">保存跟随全局</button>
+    <div v-if="error" class="error-box">{{ error }}</div>
   </CatalogDialog>
   <CatalogDialog v-else title="加载模型" :width="740" :locked="lock" @close="emit('close')">
     <div v-if="settingWarning" class="note">{{ settingWarning }}</div>
@@ -425,6 +444,7 @@ async function cancel() {
         保存偏好
       </button>
     </div>
+    <p v-if="fallback" class="note">{{ fallback }}</p>
     <div v-if="splash" class="note">
       <template v-if="preview">
         <div>{{ preview.splash_reason || ('Splash ' + preview.splash_version + ' · ' + preview.splash_source + ' ' + preview.splash_path) }}</div>
@@ -434,26 +454,22 @@ async function cancel() {
     </div>
     <p v-else-if="nativeMLX" class="note">独立 mlx-lm 仅支持文本，按权重原精度加载，单路生成。请先在「设置 → 推理与资源」指定 Python 并检测环境。</p>
     <form ref="form" @submit.prevent="load">
-      <fieldset :disabled="lock || (!prefsReady && !settingWarning)" class="stack">
+      <fieldset :disabled="lock || !prefsReady" class="stack">
         <div class="fields">
           <label class="field">
             推理引擎
-            <select v-if="canSplash && (nativeMLX || nativeGGUF || !studioConnected())" v-model="prefs.engine">
-              <option v-if="nativeGGUF" value="llama.cpp">llama.cpp</option>
-              <option v-else-if="nativeMLX" value="mlx-lm">mlx-lm</option>
-              <option v-else value="auto">默认加载方式</option>
-              <option value="splash">Splash · 仅文本</option>
+            <select v-if="localOwner" v-model="prefs.engine">
+              <option value="auto">跟随全局 · {{ automatic?.engine || '自动选择' }}</option>
+              <option v-if="isGGUF || prefs.engine === 'llama.cpp'" value="llama.cpp">llama.cpp</option>
+              <option v-if="(canSplash && !isGGUF) || prefs.engine === 'mlx-lm'" value="mlx-lm">MLX（mlx-lm）</option>
+              <option v-if="canSplash || prefs.engine === 'splash'" value="splash">Splash · 仅文本</option>
+              <option v-if="!['auto','llama.cpp','mlx-lm','splash'].includes(prefs.engine) && !engines.some(e => e.engine === prefs.engine)" :value="prefs.engine">{{ prefs.engine }}</option>
+              <option v-for="en in engines.filter(e => !['auto','llama.cpp','mlx-lm','splash'].includes(e.engine))"
+                :key="en.engine" :value="en.engine" :disabled="!en.installed || !!en.unsupported_reason">{{ en.name }}{{ !en.installed ? ' · 未安装' : '' }}</option>
             </select>
-            <input v-else-if="nativeMLX || nativeGGUF" readonly :value="nativeMLX ? 'mlx-lm' : 'llama.cpp'" />
             <select v-else v-model="prefs.engine">
               <option value="auto">自动选择</option>
-              <option v-if="canSplash" value="splash">Splash · 仅文本</option>
-              <option
-                v-if="!splash && prefs.engine !== 'auto' && !engines.some((e) => e.engine === prefs.engine)"
-                :value="prefs.engine"
-              >
-                {{ prefs.engine }}
-              </option>
+              <option v-if="prefs.engine !== 'auto' && !engines.some((e) => e.engine === prefs.engine)" :value="prefs.engine">{{ prefs.engine }}</option>
               <option
                 v-for="en in engines"
                 :key="en.engine"
@@ -857,11 +873,11 @@ async function cancel() {
           模型详情
         </button>
         <span class="push" />
-        <button class="secondary" :disabled="lock || (!prefsReady && !settingWarning)" @click="validate">
+        <button class="secondary" :disabled="lock || !prefsReady" @click="validate">
           <LoaderCircle v-if="busy === 'validate'" :size="15" class="spin" />
           检查模型与内存
         </button>
-        <button class="primary" :disabled="lock || (!prefsReady && !settingWarning)" @click="load">
+        <button class="primary" :disabled="lock || !prefsReady" @click="load">
           <Play :size="15" />
           加载
         </button>

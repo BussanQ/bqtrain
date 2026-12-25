@@ -13,7 +13,9 @@ const locations = [
     desc: '缓存路径变更后需重新加载模型。原有文件会保留。',
   },
   { key: 'projects-home', field: 'projects_home', title: '项目默认目录', desc: '用于创建新的项目工作区。' },
-  { key: 'llama-cpp-path', field: 'path', title: 'llama.cpp 目录', desc: '选择包含 llama-server 的目录。' },
+  ...(engine.value?.config.remote || (engine.value?.pid && !engine.value?.managedLogin)
+    ? [{ key: 'llama-cpp-path', field: 'path', title: 'llama.cpp 目录', desc: '选择包含 llama-server 的目录。' }]
+    : []),
 ]
 const {
   state: s,

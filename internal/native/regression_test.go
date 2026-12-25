@@ -16,7 +16,9 @@ import (
 func TestReleaseRefresh(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
-	s := testService(t)
+	// Wait for just the release workers below, never the lifetime idle loop.
+	workspace := testService(t)
+	s := &Service{ctx: t.Context(), root: workspace.root, db: workspace.db}
 	started, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	s.fetchLatest = func(ctx context.Context) (studio.Release, error) {

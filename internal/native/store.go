@@ -316,7 +316,7 @@ func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (an
 		}
 		key, field = "download_speed_limit_mbps", "mbps"
 	case "settings/llama-cpp-path":
-		key, field, def = "custom_llama_cpp_path", "path", ""
+		return s.llamaPath(r, m)
 	case "settings/hugging-face-cache":
 		key, field, def = "hugging_face_cache_home", "cache_home", ""
 	case "settings/projects-home":
@@ -329,14 +329,9 @@ func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (an
 		return nil, pass
 	}
 	if put {
-		if v := str(m, field); v != "" && (field == "path" || field == "cache_home") {
+		if v := str(m, field); v != "" && field == "cache_home" {
 			if info, e := os.Stat(v); !filepath.IsAbs(v) || e != nil || !info.IsDir() {
 				return nil, errors.New("请选择已有绝对目录")
-			}
-			if field == "path" {
-				if e := (studio.Config{LlamaDir: v}).Validate(); e != nil {
-					return nil, e
-				}
 			}
 		}
 		if field == "cache_home" {

@@ -221,16 +221,20 @@ func templateTools(template string) bool {
 
 func (s *Service) describe(v weight, row M) M {
 	prefs, _ := s.override(v.path, v.q)
-	return s.describeWith(v, row, prefs)
+	return s.describeWith(v, row, prefs, s.defaultEngine())
 }
 
-func (s *Service) describeWith(v weight, row, prefs M) M {
+func (s *Service) describeWith(v weight, row, prefs M, global string) M {
 	info, _ := v.metadata()
 	row["model_format"] = v.format
 	row["context_length"] = window(info)
 	row["context_estimated"] = num(info, "context_length") != window(info)
 	caps := obj(row["capabilities"])
-	row["engine"] = "studio"
+	choice := chooseEngine(v, info, prefs, global)
+	row["engine"] = choice.Engine
+	if choice.Reason != "" {
+		row["engine_reason"] = choice.Reason
+	}
 	if v.splashDraft {
 		row["engine"] = "DFlash2"
 		caps["can_chat"], caps["can_train"] = false, false
@@ -238,7 +242,7 @@ func (s *Service) describeWith(v weight, row, prefs M) M {
 		row["model_format"] = "adapter"
 		caps["can_chat"] = false
 		row["engine"] = "llama.cpp · LoRA"
-	} else if prefs["engine"] == "splash" {
+	} else if choice.Engine == "splash" {
 		row["engine"] = "splash"
 		if n := num(prefs, "max_seq_length"); n > 0 {
 			row["context_length"] = n
@@ -246,13 +250,10 @@ func (s *Service) describeWith(v weight, row, prefs M) M {
 		caps["tools"] = s.cfg.Tools
 		caps["vision"] = false
 		row["context_estimated"] = true
-	} else if v.format == "gguf" {
-		row["engine"] = "llama.cpp"
+	} else if choice.Engine == "llama.cpp" {
 		caps["vision"] = visionProjector(sidecar(v.path, "mmproj"))
 		caps["tools"] = s.cfg.Tools && templateTools(str(info, "tokenizer.chat_template"))
-	} else if (v.format == "mlx" || v.format == "safetensors") && info["vision_config"] != true && info["model_file"] == nil &&
-		(v.format == "mlx" || prefs["engine"] == "mlx-lm") {
-		row["engine"] = "mlx-lm"
+	} else if choice.Engine == "mlx-lm" {
 		caps["vision"] = false
 		caps["tools"] = false
 	}

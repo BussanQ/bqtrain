@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Pencil, Plus, Settings2, Trash2 } from 'lucide-vue-next'
-import { api, engine, studioConnected, confirmAction, navigate, notify, startStudio } from '../api'
+import { api, route, engine, studioConnected, confirmAction, navigate, notify, startStudio } from '../api'
 
 import { settingsBase, useSettings } from './settings'
 import SettingsHead from './SettingsHead.vue'
@@ -132,7 +132,7 @@ async function saveAuto() {
 <template>
   <div class="stack">
     <SettingsHead title="推理与资源" :errors="errors" :loading="loading" @refresh="reload" />
-    <NativeRuntime v-if="engine && !engine.config.remote && !engine.ownerLocked && (!studioConnected() || engine.managedLogin)" :key="engine.base" />
+    <NativeRuntime v-if="route.page === 'settings' && engine && !engine.config.remote && !engine.ownerLocked && (!studioConnected() || engine.managedLogin)" :key="engine.base" />
     <div v-if="nativeOnly" class="panel between">
       <p class="hint">Studio API 切换、模型别名、工具限制和预热由 Studio 管理。</p>
       <button

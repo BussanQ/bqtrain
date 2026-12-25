@@ -1,4 +1,5 @@
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
+import { localOwner, nativeInference, resolveEngine } from '../models/engineChoice'
 import { previewSplash, draftNotice } from '../models/splash'
 import {
   api, ApiError, confirmAction, engine, navigate, notify, route, startStudio, studioConnected, studioStarting,
@@ -20,6 +21,7 @@ interface Entry {
   loaded?: boolean
   model_format?: string
   engine?: string
+  engine_reason?: string
   context_estimated?: boolean
   is_gguf?: boolean
   quant?: string
@@ -58,6 +60,7 @@ function localEntry(m: Entry, resident?: ResidentInfo): Model {
     loaded: !!m.loaded,
     isGGUF: m.is_gguf,
     engine: m.engine,
+    engineReason: m.engine_reason,
     format: m.model_format,
     isLora: m.model_format === 'adapter',
     contextEstimated: m.context_estimated,
@@ -105,19 +108,18 @@ export async function ensureModelStudio(
 }
 
 export function localSplash(model?: Model) {
-  return model?.engine === 'splash' && !model.provider && !!engine.value && !engine.value.config.remote &&
-    (!studioConnected() || (!!engine.value.managedLogin && !engine.value.config.studioInference))
+  return model?.engine === 'splash' && !model.provider && nativeInference()
 }
 
 export function useModels() {
-  let splashRequest: AbortController | undefined
-  function abandonSplash() {
-    if (!splashRequest) return
+  let loadRequest: AbortController | undefined
+  function abandonLoad() {
+    if (!loadRequest) return
     if (loading.value) loading.value.stopping = true
-    splashRequest.abort()
+    loadRequest.abort()
   }
-  onBeforeUnmount(abandonSplash)
-  watch([() => route.key, () => engine.value?.base], abandonSplash)
+  onBeforeUnmount(abandonLoad)
+  watch([() => route.key, () => engine.value?.base], abandonLoad)
   const local = ref<Model[]>([])
   let expected: [string, string | null] | undefined
   const providers = ref<Provider[]>([])
@@ -201,20 +203,24 @@ export function useModels() {
     const job = loading.value
     const page = route.key
     const base = engine.value?.base
+    const native = nativeInference()
+    const sameSession = () => route.key === page && engine.value?.base === base && (!native || localOwner())
+    const samePage = () => sameSession() && !job.stopping && loading.value?.id === id
     async function prepareStudio() {
       job.waiting = true
       job.phase = '等待确认'
       const ready = await ensureModelStudio(
         '加载此模型',
-        () => !job.stopping && route.key === page && engine.value?.base === base,
+        samePage,
         () => { job.phase = '正在启动 Studio' }
       )
       job.waiting = false
       job.phase = '正在加载'
-      return ready
+      return ready && studioConnected()
     }
     let timer: ReturnType<typeof setTimeout> | undefined
     async function progress() {
+      if (!samePage() || job.waiting) return
       try {
         const p = await api('/api/inference/load-progress')
         if (loading.value?.id !== id || job.waiting) return
@@ -227,6 +233,7 @@ export function useModels() {
       if (loading.value?.id === id) timer = setTimeout(progress, 900)
     }
     let download: string | undefined
+    let planned: string | undefined
     async function submit() {
       timer = setTimeout(progress, 700)
       return api('/api/inference/load', {
@@ -235,59 +242,76 @@ export function useModels() {
         is_lora: model.isLora,
         load_request_id: id,
         use_saved_settings: true,
-        engine: model.engine === 'splash' ? 'splash' : undefined,
+        expected_engine: planned,
         splash_download: download,
         expected_resident: expected,
         alongside: alongside && local.value.some((m) => m.loaded),
-      }, 'POST', undefined, splashRequest?.signal).finally(() => clearTimeout(timer))
+      }, 'POST', undefined, loadRequest?.signal).finally(() => clearTimeout(timer))
     }
     try {
-      if (localSplash(model)) {
+      if (native) {
         job.waiting = true
-        job.phase = '检查 Splash 和草稿'
-        splashRequest = new AbortController()
-        const plan = await previewSplash({ model_path: model.id, gguf_variant: model.quant, use_saved_settings: true }, splashRequest.signal)
-        if (plan.splash_reason) throw new Error(plan.splash_reason)
-        if (job.stopping || route.key !== page || engine.value?.base !== base) return false
-        download = plan.splash_download
-        if (download && !(await confirmAction(draftNotice(plan), '确认加载 Splash'))) return false
-        if (job.stopping || route.key !== page || engine.value?.base !== base || !localSplash(model)) return false
+        job.phase = '检查引擎偏好'
+        loadRequest = new AbortController()
+        const decision = await resolveEngine({
+          model_path: model.id, gguf_variant: model.quant, is_lora: model.isLora, use_saved_settings: true,
+        }, loadRequest.signal)
+        if (!samePage() || !nativeInference()) return false
+        planned = decision.engine
+        if (decision.engine_reason) notify(decision.engine_reason, 'info')
         job.waiting = false
         job.phase = '正在加载'
       }
-      const offline = !engine.value?.config.remote && !studioConnected()
-      const needsStudio = model.isGGUF === false && model.engine !== 'mlx-lm' && model.engine !== 'splash'
-      if (offline && needsStudio && !(await prepareStudio())) return false
+      if (planned === 'splash') {
+        job.waiting = true
+        job.phase = '检查 Splash 和草稿'
+        const plan = await previewSplash({ model_path: model.id, gguf_variant: model.quant, use_saved_settings: true }, loadRequest?.signal)
+        if (plan.splash_reason) throw new Error(plan.splash_reason)
+        if (!samePage()) return false
+        download = plan.splash_download
+        if (download && !(await confirmAction(draftNotice(plan), '确认加载 Splash'))) return false
+        if (!samePage() || !nativeInference()) return false
+        job.waiting = false
+        job.phase = '正在加载'
+      }
+      // Go preserves concrete Studio backends (transformers, vllm, …).
+      // Starting Studio can switch compatibility mode on without changing owners.
+      const studioPlan = !!planned &&
+        !['llama.cpp', 'llama_cpp', 'llama-server', 'mlx-lm', 'mlx', 'splash'].includes(planned)
+      const offlineStudio = studioPlan && !studioConnected()
+      if (offlineStudio && model.isGGUF === false && !(await prepareStudio())) return false
+      if (!samePage() || (native && !studioPlan && !nativeInference())) return false
       let result
       try {
         result = await submit()
       } catch (err) {
         // Manual IDs and restored conversations can lack catalog metadata.
         // Only the local gateway can say that a load was never forwarded.
-        if (!offline || needsStudio || model.engine === 'splash' || !(err instanceof ApiError)) throw err
+        if (!offlineStudio || model.isGGUF !== undefined || !(err instanceof ApiError)) throw err
         if (err.status !== 503 || err.detail?.code !== 'model_requires_studio') throw err
-        if (!(await prepareStudio())) return false
+        if (!(await prepareStudio()) || !samePage()) return false
         result = await submit()
       }
+      if (!samePage()) return false
       if (result?.status === 'error') throw new Error(result.message || '模型未成功加载')
-      if (!loading.value?.stopping) notify('已加载 ' + model.name, 'success')
-      return !loading.value?.stopping
+      notify('已加载 ' + model.name, 'success')
     } catch (err) {
-      if (!loading.value?.stopping) notify(humanError(err), 'error')
+      if (samePage()) notify(humanError(err), 'error')
       return false
     } finally {
       clearTimeout(timer)
-      splashRequest = undefined
+      loadRequest = undefined
       loading.value = undefined
-      await refresh()
+      if (sameSession()) await refresh()
     }
+    return sameSession() && !job.stopping
   }
 
   async function cancelLoad() {
     const active = loading.value
     if (!active || active.stopping) return
     active.stopping = true
-    if (active.waiting) { splashRequest?.abort(); return }
+    if (active.waiting) { loadRequest?.abort(); return }
     try {
       await api('/api/inference/unload', { model_path: active.model.id, cancel_load_request_id: active.id })
     } catch (err) {

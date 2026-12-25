@@ -14,11 +14,62 @@ import (
 )
 
 func (s *Service) engineDir() (string, string) {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	return studio.LlamaDir(s.root, s.llamaConfig())
+}
+
+// Called with settingsMu held. Older installations can have a Studio path
+// in SQLite, with an explicit desktop selection taking precedence.
+func (s *Service) llamaConfig() studio.Config {
 	cfg := s.cfg
 	if p, _ := s.get("custom_llama_cpp_path", "").(string); p != "" && cfg.LlamaDir == "" {
 		cfg.LlamaDir = p
 	}
-	return studio.LlamaDir(s.root, cfg)
+	return cfg
+}
+
+func (s *Service) llamaPath(r *http.Request, m M) (any, error) {
+	if !s.owner() {
+		return nil, noAccess
+	}
+	if r.Method == "PUT" {
+		path, ok := m["path"].(string)
+		if _, provided := m["path"]; !provided || !ok && m["path"] != nil {
+			return nil, errors.New("请指定 llama.cpp 目录")
+		}
+		path = strings.TrimSpace(path)
+		if err := (studio.Config{LlamaDir: path}).Validate(); err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		updating := s.update["state"] == "running"
+		s.mu.Unlock()
+		if updating {
+			return nil, errors.New("正在安装 llama.cpp，请稍后更改路径")
+		}
+		if s.SaveLlamaDir != nil {
+			if err := s.SaveLlamaDir(path); err != nil {
+				return nil, err
+			}
+		}
+		s.cfg.LlamaDir = path
+		// The desktop file is authoritative. Retire the legacy fallback when
+		// cleared, so a later restart cannot resurrect an old custom directory.
+		if path == "" || s.SaveLlamaDir == nil {
+			if err := s.set("custom_llama_cpp_path", path); err != nil {
+				return nil, err
+			}
+		}
+		s.engineMu.Lock()
+		s.version = ""
+		s.engineMu.Unlock()
+	} else if r.Method != "GET" {
+		return nil, noAccess
+	}
+	cfg := s.llamaConfig()
+	dir, src := studio.LlamaDir(s.root, cfg)
+	return M{"path": cfg.LlamaDir, "directory": dir, "source": src}, nil
 }
 
 type releaseCheck struct {
@@ -79,6 +130,9 @@ func (s *Service) checkRelease(ctx context.Context, force bool) (studio.Release,
 
 func (s *Service) engine(r *http.Request, p string, m M) (any, error) {
 
+	if !s.owner() {
+		return nil, noAccess
+	}
 	if p == "llama/backend" {
 		if r.Method == "POST" {
 			choice := str(m, "backend")
@@ -106,16 +160,37 @@ func (s *Service) engine(r *http.Request, p string, m M) (any, error) {
 	if p != "llama/update-status" && p != "llama/update" && p != "llama/update-changelog" {
 		return nil, pass
 	}
-	release, e := s.checkRelease(r.Context(), r.URL.Query().Get("force_refresh") == "true")
-	if e != nil {
-		return nil, e
+	if p == "llama/update" {
+		if r.Method != "POST" {
+			return nil, noAccess
+		}
+		if _, source := s.engineDir(); source == "selected" {
+			return nil, errors.New("请先清空并保存自定义路径，指定目录不会被覆盖")
+		}
 	}
-	dir, src := s.engineDir()
+	var release studio.Release
+	if p == "llama/update-status" && r.URL.Query().Get("local_only") == "true" {
+		s.engineMu.Lock()
+		release = s.latest
+		s.engineMu.Unlock()
+	} else {
+		var e error
+		release, e = s.checkRelease(r.Context(), r.URL.Query().Get("force_refresh") == "true")
+		if e != nil {
+			return nil, e
+		}
+	}
+
 	if p == "llama/update-changelog" {
 		return M{"changes": []M{{"summary": release.Notes}}, "release_url": release.URL}, nil
 	}
-	if p == "llama/update" && r.Method == "POST" {
-		if src == "selected" {
+	if p == "llama/update" {
+		s.settingsMu.Lock()
+		defer s.settingsMu.Unlock()
+		if !s.owner() {
+			return nil, noAccess
+		}
+		if _, src := studio.LlamaDir(s.root, s.llamaConfig()); src == "selected" {
 			return nil, errors.New("请先切换为自动查找，再安装独立版本。指定目录不会被覆盖")
 		}
 		s.mu.Lock()
@@ -138,14 +213,20 @@ func (s *Service) engine(r *http.Request, p string, m M) (any, error) {
 		}()
 		return M{"started": true, "job": s.update}, nil
 	}
+	dir, src := s.engineDir()
+	if src == "selected" {
+		if err := (studio.Config{LlamaDir: dir}).Validate(); err != nil {
+			return nil, err
+		}
+	}
 	s.engineMu.Lock()
 	defer s.engineMu.Unlock()
-	if s.versionDir != dir || s.version == "" {
+	if s.versionDir != dir || s.version == "" || r.URL.Query().Get("force_refresh") == "true" {
 		s.versionDir = dir
 		s.version = ""
 		if dir != "" {
 			if b, e := os.ReadFile(join(dir, ".bq-version")); e == nil {
-				s.version = string(b)
+				s.version = strings.TrimSpace(string(b))
 			} else {
 				v, e := studio.LlamaVersion(r.Context(), dir)
 				if e != nil {
@@ -163,6 +244,7 @@ func (s *Service) engine(r *http.Request, p string, m M) (any, error) {
 	installed, _ := strconv.Atoi(strings.TrimPrefix(s.version, "b"))
 	latest, _ := strconv.Atoi(strings.TrimPrefix(release.Tag, "b"))
 	return M{
+		"directory": dir, "source": src,
 		"supported":         src != "selected",
 		"installed_tag":     s.version,
 		"latest_tag":        release.Tag,

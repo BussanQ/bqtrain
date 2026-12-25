@@ -50,7 +50,7 @@ interface DeleteImpact {
   delete_with: { repo_id: string; cache_path?: string; cache_ref?: string }[]
 }
 const props = defineProps<{ model: ModelInfo; queue: Transfers }>()
-const emit = defineEmits<{ close: []; changed: []; download: [] }>()
+const emit = defineEmits<{ close: []; changed: []; preferences: []; download: [] }>()
 const local = props.model.local
 const repo = props.model.repo || ''
 const id = modelPath(props.model)
@@ -568,7 +568,7 @@ onMounted(read)
     :engram="engram"
     :isGGUF="gguf"
     :format="local?.model_format"
-    :native-engine="local?.engine"
+    @changed="emit('preferences')"
     :is-lora="local?.model_format === 'adapter' || remote?.library_name === 'peft'"
     :remote="!local"
     :local-path="local?.path"

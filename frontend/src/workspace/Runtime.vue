@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
+import Engines from '../models/Engines.vue'
+import { localOwner, pendingEngineWrites } from '../models/engineChoice'
+import { computed, nextTick, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   CheckCircle2,
   Clipboard,
@@ -61,11 +63,22 @@ const desc = computed(
     })[phase.value || 'stopped']
 )
 const logBox = ref<HTMLElement>()
-const config = computed<Config>(() => ({ ...draft.value, remote: remote.value ? draft.value.remote.trim() : '' }))
+const studioInput = ref<HTMLInputElement>()
+function focusStudio() {
+  remote.value = false
+  void nextTick(() => {
+    studioInput.value?.focus()
+    studioInput.value?.scrollIntoView({ block: 'center' })
+  })
+}
+watch(() => route.key, () => {
+  if (route.page === 'runtime' && route.params.focus === 'studio') focusStudio()
+}, { immediate: true })
+const config = computed<Config>(() => ({ ...draft.value, llamaDir: running.value ? engine.value?.config.llamaDir : draft.value.llamaDir, remote: remote.value ? draft.value.remote.trim() : '' }))
 const changed = computed(() => JSON.stringify(config.value) !== JSON.stringify(engine.value?.config))
 const noRuntime = computed(() => !remote.value && !engine.value?.python && !draft.value.python)
 watch(
-  () => JSON.stringify(engine.value?.config),
+  () => JSON.stringify({ ...engine.value?.config, llamaDir: undefined }),
   () => {
     if (engine.value) {
       draft.value = { ...engine.value.config }
@@ -74,6 +87,7 @@ watch(
   },
   { immediate: true }
 )
+watch(() => engine.value?.config.llamaDir, path => { draft.value.llamaDir = path })
 let interval = 0
 async function read() {
   if (!window.go) return
@@ -114,6 +128,7 @@ async function perform(action: 'start' | 'stop' | 'install' | 'llama' | 'save' |
   if (busy.value) return
   busy.value = true
   try {
+    await pendingEngineWrites()
     const go = desktop()
     if (action === 'login') {
       if (engine.value?.passwordRequired) {
@@ -231,7 +246,7 @@ async function browse() {
           <button v-if="!engine.ownerLocked && (!engine.pid || engine.managedLogin)" class="secondary" @click="navigate('settings', { tab: 'inference' })">推理与资源</button>
           <button class="secondary" @click="navigate('models')">管理模型</button>
         </div>
-        <div class="between service">
+        <div v-if="!localOwner()" class="between service">
           <div>
             <h2>Python Studio · {{ engine.studioStopping ? '停止中' : engine.studioStarting || studioStarting ? '启动中' : engine.studioLogin ? '等待登录' : engine.pid ? '运行中' : engine.python ? '已停止' : '未检测到解释器' }}</h2>
             <p v-if="engine.pid">PID {{ engine.pid }} · {{ engine.origin }}</p>
@@ -293,7 +308,7 @@ async function browse() {
           Python 解释器
           <span class="row">
             <input
-              v-model="draft.python"
+              ref="studioInput" v-model="draft.python"
               :placeholder="engine.python ? '自动识别 · ' + engine.python : '选择包含 studio.backend 的解释器'"
               list="py-list"
             />
@@ -323,7 +338,7 @@ async function browse() {
           <p>默认将新下载写入独立缓存。模型库也会列出在其他位置发现的已有权重。开启后，新下载也会写入共享缓存。</p>
         </div>
         <details>
-          <summary>模型缓存、嵌入后端与 llama.cpp 路径</summary>
+          <summary>模型缓存、嵌入后端与 Studio 兼容模式</summary>
           <label class="check">
             <input type="checkbox" v-model="draft.studioInference" />
             Studio 运行时使用其推理与模型库（支持 Xet 和专用模型）
@@ -338,22 +353,6 @@ async function browse() {
                   @click.prevent="
                     pick('directory', '选择模型缓存目录').then((x) => {
                       if (x) draft.cacheDir = x
-                    })
-                  "
-                >
-                  选择
-                </button>
-              </span>
-            </label>
-            <label>
-              llama.cpp 目录
-              <span class="row">
-                <input v-model.trim="draft.llamaDir" placeholder="自动查找 llama-server" />
-                <button
-                  class="secondary"
-                  @click.prevent="
-                    pick('directory', '选择 llama.cpp 目录').then((x) => {
-                      if (x) draft.llamaDir = x
                     })
                   "
                 >
@@ -402,46 +401,6 @@ async function browse() {
             <ExternalLink :size="15" />
           </button>
         </div>
-        <div class="install between">
-          <div class="grow">
-            <h3>
-              GGUF 推理引擎 ·
-              {{
-                engine.llamaSource === 'private'
-                  ? '独立安装'
-                  : ['shared', 'system'].includes(engine.llamaSource)
-                    ? '复用已有引擎'
-                    : engine.llamaSource === 'selected'
-                      ? '指定目录'
-                      : '未指定'
-              }}
-            </h3>
-            <p v-if="engine.llamaDir" class="engine-path">{{ engine.llamaDir }}</p>
-            <p v-if="['shared', 'system'].includes(engine.llamaSource) || engine.llamaSource === 'selected'">
-              本地更新仅安装到专用目录，保留现有引擎。
-            </p>
-            <p v-else-if="!engine.llamaSource">可直接安装或在上方指定已有 llama.cpp 目录。GGUF 无需 Python。</p>
-            <p v-if="!engine.llamaSource && engine.canInstallLlama === false" class="warn">
-              专用目录已存在且没有找到可执行文件，请检查数据目录下的 llama.cpp。
-            </p>
-          </div>
-          <button
-            v-if="engine.canInstallLlama"
-            class="secondary"
-            @click="perform('llama')"
-            :disabled="busy || progress"
-          >
-            <Download :size="15" />
-            安装独立引擎
-          </button>
-          <button
-            v-else-if="running && !engine.config.remote && engine.llamaSource"
-            class="secondary"
-            @click="navigate('models', { tab: 'engines' })"
-          >
-            管理引擎
-          </button>
-        </div>
       </template>
       <label v-else>
         Studio 服务地址
@@ -464,6 +423,26 @@ async function browse() {
           </button>
         </div>
       </div>
+    </section>
+    <section class="stack management">
+      <h2>推理引擎</h2>
+      <Engines v-if="running && route.page === 'runtime' && remote === !!engine.config.remote"
+        :key="[engine.base, engine.pid, engine.managedLogin, engine.ownerLocked, engine.studioLogin, engine.studioStopping].join()"
+        @studio="focusStudio" />
+      <div v-else-if="!active && !remote && !engine.config.remote" class="panel stack">
+        <h3>llama.cpp</h3>
+        <label>llama.cpp 自定义目录
+          <input v-model.trim="draft.llamaDir" placeholder="自动查找 llama-server" />
+        </label>
+        <div class="row">
+          <button class="secondary" @click="pick('directory', '选择 llama.cpp 目录').then(dir => { if (dir) draft.llamaDir = dir })">选择目录</button>
+          <button @click="draft.llamaDir = ''">清空</button>
+          <button class="secondary" :disabled="!changed || busy" @click="perform('save')">保存配置</button>
+          <button v-if="engine.canInstallLlama && !draft.llamaDir" class="secondary" @click="perform('llama')" :disabled="busy || progress">安装独立引擎</button>
+        </div>
+        <p class="engine-path">{{ engine.llamaDir || '未发现 llama-server' }} · 启动本机网关后可管理全部推理引擎。</p>
+      </div>
+      <p v-else class="panel muted">连接所选服务后即可管理推理引擎。</p>
     </section>
     <div class="panel logs">
       <div class="between">
@@ -491,6 +470,7 @@ async function browse() {
 .runtime {
   max-width: 960px;
 }
+.management,
 .runtime > .panel {
   margin-bottom: 16px;
 }

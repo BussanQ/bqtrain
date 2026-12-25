@@ -27,6 +27,7 @@ export interface Model {
   isLora?: boolean
   isGGUF?: boolean
   engine?: string
+  engineReason?: string
   format?: string
   contextEstimated?: boolean
   context?: number

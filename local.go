@@ -48,6 +48,23 @@ func (a *App) startLocal(ctx context.Context, root string, cfg studio.Config) (*
 		defer a.mu.Unlock()
 		return a.local == l && a.state.Phase == "running" && !l.stopping && ((!l.loginRequired && a.client == nil) || a.state.ManagedLogin && !a.state.StudioLogin)
 	}
+	// Save only this field. Runtime connection drafts, credentials and active
+	// processes must survive a path change without a gateway restart.
+	n.SaveLlamaDir = func(path string) error {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		if a.local != l || a.state.Phase != "running" || l.stopping || a.state.StudioLogin || (!a.state.ManagedLogin && (l.loginRequired || a.client != nil)) {
+			return errLogin
+		}
+		cfg := a.state.Config
+		cfg.LlamaDir = path
+		if err := cfg.Save(root); err != nil {
+			return err
+		}
+		a.state.Config = cfg
+		l.cfg.LlamaDir = path
+		return nil
+	}
 	n.ToolClient = func(ctx context.Context) (*studio.Client, error) {
 		c, err := a.connected()
 		if err != nil {
@@ -243,7 +260,10 @@ func (l *localSession) launch(op *attempt) {
 	defer l.workers.Done()
 	a := l.a
 	a.log("正在按需启动 Studio")
-	p, pass, err := studio.Launch(l.root, l.cfg, a.log)
+	a.mu.Lock()
+	cfg := l.cfg
+	a.mu.Unlock()
+	p, pass, err := studio.Launch(l.root, cfg, a.log)
 	var c *studio.Client
 	if err == nil {
 		ctx, cancel := context.WithTimeout(l.ctx, 4*time.Minute)

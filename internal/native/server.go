@@ -151,6 +151,7 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		s.mu.Unlock()
 		if p == "inference/models" {
 			all := obj(s.get(overrides, nil))
+			global := s.defaultEngine()
 			for _, v := range s.inventory() {
 				name := filepath.Base(v.path)
 				if v.repo != "" && v.format != "gguf" {
@@ -160,8 +161,11 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 					name = v.label
 				}
 				prefs, _ := resolveOverride(all, v.path, v.q, v.repo)
-				if !included[v.path] && !v.partial && (v.format != "gguf" || companion(v.path) == "") && (v.format == "gguf" || v.format == "mlx" || c == nil || prefs["engine"] == "splash") {
-					row := s.describeWith(v, M{"id": v.path, "display_name": name, "quant": v.q, "loaded": false, "task": "text-generation", "is_gguf": v.format == "gguf"}, prefs)
+				if !included[v.path] && !v.partial && (v.format != "gguf" || companion(v.path) == "") {
+					row := s.describeWith(v, M{"id": v.path, "display_name": name, "quant": v.q, "loaded": false, "task": "text-generation", "is_gguf": v.format == "gguf"}, prefs, global)
+					if c != nil && v.format != "gguf" && v.format != "mlx" && row["engine"] != "splash" && row["engine"] != "mlx-lm" {
+						continue
+					}
 					if obj(row["capabilities"])["can_chat"] != false {
 						rows = append(rows, row)
 					}
@@ -248,31 +252,42 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		t := str(m, "template")
 		valid := len(t) < 1<<20 && strings.Count(t, "{{") == strings.Count(t, "}}") && strings.Count(t, "{%") == strings.Count(t, "%}") && strings.Contains(t, "messages")
 		return M{"valid": valid, "error": "请检查模板分隔符和 messages 输入"}, nil
-	case "inference/splash-preview", "inference/load", "inference/validate", "inference/estimate-memory", "picker/chat-template":
+	case "inference/engine-route", "inference/splash-preview", "inference/load", "inference/validate", "inference/estimate-memory", "picker/chat-template":
 		if id == "" || r.Method != "POST" && p != "picker/chat-template" {
 			return nil, errors.New("未指定模型")
 		}
-		if p == "inference/splash-preview" && (!s.owner() || m["engine"] != "splash") {
+		if !s.owner() || p == "inference/splash-preview" && m["engine"] != "splash" {
 			return nil, noAccess
 		}
-		if m["use_saved_settings"] == true {
+		if m["use_saved_settings"] == true || str(m, "engine") == "" {
 			v, _ := s.override(id, q)
+			if m["use_saved_settings"] != true {
+				v = M{"engine": v["engine"]}
+			}
 			if v["kv_cache_dtype"] != nil {
 				v["cache_type_kv"] = v["kv_cache_dtype"]
 			}
 			delete(v, "splash_download")
 			delete(v, "load_request_id")
+			if str(m, "engine") == "" {
+				delete(m, "engine")
+			}
 			maps.Copy(v, m)
 			m = v
 		}
 		if err := validateNumbers(m); err != nil {
 			return nil, err
 		}
-		choice := str(m, "engine")
+		plan := s.modelChoice(id, q, m)
+		if p == "inference/engine-route" {
+			return plan, nil
+		}
+		choice := plan.Engine
+		if expected := str(m, "expected_engine"); expected != "" && expected != choice {
+			return nil, errors.New("引擎偏好或模型已变化，请重新检查后加载")
+		}
+		m["engine"] = choice
 		if choice == "splash" {
-			if !s.owner() {
-				return nil, noAccess
-			}
 			if p == "inference/load" {
 				return s.loadNative(r, id, q, m, nil)
 			}
@@ -311,7 +326,7 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			return M{"valid": true, "engine": "splash", "context_length": window(info), "context_estimated": true, "is_gguf": v.format == "gguf", "is_vision": false, "warning": "预检通过。Splash 加载时校验张量和模板，并根据 Metal 预算确定可用上下文。"}, nil
 		}
 		checkpoint, known := s.checkpoint(id, q)
-		if known && checkpoint.nativeMLX(choice) && m["is_lora"] != true {
+		if choice == "mlx-lm" && known && checkpoint.nativeMLX(choice) && m["is_lora"] != true {
 			if m["use_saved_settings"] == true {
 				m["n_parallel"] = 1
 			}
@@ -334,15 +349,15 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			}
 			return out, nil
 		}
-		if choice == "mlx-lm" || choice == "mlx" && gguf(id) {
+		if choice == "mlx-lm" {
 			return nil, errors.New("独立 mlx-lm 需要本地 MLX 文本模型或兼容的 Safetensors 目录")
 		}
 		isRepo := validRepo(id)
 		_, localGGUF := s.find(id, q)
-		if known && !localGGUF && choice == "llama.cpp" {
+		if !localGGUF && choice == "llama.cpp" && !gguf(id) && (known || !isRepo || q == "" && !strings.Contains(strings.ToLower(id), "gguf")) {
 			return nil, errors.New("llama.cpp 需要 GGUF 权重")
 		}
-		if !localGGUF && !gguf(id) && (known || !isRepo || q == "" && !strings.Contains(strings.ToLower(id), "gguf") || strings.Contains(strings.ToLower(id), "mlx") && !strings.Contains(strings.ToLower(id), "gguf")) {
+		if !localGGUF && !gguf(id) && choice != "llama.cpp" {
 			// Route only a deliberate non-GGUF selection to Studio. A missing
 			// path or a stale status/request identifier must not launch it.
 			if isRepo || m["is_lora"] == true || strings.HasSuffix(id, ".safetensors") {
@@ -352,7 +367,7 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			}
 			return nil, pass
 		}
-		if choice != "" && choice != "auto" && choice != "llama.cpp" && choice != "llama_cpp" && choice != "llama-server" {
+		if choice != "llama.cpp" {
 			return nil, errors.New("GGUF 需要 llama.cpp 引擎")
 		}
 		if p == "inference/load" {
@@ -453,7 +468,7 @@ func (s *Service) loadNative(r *http.Request, id, q string, m M, checkpoint *wei
 	}
 	dir, _ := s.engineDir()
 	if dir == "" {
-		return nil, errors.New("请先在运行环境安装或指定 llama-server")
+		return nil, errors.New("请先在「推理引擎」中安装 llama.cpp 或指定 llama-server 目录")
 	}
 	v, found := s.find(id, q)
 	if (!found || v.partial || str(m, "engram_precision") != "" && engramPath(v.path, str(m, "engram_precision")) == "") && validRepo(id) {

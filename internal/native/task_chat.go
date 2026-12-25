@@ -39,18 +39,24 @@ func (s *Service) scheduledAnswer(ctx context.Context, t, r M) (M, error) {
 	if (srv == nil || quant != "" && srv.q != quant) && id != "" && r["load"] == true {
 		// A timer must not implicitly fetch weights or replace an active chat.
 		opts, _ := s.override(id, quant)
+		plan := s.modelChoice(id, quant, opts)
+		opts["engine"] = plan.Engine
 		var checkpoint *weight
-		if opts["engine"] != "splash" {
-			ggufWeight, ok := s.find(id, quant)
-			if !ok {
-				v, found := s.checkpoint(id, quant)
-				if !found || v.partial || !v.nativeMLX("auto") {
-					return nil, errors.New("请先在模型库下载完整 GGUF 或 MLX 文本模型")
-				}
-				checkpoint = &v
-			} else if ggufWeight.partial {
-				return nil, errors.New("请先在模型库下载完整 GGUF")
+		switch plan.Engine {
+		case "splash":
+		case "mlx-lm":
+			v, ok := s.checkpoint(id, quant)
+			if !ok || v.partial || !v.nativeMLX(plan.Engine) {
+				return nil, errors.New("独立 mlx-lm 需要完整的 MLX 或 Safetensors 文本模型，请检查加载偏好")
 			}
+			opts["n_parallel"] = 1
+			checkpoint = &v
+		case "llama.cpp":
+			if v, ok := s.find(id, quant); !ok || v.partial {
+				return nil, errors.New("请先在模型库下载完整 GGUF 或修改 llama.cpp 加载偏好")
+			}
+		default:
+			return nil, errors.New("请先在模型库加载模型，或选择支持本机推理的引擎")
 		}
 		req, _ := http.NewRequestWithContext(ctx, "POST", "/api/inference/load", nil)
 		opts["require_idle"], opts["alongside"], opts["task_local_only"] = true, true, true

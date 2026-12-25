@@ -164,10 +164,26 @@ func (s *Service) taskStudioReason(db reader, t M) string {
 	// without inventory or settings queries on the same connection.
 	if filepath.IsAbs(id) && !gguf(id) {
 		row, _ := one(db, "SELECT value_json FROM app_settings WHERE key=?", overrides)
-		if prefs, _ := resolveOverride(obj(row["value"]), id, q, ""); prefs["engine"] == "splash" {
-			return ""
+		repo := ""
+		if snap := snapshotRoot(join(id, "config.json")); snap != "" {
+			repo = strings.ReplaceAll(strings.TrimPrefix(filepath.Base(filepath.Dir(filepath.Dir(snap))), "models--"), "--", "/")
 		}
-		if v, ok := checkpointWeight(id, "custom", "", ""); ok && v.nativeMLX("auto") {
+		prefs, _ := resolveOverride(obj(row["value"]), id, q, repo)
+		setting, _ := one(db, "SELECT value_json FROM app_settings WHERE key=?", defaultEngineKey)
+		path := id
+		if strings.HasSuffix(path, ".safetensors") {
+			path = filepath.Dir(path)
+		}
+		if q != "" && msPrecision.MatchString(q) && filepath.Base(path) != q {
+			path = join(path, q)
+		}
+		v, ok := checkpointWeight(path, "custom", repo, "")
+		var info M
+		if ok {
+			info, _ = v.metadata()
+		}
+		switch chooseEngine(v, info, prefs, str(setting, "value")).Engine {
+		case "mlx-lm", "splash", "llama.cpp":
 			return ""
 		}
 	}

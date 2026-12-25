@@ -411,7 +411,7 @@ onActivated(() => {
             <button class="title" @click="showLocal(row)" :title="row.path">{{ row.display_name }}</button>
             <div class="meta">
               <span class="pill">{{ row.model_format.toUpperCase() }}</span>
-              <span v-if="row.engine">{{ row.engine }}</span>
+              <span v-if="row.engine" :title="row.engine_reason">{{ row.engine }}</span>
               <span v-if="row.context_length">上下文 {{ row.context_estimated ? '约' : '' }}{{ row.context_length.toLocaleString() }}</span>
               <span v-if="systemRows.has(localKey(row))" class="pill">系统模型</span>
               <span v-if="row.partial" class="pill pending">
@@ -480,10 +480,13 @@ onActivated(() => {
       @select="showRemote"
     />
     <Downloads v-else-if="tab === 'downloads'" :queue="queue" />
-    <Engines v-else />
+    <Engines v-else-if="route.page === 'models'"
+      :key="[engine?.base, engine?.pid, engine?.managedLogin, engine?.ownerLocked, engine?.studioLogin, engine?.studioStopping].join()"
+      @changed="refresh" />
     <ModelDialog
       v-if="selected"
       :model="selected"
+      @preferences="refresh"
       :queue="queue"
       @close="selected = undefined"
       @changed="

@@ -74,13 +74,24 @@ func (s *Service) runtimeSettings(r *http.Request, m M) (any, error) {
 	defer s.settingsMu.Unlock()
 	out := M{}
 	switch r.Method {
-	case "PUT":
+	case "PUT", "PATCH":
+		cfg := obj(s.get("bq_runtime", nil))
+		if r.Method == "PATCH" {
+			if _, ok := m["idle_seconds"]; !ok {
+				m["idle_seconds"] = float64(num(cfg, "idle_seconds"))
+			}
+			if _, ok := m["python"]; !ok {
+				m["python"] = str(cfg, "python")
+			}
+		}
+		if _, ok := m["python"].(string); m["python"] != nil && !ok {
+			return nil, errors.New("无效的 Python 路径")
+		}
 		py := str(m, "python")
 		n := num(m, "idle_seconds")
 		if py != "" && !filepath.IsAbs(py) || m["idle_seconds"] != float64(n) || n < 0 || n > 604800 {
 			return nil, errors.New("请输入 Python 绝对路径及 0 至 604800 之间的整数秒数")
 		}
-		cfg := obj(s.get("bq_runtime", nil))
 		if m["splash_auto"] == true {
 			delete(cfg, "splash")
 		} else if value, ok := m["splash"]; ok {

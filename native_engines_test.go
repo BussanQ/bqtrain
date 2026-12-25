@@ -1,0 +1,200 @@
+//go:build darwin && arm64
+
+package main
+
+import (
+	"encoding/binary"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"bqtrain/internal/studio"
+)
+
+// A disposable executable that supports both probe contracts and the
+// loopback health/model endpoints. No third-party package or weights.
+const engineStub = `#!/usr/bin/python3 -I
+import sys, json, os
+from http.server import BaseHTTPRequestHandler, HTTPServer
+args = sys.argv[1:]
+if "--version" in args:
+    print("version: 9012")
+    sys.exit()
+if len(args) == 3:
+    print("0.42.0")
+    sys.exit()
+alias = args[args.index("--alias")+1] if "--alias" in args else args[-3]
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({"data":[{"id":alias}]}).encode())
+    def do_POST(self):
+        body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        self.send_response(200)
+        if body.get("stream"):
+            self.send_header("Content-Type","text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"fixture reply"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+            return
+        self.end_headers()
+        self.wfile.write(b'{"choices":[{"message":{"role":"assistant","content":"fixture reply"}}]}')
+HTTPServer(("127.0.0.1", int(args[-1])), Handler).serve_forever()
+`
+
+func engineFixture(t *testing.T) (*App, string, string, string) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("HF_HUB_CACHE", t.TempDir())
+	t.Setenv("BQTRAIN_MLX_PYTHON", "")
+	t.Setenv("BQTRAIN_PYTHON", "")
+	t.Setenv("UNSLOTH_STUDIO_HOME", "")
+	t.Setenv("OLLAMA_MODELS", t.TempDir())
+	// Node and a real llama-server may share a Homebrew bin directory.
+	tools := t.TempDir()
+	if node, err := exec.LookPath("node"); err == nil {
+		if err := os.Symlink(node, filepath.Join(tools, "node")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", tools+":/usr/bin:/bin:/usr/sbin:/sbin")
+	root := t.TempDir()
+	bin := t.TempDir()
+	t.Setenv("BQ_ENGINE_BIN", bin)
+	gguf := filepath.Join(root, "models", "Demo.gguf")
+	text := filepath.Join(root, "models", "Demo-Text")
+	for _, dir := range []string{bin, text} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, b := range map[string]string{
+		filepath.Join(bin, "llama-server"):           engineStub,
+		filepath.Join(bin, "python"):                 engineStub,
+		filepath.Join(bin, "splash"):                 "#!/bin/sh\necho Splash 1.8.0\n",
+		filepath.Join(text, "config.json"):           `{"model_type":"llama","max_position_embeddings":1024}`,
+		filepath.Join(text, "tokenizer_config.json"): `{"chat_template":"{{messages}}"}`,
+		filepath.Join(text, "model.safetensors"):     "fixture",
+		gguf:                                         string(binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint32([]byte("GGUF"), 3), 1), 0)),
+	} {
+		if err := os.WriteFile(path, []byte(b), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := localApp(t, root, studio.Config{})
+	call(t, a, "/api/settings/native-runtime", "PUT", data{"idle_seconds": 90, "splash": ""})
+	return a, bin, text, gguf
+}
+
+func TestEngineManagerBrowser(t *testing.T) {
+	if os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
+		t.Skip("requires Chromium and built UI")
+	}
+	a, _, _, _ := engineFixture(t)
+	browserFixture(t, a, "engines")
+	if a.State().PID != 0 {
+		t.Fatal("Studio started")
+	}
+}
+
+func TestEngineRoutes(t *testing.T) {
+	a, bin, text, file := engineFixture(t)
+	const pref = "/api/settings/default-engine"
+	const path = "/api/settings/llama-cpp-path"
+	const override = "/api/settings/openai-auto-switch/overrides"
+	check := func(url, method string, body data, key string, want any) {
+		t.Helper()
+		v := parse(t, call(t, a, url, method, body))
+		if v[key] != want {
+			t.Fatalf("%s want %v got %v", url, want, v)
+		}
+	}
+	check(pref, "GET", nil, "engine", "auto")
+	check(pref, "PUT", data{"engine": "mlx-lm"}, "engine", "mlx-lm")
+	check(path, "PUT", data{"path": bin}, "directory", bin)
+	if a.State().Config.LlamaDir != bin {
+		t.Fatal("desktop path not synchronized")
+	}
+	if err := a.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := studio.Load(a.State().Home)
+	if err != nil || cfg.LlamaDir != bin {
+		t.Fatal(cfg, err)
+	}
+	a = localApp(t, a.State().Home, cfg)
+	check(pref, "GET", nil, "engine", "mlx-lm")
+	check("/api/llama/update-status?local_only=true", "GET", nil, "installed_tag", "b9012")
+	check("/api/settings/native-runtime", "PATCH", data{"python": filepath.Join(bin, "python")}, "idle_seconds", float64(90))
+	check("/api/settings/native-runtime", "GET", nil, "splash_source", "已禁用")
+	for _, tc := range []struct{ model, explicit, saved, want string }{
+		{text, "", "", "mlx-lm"}, {file, "", "", "llama.cpp"}, {file, "", "llama_cpp", "llama.cpp"}, {file, "llama.cpp", "splash", "llama.cpp"}, {text, "mlx-lm", "llama.cpp", "mlx-lm"},
+	} {
+		call(t, a, override, "PUT", data{"model_id": tc.model, "engine": tc.saved})
+		body := data{"model_path": tc.model, "use_saved_settings": true}
+		if tc.explicit != "" {
+			body["engine"] = tc.explicit
+		}
+		for _, op := range []string{"engine-route", "validate", "load"} {
+			check("/api/inference/"+op, "POST", body, "engine", tc.want)
+		}
+		check(pref, "PUT", data{"engine": "splash"}, "engine", "splash")
+		check("/api/inference/status", "GET", nil, "engine", tc.want)
+		call(t, a, "/api/inference/unload", "POST", body)
+		call(t, a, pref, "PUT", data{"engine": "mlx-lm"})
+	}
+	call(t, a, override, "PUT", data{"model_id": text, "engine": "auto"})
+	call(t, a, "/api/chat/threads", "POST", data{"id": "engine-test", "title": "test", "modelType": "base", "createdAt": 1, "settings": data{"maxTokens": 8}})
+	task := taskPost(t, a, "", data{"title": "MLX", "prompt": "fixture", "reasoningEffort": "off", "timezone": "UTC", "schedule": data{"kind": "hourly", "hours": 1}, "threadId": "engine-test", "model": text, "allowModelLoad": true, "notify": "none"}, 201)
+	id := task["id"].(string)
+	taskPost(t, a, "/"+id+"/run", data{"loadModel": true}, 202)
+	deadline := time.Now().Add(6 * time.Second)
+	for a.State().ModelCount == 0 && time.Now().Before(deadline) {
+		time.Sleep(30 * time.Millisecond)
+	}
+	check("/api/inference/status", "GET", nil, "engine", "mlx-lm")
+	awaitTask(t, a, id)
+	for _, op := range []string{"validate", "estimate-memory", "load"} {
+		code, msg := requestLocal(a.State().Base, "/api/inference/"+op, "POST", data{"engine": "llama.cpp", "model_path": text}, false)
+		if code == 200 || !strings.Contains(msg, "GGUF") {
+			t.Fatal(op, code, msg)
+		}
+	}
+	if a.State().PID != 0 {
+		t.Fatal("unexpected Studio")
+	}
+	check(path, "PUT", data{"path": ""}, "path", "")
+}
+
+func TestEngineOwnerIsolation(t *testing.T) {
+	a, bin, _, _ := engineFixture(t)
+	base := a.State().Base
+	path := "/api/settings/llama-cpp-path"
+	call(t, a, path, "PUT", data{"path": bin})
+	if code, msg := requestLocal(base, "/api/llama/update", "POST", data{}, false); code != 400 || !strings.Contains(msg, "指定目录不会被覆盖") {
+		t.Fatal(code, msg)
+	}
+	if code, _ := requestLocal(base, path, "PUT", data{"path": t.TempDir()}, false); code != 400 || a.State().Config.LlamaDir != bin {
+		t.Fatal("invalid path accepted")
+	}
+	// A locked workspace must not expose the native manager or change settings.
+	a.mu.Lock()
+	a.local.loginRequired = true
+	a.mu.Unlock()
+	for _, p := range []string{path, "/api/settings/default-engine", "/api/settings/native-runtime", "/api/inference/engine-route", "/api/llama/backend"} {
+		for _, method := range []string{"GET", "PUT", "POST"} {
+			if code, _ := requestLocal(base, p, method, data{"path": "", "engine": "splash", "backend": "cpu"}, false); code != 401 {
+				t.Fatal(method, p, code)
+			}
+		}
+	}
+	a.mu.Lock()
+	a.local.loginRequired = false
+	a.mu.Unlock()
+	if a.State().Config.LlamaDir != bin || parse(t, call(t, a, "/api/settings/default-engine", "GET", nil))["engine"] != "auto" {
+		t.Fatal("unauthorized write")
+	}
+}

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { pendingEngineWrites, trackEngineWrite } from '../models/engineChoice'
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { api, confirmAction, notify, copy } from '../api'
 import { size } from '../models/catalog'
@@ -51,7 +52,8 @@ async function update(body?: object, method?: string) {
   busy.value = !!body || !status.value
   try {
     const poll = !body && !!status.value
-    const result = await api<Runtime>(endpoint + (poll ? '?residents_only=true' : ''), body, method)
+    const request = api<Runtime>(endpoint + (poll ? '?residents_only=true' : ''), body, method)
+    const result = await (method === 'PUT' ? trackEngineWrite(request) : request)
     if (current !== seq) return
     if (!status.value || method === 'PUT') {
       idle.value = result.idle_seconds
@@ -73,7 +75,11 @@ async function update(body?: object, method?: string) {
     if (method === 'PUT') notify('已保存本机推理设置')
   } catch (e) {
     if (seq === current) {
-      if (body && 'action' in body && body.action === 'probe_splash' && status.value) status.value.splash_version = undefined
+      if (body && 'action' in body && body.action === 'probe_splash' && status.value) {
+        status.value.splash_version = undefined
+        status.value.splash_reason = undefined
+      }
+      if (body && 'action' in body && body.action === 'probe') version.value = ''
       error.value = String(e)
     }
   } finally {
@@ -99,7 +105,7 @@ async function unload(m: Resident) {
   }
 }
 onMounted(() => {
-  void update()
+  void pendingEngineWrites().then(() => { if (seq === 0) void update() })
   timer = window.setInterval(() => void update(), 3000)
 })
 onBeforeUnmount(() => {
@@ -148,7 +154,7 @@ onBeforeUnmount(() => {
       <p class="hint" v-if="status?.reason">{{ status.reason }}</p>
       <div class="between">
         <button type="button" class="secondary" :disabled="busy || !status || python !== status.python" @click="update({ action: 'probe' })">检测 MLX 环境</button>
-        <b v-if="version">mlx-lm {{ version }}</b>
+        <b v-if="version && python === status?.python">mlx-lm {{ version }}</b>
         <button class="primary" :disabled="busy || !status">保存本机设置</button>
       </div>
     </form>

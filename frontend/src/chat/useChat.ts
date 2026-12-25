@@ -65,6 +65,15 @@ export interface Preset {
 export function useChat() {
   const models = reactive(useModels())
   const lanes = ref<Lane[]>([emptyLane()])
+  // A cached chat can outlive an engine change, unload or idle eviction.
+  watch(() => models.local, catalog => {
+    for (const lane of lanes.value) {
+      const model = lane.model
+      if (!model || model.provider || lane.job) continue
+      const updated = catalog.find(m => (m.id === model.id || m.servedAs === model.id) && (!model.quant || m.quant === model.quant))
+      if (updated) lane.model = model.isLora ? { ...updated, isLora: true } : updated
+    }
+  })
   const primary = computed(() => lanes.value[0])
   const compare = computed(() => lanes.value.length > 1)
   const turns = computed(() => lanes.value.map((l) => branch(l.messages, l.tip).filter(visibleMessage)))

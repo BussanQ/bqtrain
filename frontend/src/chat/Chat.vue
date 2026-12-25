@@ -197,6 +197,7 @@ watch(() => {
         <span class="label">参数</span>
       </button>
     </header>
+    <div v-if="chat.primary.model?.engineReason && !chat.models.loaded(chat.primary.model)" class="load">{{ chat.primary.model.engineReason }}</div>
     <div v-if="splashHint" class="load">{{ splashHint }}</div>
     <div v-if="chat.models.loading" class="load row">
       <LoaderCircle class="spin" :size="15" />

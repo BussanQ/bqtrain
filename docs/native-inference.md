@@ -6,6 +6,14 @@
 
 ## 选择模型和引擎
 
+本机属主在「模型库 → 推理引擎」或「运行环境 → 推理引擎」操作同一套设置。选择默认引擎后立即保存，重启仍生效。更改默认不会卸载或替换驻留模型。两处均可[配置 llama.cpp 目录、安装与更新](workspace.md#本地和远程环境)、指定 MLX Python、检测 Splash 或打开官方安装引导。Studio 需主动启动，登录后按账户权限管理专属引擎。浏览页面不会安装组件、下载权重或启动推理服务。
+
+1. 在「加载设置」为本次加载指定的引擎优先。未点「保存偏好」时不更改单模型记录。
+2. 对话选模、快捷加载、重新生成和允许加载的本机任务先用已保存的单模型引擎。旧版明确指定的引擎继续有效。选择「跟随全局」并保存，可保留其他参数。若返回 Studio 提示页，点「保存跟随全局」即可，无需启动 Studio。
+3. 没有单模型指定时使用本机默认。初始为「自动选择」，沿用下表的格式路由。可选 llama.cpp、MLX 或 Splash。仅对匹配的本机模型使用首选项，不匹配时界面说明原因和按格式选出的引擎。Splash 家族由本地元数据匹配，加载前仍会校验主模型、模板和草稿。选中的环境缺失、禁用或损坏时请先配置或手动改选。应用不会代为启动 Studio。外部提供商、远程工作区及成员账户不读取此默认。
+
+Go 通过 `/api/settings/default-engine` 读写当前工作区的 `bq_default_engine`，通过 `/api/inference/engine-route` 解析本次引擎。推导结果与单模型记录分开。加载时再核对预检选择，若已改变请重新打开加载设置。定时任务只允许已有权重与草稿，缺失时先从模型库主动加载一次。
+
 | 本地内容 | 默认路径 | 需要注意 |
 |---|---|---|
 | GGUF | llama-server，无需 Python | 保留分片、量化、投影、草稿、Engram、LoRA 参数与自定义目录。GGUF 附件不作为普通聊天模型列出 |
@@ -30,7 +38,7 @@ python3 -m venv "$HOME/.bqtrain/mlx"
 "$HOME/.bqtrain/mlx/bin/python" -m pip install 'mlx-lm==0.32.2'
 ```
 
-在「设置 → 推理与资源」保存解释器绝对路径，点击「检测 MLX 环境」。查找顺序为已保存路径、环境变量 `BQTRAIN_MLX_PYTHON`、BQTrain 数据目录下的 `mlx/bin/python`。不安装也不修改 Studio 依赖。缺环境或平台不支持时，GGUF 和普通外部连接仍可使用。
+在「推理引擎 → MLX → 配置 Python」保存解释器绝对路径，点击「检测 MLX」。也可在「设置 → 推理与资源」中配置同一环境。查找顺序为已保存路径、环境变量 `BQTRAIN_MLX_PYTHON`、BQTrain 数据目录下的 `mlx/bin/python`。不安装也不修改 Studio 依赖。缺环境或平台不支持时，GGUF 和普通外部连接仍可使用。
 
 Go 在检查或加载时检测模块，加载时用隔离模式启动内嵌 Python 工作程序。工作程序通过 mlx-lm 的 load 和 stream_generate 运行单个本地模型，禁用联网下载和自定义模型代码，以进程专用令牌保护随机回环端口。网关验证健康状态和模型别名。每个进程串行生成，支持默认或自定义模板、上下文上限、采样、停止序列、种子、计数和用量。取消会断开上游，在生成迭代间检查连接，长预填充可能延迟停止。MLX 特定的 Studio 卸载策略、ANE、推测解码和结构化输出不在独立路径中。
 
@@ -95,3 +103,16 @@ go test -race -count=1 -timeout 120s ./internal/native . -run '^Test(CheckpointM
 - macOS arm64 上，25 个顶层 Go 定向用例带竞态检查通过，无跳过。实际 mlx-lm 0.32.2 和 llama-server 同时驻留，分别通过兼容 API 流式与非流式回答。实测空闲回收后由隔离的普通任务重新载入 MLX，未启动 Studio。验证了用户取消、异常退出、重新加载和父进程上下文取消后的回收。
 - Chromium 通过 Vue、Go 和 SQLite 跑通 MLX 设置、检查模型与内存、加载、选模与对话、进程监控、空闲策略、密钥授权与撤销、手动卸载。另测 GGUF 下载与对话、Studio 按需确认和外部提供商流程。22 个模型库与聊天协议用例、Vue 类型检查、Vite 临时目录构建、Go vet 和 git diff --check 通过。
 - 保留限制包括每次仅一个加载作业、外部接口只访问已驻留模型、独立 MLX 单进程单路文本、长预填充取消延迟和估算误差。若加载新模型前为释放资源已卸载旧模型，新模型随后启动失败时需要手动重新加载旧模型。
+
+
+## 引擎管理定向复验
+
+在 Apple Silicon 上使用临时工作区、合成权重和回环进程替身。浏览器用例另需已有的 Chromium 和 Playwright，设置 `BQ_NATIVE_CHROMIUM` 与 `BQ_NATIVE_PLAYWRIGHT` 指向可执行文件和模块。测试使用安装响应替身，实际的 Metal 性能和官方网络下载不在此范围。
+
+```sh
+D=$(mktemp -d)
+export BQ_SERVICE_UI="$D/dist" BQ_ENGINE_SHOTS="$D"
+(cd frontend && npm run check && node_modules/.bin/vite build --outDir "$BQ_SERVICE_UI")
+go test -race ./internal/native -run '^Test(EnginePreference.*|ReleaseRefresh|SplashPreflight|SplashDraftTransfers|SplashDraftDedupAndCancellation)$' -count=1
+go test -race . -run '^Test(EngineRoutes|EngineOwnerIsolation|EngineManagerBrowser)$' -count=1 -v
+```
