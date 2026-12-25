@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import {
   Search,
   Blocks,
@@ -16,7 +16,8 @@ import {
   Image,
   Wrench,
 } from 'lucide-vue-next'
-import { api, engine, navigate, pick, startStudio } from '../api'
+import { api, navigate, pick } from '../api'
+import { ensureModelStudio } from './models'
 import { humanError, modelKey, shortName } from './protocol'
 import type { Chat } from './useChat'
 import Dialog from './Dialog.vue'
@@ -25,6 +26,7 @@ const { chat } = defineProps<{ chat: Chat }>()
 const query = ref('')
 const provider = ref('')
 const refreshing = ref('')
+onBeforeUnmount(() => { refreshing.value = '' })
 const manual = ref(false)
 const variant = ref('')
 const modelId = ref('')
@@ -55,11 +57,13 @@ async function refreshRemote(id: string) {
   if (!p || refreshing.value) return
   refreshing.value = id
   try {
+    if (!(await ensureModelStudio('同步提供商模型', () => chat.panel === 'choose' && refreshing.value === id))) return
     const found = await api<{ id: string }[]>('/api/providers/models', {
       provider_id: id,
       provider_type: p.provider_type,
       api_type: p.api_type,
     })
+    if (refreshing.value !== id) return
     p.models = Array.from(new Set([...(p.models || []), ...found.map((m) => m.id)]))
   } catch (error) {
     chat.report(humanError(error))
@@ -102,17 +106,6 @@ function go(page: string, p?: Record<string, string>) {
     :width="620"
     @close="chat.close"
   >
-    <button
-      v-if="!engine?.config.remote && !engine?.pid && engine?.python"
-      class="secondary"
-      @click="
-        startStudio().then((ok) => {
-          if (ok) void chat.models.refresh()
-        })
-      "
-    >
-      启动 Studio 查看其他模型和提供商
-    </button>
     <div class="filters">
       <div class="query">
         <Search :size="16" />

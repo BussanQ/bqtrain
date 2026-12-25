@@ -17,6 +17,88 @@ const server = http.createServer((req, res) => {
   res.writeHead(200, { 'Content-Type': mime[path.extname(file)] || 'text/html' })
   fs.createReadStream(file).pipe(res)
 })
+// Isolate provider traffic. The test never contacts a provider or starts Python.
+async function verifyChooser(page) {
+  const provider = {
+    id: 'demo', display_name: 'Demo Provider', provider_type: 'openai', api_type: 'chat_completions',
+    models: ['demo-model'], is_enabled: true,
+  }
+  const providers = state.base + '/api/providers/'
+  const syncs = []
+  await page.route(providers, route => route.fulfill({ json: [provider] }))
+  await page.route(providers + 'models', route => {
+    syncs.push(route.request().postDataJSON().provider_id)
+    return route.fulfill({ json: [{ id: 'synced-model' }] })
+  })
+  const runs = []
+  const generate = state.base + '/api/inference/chat-runs'
+  await page.route(generate, route => {
+    runs.push(route.request().postDataJSON().requestPayload)
+    return route.fulfill({ json: { _deferred_error: { status_code: 400, detail: 'legacy streaming path' } } })
+  })
+  const completions = state.base + '/api/inference/chat/completions'
+  await page.route(completions, route => route.fulfill({
+    contentType: 'text/event-stream',
+    body: 'data: {"choices":[{"delta":{"content":"fixture-answer"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+  }))
+  await page.reload()
+  await page.locator('button.choose').waitFor()
+  await page.evaluate(async () => {
+    const app = window.go.main.App
+    const state = await app.State()
+    window.prompts = []
+    window.starts = 0
+    app.Confirm = async message => { window.prompts.push(message); return window.approve }
+    app.StartStudio = async () => {
+      window.starts++
+      if (window.fail) throw new Error('provider launch failed')
+      state.pid = 42
+      state.managedLogin = true
+    }
+  })
+  const choose = page.locator('button.choose')
+  const dialog = page.getByRole('dialog')
+  const sync = dialog.getByText('同步模型', { exact: true })
+  const send = page.getByLabel('发送', { exact: true })
+  const draft = page.getByLabel('消息内容', { exact: true })
+  await choose.click()
+  await dialog.getByText('连接服务', { exact: true }).waitFor()
+  await dialog.getByText('Demo.gguf', { exact: true }).first().waitFor()
+  assert.equal(await dialog.getByText(/启动 Studio/).count(), 0)
+  await dialog.getByLabel('筛选来源').selectOption('demo')
+  await dialog.getByPlaceholder('搜索模型或量化版本').fill('demo')
+  await dialog.getByLabel('刷新列表').click()
+  await dialog.locator('button.model[title="demo-model"]').waitFor()
+  assert.deepEqual(await page.evaluate(() => window.prompts), [])
+  await sync.click()
+  await page.waitForFunction(() => window.prompts.length === 1)
+  assert.match(await page.evaluate(() => window.prompts[0]), /同步提供商模型/)
+  assert.deepEqual(syncs, [])
+  await dialog.locator('button.model[title="demo-model"]').click()
+  await draft.fill('provider draft')
+  await send.click()
+  await page.waitForFunction(() => window.prompts.length === 2)
+  assert.match(await page.evaluate(() => window.prompts[1]), /外部模型/)
+  assert.equal(await page.evaluate(() => window.starts), 0)
+  await page.evaluate(() => { window.approve = window.fail = true })
+  await send.click()
+  await page.getByText('provider launch failed', { exact: true }).waitFor()
+  assert.equal(await draft.inputValue(), 'provider draft')
+  assert.deepEqual(runs, [])
+  await page.evaluate(() => { window.fail = false })
+  await send.click()
+  await page.getByText('fixture-answer', { exact: true }).waitFor()
+  await choose.click()
+  await sync.click()
+  await dialog.locator('button.model[title="synced-model"]').waitFor()
+  assert.deepEqual(syncs, ['demo'])
+  assert.equal(runs.length, 1)
+  assert.equal(runs[0].provider_id, 'demo')
+  assert.equal(runs[0].external_model, 'demo-model')
+  assert.equal(await page.evaluate(() => window.starts), 2)
+  assert.equal(await page.evaluate(() => window.prompts.length), 4)
+  for (const path of [providers, providers + 'models', generate, completions]) await page.unroute(path)
+}
 async function verify() {
   await new Promise((resolve, reject) => server.once('error', reject).listen(34115, '127.0.0.1', resolve))
   const browser = await chromium.launch({ executablePath: process.env.BQ_NATIVE_CHROMIUM || undefined })
@@ -163,8 +245,10 @@ async function verify() {
       assert.deepEqual(await calls(), ['启动 Studio？', '启动 Studio？', 'start', '启动 Studio？', 'start'])
       assert.equal(loads.length, 1)
       assert(loads[0].endsWith('/Demo-Checkpoint'))
+      await verifyChooser(page)
+      assert.equal(loads.length, 1)
       assert.deepEqual(errors, [])
-      console.log('Model library, GGUF settings, Studio prompt, draft on cancel and confirmed single load passed')
+      console.log('Chooser, provider sync and send, model library, GGUF settings, Studio prompt, draft on cancel and confirmed single load passed')
       return
     }
     if (process.argv[2] === 'snapshot') {

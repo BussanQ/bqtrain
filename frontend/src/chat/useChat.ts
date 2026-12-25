@@ -23,7 +23,7 @@ import {
 } from './protocol'
 import { emptyLane, pathID, recover, runTurn, saveMessage, stopJob, threadPath, type Lane } from './generation'
 import { readAttachment } from './attachments'
-import { useModels } from './models'
+import { ensureModelStudio, useModels } from './models'
 import {
   loadScene,
   nextSpeaker,
@@ -580,7 +580,13 @@ export function useChat() {
     if (speaker?.assistant?.contextMessages) config.contextMessages = speaker.assistant.contextMessages
     try {
       stopRequested = false
+      const page = route.key
       for (const l of targets) if (!(await checkExternal(l))) return
+      // Check once for both lanes, before creating threads or consuming the draft.
+      if (targets.some((l) => l.model?.provider)) {
+        const current = () => !destroyed && !stopRequested && route.key === page
+        if (!(await ensureModelStudio('向外部模型发送消息', current))) return
+      }
       const first = targets.find((l) => l.model && !l.model.provider && !models.loaded(l.model))
       if (first?.model) {
         const firstLocal = targets.find((l) => !l.model?.provider)

@@ -63,6 +63,39 @@ function localEntry(m: Entry, resident?: ResidentInfo): Model {
   }
 }
 
+// Browsing the local catalog never requires starting Python. Ask only for
+// explicit operations, and never continue a pending action in another session.
+export async function ensureModelStudio(
+  action: '加载此模型' | '同步提供商模型' | '向外部模型发送消息',
+  active: () => boolean,
+  onStarting?: () => void
+) {
+  const state = engine.value
+  if (!state || !active()) return false
+  if (studioConnected()) return true
+  if (state.config.remote || state.phase !== 'running' || state.ownerLocked) return false
+  if (studioStarting.value || state.studioStarting || state.studioStopping) {
+    notify('Studio 正在切换状态，请稍后重试。', 'info')
+    return false
+  }
+  const page = route.key
+  const current = () => active() && route.key === page && engine.value?.base === state.base
+  const reason = action + '需要 Python Studio。'
+  if (state.studioLogin || !state.python) {
+    const setup = state.studioLogin ? '登录或重设密码' : '选择或安装 Python 解释器'
+    if (await confirmAction(reason + '前往运行环境' + setup + '？', '配置 Studio') && current()) navigate('runtime')
+    return false
+  }
+  const approved = await confirmAction(
+    reason + '启动后将继续' + action + '，等待 Studio 的定时任务也可能开始。',
+    '启动 Studio？'
+  )
+  if (!approved || !current()) return false
+  onStarting?.()
+  if (!(await startStudio()) || !current()) return false
+  return studioConnected() && !!engine.value?.managedLogin
+}
+
 export function useModels() {
   const local = ref<Model[]>([])
   let expected: [string, string | null] | undefined
@@ -145,34 +178,19 @@ export function useModels() {
     const id = newID()
     loading.value = { id, model, fraction: 0, phase: '正在加载' }
     const job = loading.value
-    const base = engine.value?.base
     const page = route.key
-    const currentLoad = () => !job.stopping && route.key === page && engine.value?.base === base
+    const base = engine.value?.base
     async function prepareStudio() {
-      const state = engine.value
-      if (!state || state.config.remote || !currentLoad()) return false
-      if (studioStarting.value || state.studioStarting || state.studioStopping) {
-        notify('Studio 正在切换状态，请稍后重试。', 'info')
-        return false
-      }
       job.waiting = true
       job.phase = '等待确认'
-      if (state.studioLogin || !state.python) {
-        const action = state.studioLogin ? '登录或重设密码' : '选择或安装 Python 解释器'
-        const configure = await confirmAction('加载此模型需要 Python Studio。前往运行环境' + action + '？', '配置 Studio')
-        if (configure && currentLoad()) navigate('runtime')
-        return false
-      }
-      const approved = await confirmAction(
-        '加载此模型需要 Python Studio。启动后将继续加载，等待 Studio 的定时任务也可能开始。',
-        '启动 Studio？'
+      const ready = await ensureModelStudio(
+        '加载此模型',
+        () => !job.stopping && route.key === page && engine.value?.base === base,
+        () => { job.phase = '正在启动 Studio' }
       )
-      if (!approved || !currentLoad()) return false
-      job.phase = '正在启动 Studio'
-      if (!(await startStudio()) || !currentLoad() || !studioConnected() || !engine.value?.managedLogin) return false
       job.waiting = false
       job.phase = '正在加载'
-      return true
+      return ready
     }
     let timer: ReturnType<typeof setTimeout> | undefined
     async function progress() {
