@@ -1,4 +1,4 @@
-// Run only via TestServiceBrowser or TestTaskStudioBrowser. A pipe substitutes the desktop bridge;
+// Run only via the Go service browser fixtures. A pipe substitutes the desktop bridge;
 // only traffic to this test's disposable loopback gateway is allowed.
 const { chromium } = require(process.env.BQ_NATIVE_PLAYWRIGHT)
 const assert = require('node:assert/strict')
@@ -99,6 +99,118 @@ async function taskStudio(page, origin, requests, nav, button) {
   assert(!requests.some(p => p.endsWith('/run')))
   console.error('Task requirements, offline editor, login, remote, polling, explicit retry, retained draft and row startup passed')
 }
+async function nativeTaskEditor(page, origin, button) {
+  const form = page.locator('#schedule-edit')
+  const native = form.getByLabel(/使用本机工具/)
+  const grant = form.getByLabel(/明确允许此任务/)
+  const book = form.locator('select:has(option[value=""])').filter({ hasText: '请选择知识库' })
+  const local = form.getByLabel('Local connector')
+  const studio = form.getByLabel('Studio connector')
+  const edit = async name => {
+    await page.locator('.task').filter({ has: page.getByRole('heading', { name, exact: true }) }).locator('button[title="编辑"]').click()
+    await form.locator('summary').click()
+  }
+  const save = async () => {
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.request().method() === 'PATCH' && r.url().includes('/api/scheduled-tasks/')),
+      button('保存任务').click(),
+    ])
+    assert.equal(response.status(), 200)
+    await form.waitFor({ state: 'hidden' })
+    return [response.request().postDataJSON(), await response.json()]
+  }
+  assert.equal((await bridge('state')).pid, 0)
+  assert((await bridge('start')).managedLogin)
+  await page.goto(origin + '/?tasks-native-edit')
+  await edit('Switch off')
+  await form.getByText(/Local connector|Studio connector/).first().waitFor()
+  console.error('Editor before switch', await book.inputValue(), await local.count(), await studio.count())
+  await native.click()
+  const [patch, off] = await save()
+  console.error('Switch PATCH and persisted mode', patch.nativeTools, patch.knowledgeId, patch.authorizeTools, off.nativeTools, !!off.toolGrant)
+  assert.equal(patch.nativeTools, false)
+  assert.equal(patch.authorizeTools, false)
+  assert.equal(patch.knowledgeId, '')
+  assert.deepEqual(patch.tools, [])
+  assert.deepEqual(patch.mcpServerIds, [])
+  assert.equal(off.toolGrant, '')
+  await page.reload()
+  await edit('Switch off')
+  assert.equal(await book.count(), 0)
+  await studio.waitFor()
+  assert(!(await studio.isChecked()))
+  await button('取消').click()
+
+  // Hold a Studio response across a change of task and resource source.
+  let release, arrived, delivered
+  const hold = new Promise(resolve => { release = resolve })
+  const ready = new Promise(resolve => { arrived = resolve })
+  const finished = new Promise(resolve => { delivered = resolve })
+  await page.route((await bridge('state')).base + '/api/mcp/servers/', async route => {
+    const response = await route.fetch({ headers: { ...route.request().headers(), origin }, maxRedirects: 0 })
+    arrived()
+    await hold
+    await route.fulfill({ response }).catch(() => {})
+    delivered()
+  }, { times: 1 })
+  await edit('Studio task')
+  await ready
+  await button('取消').click()
+  await edit('Edit local')
+  await local.waitFor()
+  release()
+  await finished
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+  assert(await local.isChecked())
+  assert.equal(await studio.count(), 0)
+  assert.match(await book.inputValue(), /^bqk-/)
+  await form.locator('input[maxlength="120"]').fill('Renamed local')
+  await grant.check()
+  const [, renamed] = await save()
+  assert(renamed.toolGrant && !renamed.blockedReason)
+  await edit('Renamed local')
+  await local.waitFor()
+  await form.getByLabel('间隔小时数').fill('6')
+  await grant.check()
+  const [, timed] = await save()
+  assert.equal(timed.schedule.hours, 6)
+  assert(timed.toolGrant && timed.toolGrant !== renamed.toolGrant)
+  await page.reload()
+  await edit('Renamed local')
+  await local.waitFor()
+  assert.equal(await form.getByLabel('间隔小时数').inputValue(), '6')
+  assert.equal(await book.inputValue(), timed.knowledgeId)
+  assert(!(await grant.isChecked()))
+  const [, rev] = await save()
+  assert.equal(rev.toolGrant, '')
+  assert(rev.nativeTools && rev.blockedReason)
+  await edit('Removed source')
+  await local.waitFor()
+  assert(!(await grant.isChecked()))
+  const [, missing] = await save()
+  assert.equal(missing.toolGrant, '')
+  await edit('Studio task')
+  await studio.waitFor()
+  assert(await studio.isChecked())
+  assert.equal(await local.count(), 0)
+  const [studioPatch, studioTask] = await save()
+  assert(!('nativeTools' in studioPatch || 'authorizeTools' in studioPatch || 'knowledgeId' in studioPatch))
+  assert.deepEqual(studioTask.mcpServerIds, ['studio-only'])
+  await edit('MCP only')
+  await local.waitFor()
+  assert(await local.isChecked())
+  assert.equal(await book.count(), 0)
+  const refreshed = page.waitForResponse(r => r.url().endsWith('/api/scheduled-tasks/native-resources') && r.ok())
+  assert.equal((await bridge('stop')).pid, 0)
+  await refreshed
+  await local.waitFor()
+  assert(await local.isChecked())
+  assert.equal(await studio.count(), 0)
+  const [, revokedMCP] = await save()
+  assert(revokedMCP.nativeTools && revokedMCP.blockedReason && !revokedMCP.toolGrant)
+  assert.match(revokedMCP.mcpServerIds[0], /^bqm-/)
+  console.error('Verified native editor, rename, reschedule, reopen, revoke, disable, missing resources, delayed Studio response and Studio stop')
+}
 async function test() {
   const initial = await bridge('state')
   const browser = await chromium.launch({ executablePath: process.env.BQ_NATIVE_CHROMIUM })
@@ -168,6 +280,11 @@ async function test() {
   const nav = (title) => page.locator('.nav-btn[title="' + title + '"]').click()
   const button = (name) => page.getByRole('button', { name, exact: true })
   try {
+    if (process.argv[2] === 'task-native') {
+      await nativeTaskEditor(page, origin, button)
+      assert.deepEqual(errors, [])
+      return
+    }
     if (hints) {
       await taskStudio(page, origin, requests, nav, button)
       assert.deepEqual(errors, [])

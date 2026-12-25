@@ -15,6 +15,15 @@ import (
 )
 
 func (s *Service) scheduledAnswer(ctx context.Context, t, r M) (M, error) {
+	if usesAgent(t) {
+		if !s.cfg.Tools {
+			return nil, noAccess
+		}
+		if e := s.validTaskGrant(t); e != nil {
+			return nil, e
+		}
+		t["activeRunID"] = r["id"]
+	}
 	if strings.HasPrefix(str(t, "model"), "external::") {
 		id, model := externalTarget(str(t, "model"))
 		srv, e := s.externalServer(id, model)
@@ -29,8 +38,15 @@ func (s *Service) scheduledAnswer(ctx context.Context, t, r M) (M, error) {
 	s.mu.Unlock()
 	if (srv == nil || quant != "" && srv.q != quant) && id != "" && r["load"] == true {
 		// A timer must not implicitly fetch weights or replace an active chat.
-		weight, ok := s.find(id, quant)
-		if !ok || weight.partial {
+		ggufWeight, ok := s.find(id, quant)
+		var checkpoint *weight
+		if !ok {
+			v, found := s.checkpoint(id, quant)
+			if !found || v.partial || !v.nativeMLX("auto") {
+				return nil, errors.New("请先在模型库下载完整 GGUF 或 MLX 文本模型")
+			}
+			checkpoint = &v
+		} else if ggufWeight.partial {
 			return nil, errors.New("请先在模型库下载完整 GGUF")
 		}
 		req, _ := http.NewRequestWithContext(ctx, "POST", "/api/inference/load", nil)
@@ -42,7 +58,7 @@ func (s *Service) scheduledAnswer(ctx context.Context, t, r M) (M, error) {
 		if e := validateNumbers(opts); e != nil {
 			return nil, e
 		}
-		if _, e := s.load(req, id, quant, opts); e != nil {
+		if _, e := s.loadNative(req, id, quant, opts, checkpoint); e != nil {
 			return nil, e
 		}
 	}
@@ -51,13 +67,13 @@ func (s *Service) scheduledAnswer(ctx context.Context, t, r M) (M, error) {
 	key := "scheduled-" + str(r, "id")
 	s.mu.Lock()
 	srv = s.resident(id)
-	if srv == nil || quant != "" && quant != srv.q || s.loading != nil {
+	if srv == nil || quant != "" && quant != srv.q || s.active[key] != nil {
 		s.mu.Unlock()
-		return nil, errors.New("没有可用的本机模型，请先加载 GGUF 或为任务指定模型并允许加载")
+		return nil, errors.New("没有可用的本机模型，请先加载 GGUF、MLX 或为任务指定模型并允许加载")
 	}
 	s.active[key] = &generation{srv: srv, cancel: cancel}
 	s.mu.Unlock()
-	defer func() { s.mu.Lock(); delete(s.active, key); s.mu.Unlock() }()
+	defer s.releaseGeneration(key)
 	return s.taskCompletion(ctx, t, srv)
 }
 
@@ -66,23 +82,38 @@ func (s *Service) taskCompletion(ctx context.Context, t M, srv *server) (M, erro
 	if e != nil {
 		return nil, e
 	}
-	res, e := s.complete(ctx, srv, req)
-	if e != nil {
-		return nil, e
+	var message, body M
+	var cards []M
+	if usesAgent(t) {
+		for k, v := range taskToolRequest(t) {
+			req[k] = v
+		}
+		var usage M
+		message, usage, e = s.agentLoop(ctx, srv, req, t, func(chunk M) error { recordTool(&cards, chunk); return nil })
+		if e != nil {
+			return nil, e
+		}
+		body = M{"usage": usage}
+	} else {
+		res, e := s.complete(ctx, srv, req)
+		if e != nil {
+			return nil, e
+		}
+		defer res.Body.Close()
+		if res.StatusCode != 200 {
+			return nil, errors.New("本地推理失败 " + res.Status)
+		}
+
+		if e = json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&body); e != nil {
+			return nil, e
+		}
+		choices := list(body["choices"])
+		if len(choices) == 0 {
+			return nil, errors.New("模型没有返回回答")
+		}
+		message = obj(obj(choices[0])["message"])
+
 	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		return nil, errors.New("本地推理失败 " + res.Status)
-	}
-	var body M
-	if e = json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&body); e != nil {
-		return nil, e
-	}
-	choices := list(body["choices"])
-	if len(choices) == 0 {
-		return nil, errors.New("模型没有返回回答")
-	}
-	message := obj(obj(choices[0])["message"])
 	if str(message, "content") == "" {
 		return nil, errors.New("模型未返回文本")
 	}
@@ -91,7 +122,7 @@ func (s *Service) taskCompletion(ctx context.Context, t M, srv *server) (M, erro
 		model = str(t, "model")
 		kind = str(srv.external.config, "provider_type")
 	}
-	return M{"model": model, "providerType": kind, "quant": srv.q, "parent": parent, "text": message["content"], "reasoning": message["reasoning_content"], "usage": body["usage"]}, nil
+	return M{"cards": cards, "model": model, "providerType": kind, "quant": srv.q, "parent": parent, "text": message["content"], "reasoning": message["reasoning_content"], "usage": body["usage"]}, nil
 }
 
 var taskVariable = regexp.MustCompile(`{{\s*([a-zA-Z_$][a-zA-Z0-9_$.-]*)\s*}}`)
@@ -296,7 +327,7 @@ func saveScheduledChat(tx *sql.Tx, t, r, a M) (string, error) {
 	if e := putMessage(tx, M{"id": uid, "parentId": a["parent"], "threadId": tid, "role": "user", "content": []M{{"type": "text", "text": t["prompt"]}}, "metadata": M{"scheduledTask": source}, "createdAt": start}); e != nil {
 		return "", e
 	}
-	parts := []M{}
+	parts, _ := a["cards"].([]M)
 	if str(a, "reasoning") != "" {
 		parts = append(parts, M{"type": "reasoning", "text": a["reasoning"]})
 	}

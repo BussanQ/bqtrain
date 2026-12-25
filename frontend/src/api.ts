@@ -200,7 +200,7 @@ export async function request(
   const h = new Headers(headers)
   // Routing hint only for a ready, explicitly selected Studio service.
   if (studioConnected() && !engine.value?.config.remote &&
-      !['chat', 'models', 'monitor', 'runtime', 'more', 'tasks', 'settings'].includes(route.page) &&
+      !['chat', 'models', 'monitor', 'runtime', 'more', 'tasks', 'settings', 'knowledge', 'connectors'].includes(route.page) &&
       !path.startsWith('/api/scheduled-tasks')) {
     h.set('X-BQ-Studio', '1')
   }

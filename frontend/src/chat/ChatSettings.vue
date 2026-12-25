@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Check, Database, ListRestart, Plus, Trash2 } from 'lucide-vue-next'
-import { api, confirmAction, navigate, notify } from '../api'
+import { studioConnected, api, confirmAction, navigate, notify } from '../api'
 import { defaults, restoreSettings, threadSettings, type ChatSettings } from './protocol'
 import ChatSources from './ChatSources.vue'
 import type { Chat } from './useChat'
@@ -232,11 +232,11 @@ function go(page: string) {
         <section v-if="s.toolsEnabled" class="stack">
           <label class="row">
             <input v-model="s.webFetchToolsEnabled" type="checkbox" />
-            搜索和读取网页
+            {{ studioConnected() ? '搜索和读取网页' : '联网搜索（需在连接器设置 SearXNG）' }}
           </label>
           <label class="row">
             <input v-model="s.codeToolsEnabled" type="checkbox" />
-            Python、终端与文件编辑
+            Python、终端与文件编辑（需 Studio）
           </label>
           <label class="between">
             调用前确认
@@ -245,7 +245,7 @@ function go(page: string) {
               <option value="auto">高风险时询问</option>
             </select>
           </label>
-          <p class="hint">工具在运行环境中执行。可用工具和沙箱取决于服务端设置。</p>
+          <p class="hint">{{ studioConnected() ? '工具在运行环境中执行。可用工具和沙箱取决于服务端设置。' : '本机工具需支持函数调用的 GGUF 或兼容的外部模型。搜索和检索逐次询问。仅在选择高风险时询问且 MCP 工具已设为始终允许时跳过确认。' }}</p>
           <label class="row">
             <input v-model="s.mcpEnabledForChat" type="checkbox" />
             使用 MCP 连接器

@@ -45,7 +45,7 @@ const groups = computed(() => {
       models: chat.models.choices.filter(
         (m) =>
           (m.provider?.id || 'local') === group.key &&
-          [m.name, m.id, m.quant, m.provider?.display_name].join(' ').toLowerCase().includes(filter.value)
+          [m.name, m.id, m.quant, m.format, m.engine, m.provider?.display_name].join(' ').toLowerCase().includes(filter.value)
       ),
     }))
 })
@@ -153,8 +153,9 @@ function go(page: string, p?: Record<string, string>) {
           <span class="flags">
             <Image v-if="m.capabilities?.vision" :size="14" aria-label="可输入图像" />
             <Wrench v-if="m.capabilities?.tools" :size="14" aria-label="支持工具" />
+            <span v-if="m.format" class="badge" :title="m.engine">{{ m.format.toUpperCase() }}</span>
             <span v-if="m.quant" class="badge">{{ m.quant }}</span>
-            <span v-if="m.context">{{ Math.round(m.context / 1024) }}K</span>
+            <span v-if="m.context">{{ m.contextEstimated ? '约' : '' }}{{ m.context.toLocaleString() }}</span>
             <span v-if="m.loaded" class="loaded">已加载</span>
           </span>
           <Check v-if="selected && modelKey(selected) === modelKey(m)" :size="16" class="loaded" />

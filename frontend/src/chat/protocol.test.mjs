@@ -18,7 +18,7 @@ import { extraOptions, serializeSrt } from './media.ts'
 import { sourceRef, readTranscript } from './audio.ts'
 import { readPrompts, writePrompts } from './prompts.ts'
 import { readHistory, trainingHistory, withoutSystemMessages } from './history.ts'
-import { asContext, searchBody, separateSources } from './retrieval.ts'
+import { asContext, retrievalBudget, searchBody, separateSources } from './retrieval.ts'
 
 const message = (id, role = 'user', parentId = null, text = '问') => ({
   id,
@@ -483,4 +483,34 @@ test('群聊保留角色名和对话树，训练样本只包含可见发言', ()
   assert.equal(requestMessages(turns, defaults(), local)[1].content, 'Blue.')
   assert.equal(JSON.parse(trainingHistory([turns])).messages.length, 3)
   assert(!trainingHistory([turns], true).includes('Internal signal'))
+})
+
+test('本机审批事件重放后保持拒绝状态，MCP 历史向模型重放授权别名，来源和原始审批不外发', () => {
+  const answer = { ...message('answer', 'assistant'), content: [] }
+  const state = { seq: 0, status: 'running' }
+  const emit = (seq, payload) => acceptEvent(answer, state, raw({ type: 'chunk', seq, payload }), true)
+  const start = { type: 'tool_start', tool_name: '连接 / read', tool_call_id: 'id', approval_id: 'bqa-only',
+    awaiting_confirmation: true, arguments: { query: 'q' }, provenance: { function_name: 'mcp_alias' } }
+  emit(1, start)
+  emit(2, { type: 'tool_end', tool_call_id: 'id', provenance: { function_name: 'mcp_alias', approval_outcome: 'denied' }, result: '拒绝' })
+  emit(1, start)
+  assert.equal(answer.content[0].pending, false)
+  assert.equal(answer.content[0].isError, true)
+  const refs = [{ filename: '来源', text: '摘录', url: 'https://example.invalid/source', citationId: 1 }]
+  emit(3, { type: 'tool_end', tool_call_id: 'search', tool_name: 'web_search', result: '结果\n__RAG_SOURCES__:' + JSON.stringify(refs) })
+  assert.deepEqual(answer.content[1].sources, refs)
+  const replay = requestMessages([answer], { ...defaults(), toolsEnabled: true }, { id: 'tool-model' })
+  assert.equal(replay[0].tool_calls[0].function.name, 'mcp_alias')
+  assert.equal(replay[1].tool_call_id, 'id')
+  assert.equal(replay[3].content, '结果')
+  assert.doesNotMatch(JSON.stringify(replay), /bqa-only|__RAG_SOURCES__/)
+  const original = { ...answer, metadata: { generationRunId: 'r', bq: { citations: refs } } }
+  const saved = settleMessage(original, answer.content, state, { id: 'r', lastEventSeq: 3, status: 'completed' }, 'fixture')
+  assert.deepEqual(saved.metadata.bq.citations, refs)
+})
+
+test('检索预算限制注入量并预留聊天历史和回答空间', () => {
+  assert.equal(retrievalBudget(4096, 256, []), 1365)
+  assert.equal(retrievalBudget(100000, 0, []), 12000)
+  assert.throws(() => retrievalBudget(1024, 512, ['测试'.repeat(80)]), /上下文不足/)
 })

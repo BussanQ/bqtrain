@@ -27,6 +27,13 @@ import (
 )
 
 type server struct {
+	vision                                   bool
+	name                                     string
+	engine, format                           string
+	estimated                                int64
+	lastUsed                                 time.Time // protected by Service.mu
+	stopping                                 bool
+	contextEstimated                         bool
 	external                                 *connection
 	tools                                    bool
 	dependencies                             []string
@@ -81,20 +88,22 @@ func (srv *server) row() M {
 	return M{
 		"id":             srv.id,
 		"object":         "model",
-		"display_name":   filepath.Base(srv.file),
+		"display_name":   srv.displayName(),
 		"quant":          srv.q,
 		"loaded":         true,
 		"task":           "text-generation",
 		"context_length": srv.ctx,
-		"is_gguf":        true,
-		"pid":            srv.pid,
-		"capabilities":   M{"vision": srv.proj != "", "tools": srv.tools},
+		"is_gguf":        srv.engine != "mlx-lm",
+		"engine":         srv.engine, "model_format": srv.format, "context_estimated": srv.contextEstimated,
+		"estimated_bytes": srv.estimated,
+		"pid":             srv.pid,
+		"capabilities":    M{"vision": srv.vision, "tools": srv.tools},
 	}
 }
 
 func (s *Service) resident(id string) *server {
 	for _, srv := range s.models {
-		if srv.matches(id) || id == "" {
+		if !srv.stopping && (srv.matches(id) || id == "") {
 			return srv
 		}
 	}
@@ -106,13 +115,20 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		return s.chat(w, r, p, m, c)
 	}
 	if strings.HasPrefix(p, "picker/chat-template/") {
+		m["engine"] = r.URL.Query().Get("engine")
 		m["model_path"] = strings.TrimPrefix(p, "picker/chat-template/")
 		m["gguf_variant"] = r.URL.Query().Get("gguf_variant")
 		p = "picker/chat-template"
 	}
 	id, q := str(m, "model_path"), str(m, "gguf_variant")
 	switch p {
-	case "inference/tool-confirm":
+	case "inference/tool-confirm", "inference/tool-approval-status":
+		if strings.HasPrefix(str(m, "approval_id"), "bqa-") {
+			if r.Method != "POST" {
+				return nil, noAccess
+			}
+			return s.confirmTool(p, m)
+		}
 		// A desktop approval applies to one call. Never upgrade an approval
 		// into Studio's unrestricted session-wide full-access mode.
 		if m["permission_mode"] != nil || m["bypass_permissions"] == true {
@@ -133,11 +149,17 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		if p == "inference/models" {
 			for _, v := range s.inventory() {
 				name := filepath.Base(v.path)
+				if v.repo != "" && v.format != "gguf" {
+					name = v.repo
+				}
 				if v.label != "" {
 					name = v.label
 				}
-				if !included[v.path] && !v.partial && companion(v.path) == "" && (v.format == "gguf" || c == nil) {
-					rows = append(rows, M{"id": v.path, "display_name": name, "quant": v.q, "loaded": false, "task": "text-generation", "is_gguf": v.format == "gguf"})
+				if !included[v.path] && !v.partial && (v.format != "gguf" || companion(v.path) == "") && (v.format == "gguf" || v.format == "mlx" || c == nil) {
+					row := s.describe(v, M{"id": v.path, "display_name": name, "quant": v.q, "loaded": false, "task": "text-generation", "is_gguf": v.format == "gguf"})
+					if obj(row["capabilities"])["can_chat"] != false {
+						rows = append(rows, row)
+					}
 				}
 			}
 		}
@@ -158,6 +180,8 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			}
 			qs = append(qs, variant)
 			if i == 0 {
+				out["is_gguf"] = srv.engine != "mlx-lm"
+				out["engine"] = srv.engine
 				out["active_model"] = srv.id
 				out["model_identifier"] = srv.id
 				out["gguf_variant"] = variant
@@ -197,13 +221,16 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			return nil, errors.New("没有匹配的加载任务")
 		}
 		srv := s.resident(id)
+		if m["expected_pid"] != nil && (srv == nil || num(m, "expected_pid") != srv.pid) {
+			s.mu.Unlock()
+			return nil, errors.New("进程已变化，请刷新后重试")
+		}
 		if srv != nil {
-			srv.cancel()
-			for _, g := range s.active {
-				if g.srv == srv {
-					g.cancel()
-				}
+			if s.inUse(srv) > 0 {
+				s.mu.Unlock()
+				return nil, errors.New("模型正在处理对话或任务，请先停止")
 			}
+			srv.stop()
 		}
 		s.mu.Unlock()
 		if srv != nil {
@@ -220,18 +247,6 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		if id == "" || r.Method != "POST" && p != "picker/chat-template" {
 			return nil, errors.New("未指定模型")
 		}
-		isRepo := validRepo(id)
-		_, localGGUF := s.find(id, q)
-		if !localGGUF && !gguf(id) && (!isRepo || q == "" && !strings.Contains(strings.ToLower(id), "gguf") || strings.Contains(strings.ToLower(id), "mlx") && !strings.Contains(strings.ToLower(id), "gguf")) {
-			// Route only a deliberate non-GGUF selection to Studio. A missing
-			// path or a stale status/request identifier must not launch it.
-			if isRepo || m["is_lora"] == true || strings.HasSuffix(id, ".safetensors") {
-				r.Header.Set("X-BQ-Studio", "1")
-			} else if info, err := os.Stat(id); err == nil && info.IsDir() && filepath.IsAbs(id) {
-				r.Header.Set("X-BQ-Studio", "1")
-			}
-			return nil, pass
-		}
 		if m["use_saved_settings"] == true {
 			v, _ := s.override(id, q)
 			if v["kv_cache_dtype"] != nil {
@@ -242,6 +257,52 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		}
 		if err := validateNumbers(m); err != nil {
 			return nil, err
+		}
+		choice := str(m, "engine")
+		checkpoint, known := s.checkpoint(id, q)
+		if known && checkpoint.nativeMLX(choice) && m["is_lora"] != true {
+			if m["use_saved_settings"] == true {
+				m["n_parallel"] = 1
+			}
+			if p == "inference/load" {
+				return s.loadNative(r, id, q, m, &checkpoint)
+			}
+			info, _ := checkpoint.metadata()
+			if p == "picker/chat-template" {
+				return M{"chat_template": info["tokenizer.chat_template"]}, nil
+			}
+			if p == "inference/estimate-memory" {
+				return estimate(checkpoint, info, m), nil
+			}
+			if err := checkMLX(checkpoint, info, m); err != nil {
+				return nil, err
+			}
+			out := M{"valid": true, "engine": "mlx-lm", "context_length": window(info), "context_estimated": num(info, "context_length") == 0}
+			if _, err := probeMLX(r.Context(), s.mlxPython()); err != nil {
+				out["warning"] = err.Error()
+			}
+			return out, nil
+		}
+		if choice == "mlx-lm" || choice == "mlx" && gguf(id) {
+			return nil, errors.New("独立 mlx-lm 需要本地 MLX 文本模型或兼容的 Safetensors 目录")
+		}
+		isRepo := validRepo(id)
+		_, localGGUF := s.find(id, q)
+		if known && !localGGUF && choice == "llama.cpp" {
+			return nil, errors.New("llama.cpp 需要 GGUF 权重")
+		}
+		if !localGGUF && !gguf(id) && (known || !isRepo || q == "" && !strings.Contains(strings.ToLower(id), "gguf") || strings.Contains(strings.ToLower(id), "mlx") && !strings.Contains(strings.ToLower(id), "gguf")) {
+			// Route only a deliberate non-GGUF selection to Studio. A missing
+			// path or a stale status/request identifier must not launch it.
+			if isRepo || m["is_lora"] == true || strings.HasSuffix(id, ".safetensors") {
+				r.Header.Set("X-BQ-Studio", "1")
+			} else if info, err := os.Stat(id); err == nil && info.IsDir() && filepath.IsAbs(id) {
+				r.Header.Set("X-BQ-Studio", "1")
+			}
+			return nil, pass
+		}
+		if choice != "" && choice != "auto" && choice != "llama.cpp" && choice != "llama_cpp" && choice != "llama-server" {
+			return nil, errors.New("GGUF 需要 llama.cpp 引擎")
 		}
 		if p == "inference/load" {
 			return s.load(r, id, q, m)
@@ -257,7 +318,7 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			}
 			return nil, errors.New("未找到完整的 GGUF 文件")
 		}
-		info, e := readHeader(v.path)
+		info, e := readBaseGGUF(v.path)
 		if e != nil {
 			return nil, e
 		}
@@ -267,7 +328,7 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		if p == "inference/estimate-memory" {
 			return estimate(v, info, m), nil
 		}
-		return M{"valid": true, "is_gguf": true, "context_length": info["context_length"], "is_vision": sidecar(v.path, "mmproj") != ""}, nil
+		return M{"valid": true, "engine": "llama.cpp", "is_gguf": true, "context_length": window(info), "context_estimated": num(info, "context_length") == 0, "is_vision": m["disable_vision"] != true && visionProjector(sidecar(v.path, "mmproj"))}, nil
 	}
 	return nil, pass
 }
@@ -290,6 +351,9 @@ func (s *Service) variantsForRepo(r *http.Request, id, q string) (int64, error) 
 }
 
 func (s *Service) load(r *http.Request, id, q string, m M) (any, error) {
+	return s.loadNative(r, id, q, m, nil)
+}
+func (s *Service) loadNative(r *http.Request, id, q string, m M, checkpoint *weight) (any, error) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 	stop := context.AfterFunc(r.Context(), cancel)
@@ -303,7 +367,7 @@ func (s *Service) load(r *http.Request, id, q string, m M) (any, error) {
 		s.mu.Unlock()
 		return nil, errors.New("当前模型已变更，请刷新后重试")
 	}
-	if current := s.resident(id); current != nil && (q == "" || current.q == q) && m["force_reload"] != true {
+	if current := s.resident(id); current != nil && (checkpoint != nil) == (current.engine == "mlx-lm") && (q == "" || current.q == q) && m["force_reload"] != true {
 		out := current.row()
 		out["status"] = "already_loaded"
 		s.mu.Unlock()
@@ -313,6 +377,20 @@ func (s *Service) load(r *http.Request, id, q string, m M) (any, error) {
 	s.loading = job
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); s.loading = nil; s.mu.Unlock() }()
+	if checkpoint != nil {
+		v := *checkpoint
+		info, _ := v.metadata()
+		if err := checkMLX(v, info, m); err != nil {
+			return nil, err
+		}
+		py := s.mlxPython()
+		if _, err := probeMLX(ctx, py); err != nil {
+			return nil, err
+		}
+		srv := newResident(id, q, v, info, m)
+		srv.engine = "mlx-lm"
+		return s.activate(ctx, job, srv, py, []string{str(m, "chat_template_override")}, v, m)
+	}
 	dir, _ := s.engineDir()
 	if dir == "" {
 		return nil, errors.New("请先在运行环境安装或指定 llama-server")
@@ -373,17 +451,18 @@ func (s *Service) load(r *http.Request, id, q string, m M) (any, error) {
 	if !found || v.partial {
 		return nil, errors.New("模型不存在或分片不完整")
 	}
-	info, e := readHeader(v.path)
+	info, e := readBaseGGUF(v.path)
 	if e != nil {
 		return nil, e
 	}
-	srv := &server{tools: s.cfg.Tools, id: id, q: q, file: v.path, ctx: num(m, "max_seq_length"), done: make(chan struct{}), key: randomID(), alias: "bq-" + randomID()}
-	if srv.ctx == 0 {
-		srv.ctx = num(info, "context_length")
+	srv := newResident(id, q, v, info, m)
+	srv.engine = "llama.cpp"
+	template := str(m, "chat_template_override")
+	if template == "" {
+		template = str(info, "tokenizer.chat_template")
 	}
-	if m["disable_vision"] != true {
-		srv.proj = sidecar(v.path, "mmproj")
-	}
+	srv.tools = s.cfg.Tools && templateTools(template) && !slices.Contains(list(m["llama_extra_args"]), any("--no-jinja"))
+	srv.vision = visionProjector(srv.proj)
 	if precision := str(m, "engram_precision"); precision != "" {
 		srv.ple = engramPath(v.path, precision)
 		if srv.ple == "" {
@@ -394,22 +473,51 @@ func (s *Service) load(r *http.Request, id, q string, m M) (any, error) {
 	if e != nil {
 		return nil, e
 	}
+	return s.activate(ctx, job, srv, dir, args, v, m)
+}
+func newResident(id, q string, v weight, info, m M) *server {
+	srv := &server{id: id, q: q, file: v.path, format: v.format, dependencies: v.parts, ctx: num(m, "max_seq_length"), done: make(chan struct{}), key: randomID(), alias: "bq-" + randomID()}
+	if srv.ctx == 0 {
+		srv.ctx = window(info)
+		srv.contextEstimated = num(info, "context_length") != srv.ctx
+	}
+	if v.repo != "" && v.format != "gguf" {
+		srv.name = v.repo
+	}
+	if v.format == "gguf" {
+		if m["disable_vision"] != true {
+			srv.proj = sidecar(v.path, "mmproj")
+		}
+	}
+	srv.estimated = int64(num(estimate(v, info, m), "total_bytes"))
+	return srv
+}
+func (s *Service) activate(ctx context.Context, job *loading, srv *server, dir string, args []string, v weight, m M) (any, error) {
 	mode := s.get("multi_model_mode", "off")
 	keep := m["alongside"] == true || mode == "always"
-	if mode == "fit" && !keep {
-		if vm, e := mem.VirtualMemory(); e == nil {
-			keep = vm.Available > uint64(v.size)+2<<30
-		}
+	vm, vmErr := mem.VirtualMemory()
+	if srv.estimated <= 0 || vmErr == nil && uint64(srv.estimated) > vm.Total {
+		return nil, errors.New("模型预计内存超过物理内存，请缩短上下文或选择更小模型")
+	}
+	if mode == "fit" && !keep && vmErr == nil {
+		keep = vm.Available > uint64(srv.estimated)+(2<<30)
 	}
 	s.mu.Lock()
 	var evict []*server
+	total := srv.estimated
 	for _, old := range s.models {
-		if !keep || old.matches(id) || old.file == srv.file {
+		if !keep || old.matches(srv.id) || old.file == srv.file {
 			evict = append(evict, old)
+		} else {
+			total += old.estimated
 		}
 	}
+	if vmErr == nil && total > srv.estimated && (uint64(total) > vm.Total || uint64(srv.estimated) > vm.Available) {
+		s.mu.Unlock()
+		return nil, errors.New("并存内存不足，请先卸载其他模型或缩短上下文")
+	}
 	for _, g := range s.active {
-		if slices.Contains(evict, g.srv) || m["require_idle"] == true {
+		if slices.Contains(evict, g.srv) || m["require_idle"] == true && !keep {
 			s.mu.Unlock()
 			return nil, errors.New("有正在生成的对话，请先停止")
 		}
@@ -420,13 +528,13 @@ func (s *Service) load(r *http.Request, id, q string, m M) (any, error) {
 	}
 	job.progress = M{"phase": "loading_weights", "fraction": 0.2, "file": v.path, "bytes_total": v.size}
 	for _, old := range evict {
-		old.cancel()
+		old.stop()
 	}
 	s.mu.Unlock()
 	for _, old := range evict {
 		<-old.done
 	}
-	if e = s.spawn(ctx, dir, srv, args); e != nil {
+	if e := s.spawn(ctx, dir, srv, args); e != nil {
 		return nil, e
 	}
 	out := srv.row()
@@ -677,15 +785,21 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 		bin += ".exe"
 	}
 	cmd := exec.CommandContext(lifetime, join(dir, bin), append(args, "--host", "127.0.0.1", "--port", strconv.Itoa(port))...)
-	cmd.Dir = dir
-	for _, v := range os.Environ() {
-		key, _, _ := strings.Cut(v, "=")
-		if !strings.HasPrefix(key, "LLAMA_") && !strings.HasPrefix(key, "HF_") && !strings.HasPrefix(key, "HUGGINGFACE_") &&
-			!strings.HasSuffix(key, "_API_KEY") && !strings.HasSuffix(key, "_TOKEN") && !strings.HasSuffix(key, "_SECRET") {
-			cmd.Env = append(cmd.Env, v)
+	if srv.engine == "mlx-lm" {
+		cmd = exec.CommandContext(lifetime, dir, "-IB", "-c", mlxWorker, srv.file, srv.alias, strconv.Itoa(srv.ctx), strconv.Itoa(port))
+		cmd.Stdin = strings.NewReader(args[0])
+		cmd.Env = append(mlxEnv(), "BQ_MLX_KEY="+srv.key)
+	} else {
+		cmd.Dir = dir
+		for _, v := range os.Environ() {
+			key, _, _ := strings.Cut(v, "=")
+			if !strings.HasPrefix(key, "LLAMA_") && !strings.HasPrefix(key, "HF_") && !strings.HasPrefix(key, "HUGGINGFACE_") &&
+				!strings.HasSuffix(key, "_API_KEY") && !strings.HasSuffix(key, "_TOKEN") && !strings.HasSuffix(key, "_SECRET") {
+				cmd.Env = append(cmd.Env, v)
+			}
 		}
+		cmd.Env = append(cmd.Env, "LLAMA_API_KEY="+srv.key)
 	}
-	cmd.Env = append(cmd.Env, "LLAMA_API_KEY="+srv.key)
 	tail := &logTail{}
 	cmd.Stdout = tail
 	cmd.Stderr = tail
@@ -707,7 +821,7 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 		close(srv.done)
 		s.mu.Unlock()
 		if unexpected {
-			s.log(fmt.Sprintf("llama-server 异常退出 %v %s", err, tail.last))
+			s.log(fmt.Sprintf("%s 异常退出 %v %s", srv.engine, err, tail.last))
 		}
 	}()
 	ready, stop := context.WithTimeout(ctx, 8*time.Minute)
@@ -721,7 +835,7 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 			<-srv.done
 			return ready.Err()
 		case <-srv.done:
-			return fmt.Errorf("llama-server 启动失败 %s", tail.last)
+			return fmt.Errorf("%s 启动失败 %s", srv.engine, tail.last)
 		case <-ticker.C:
 			probe, done := context.WithTimeout(ready, time.Second)
 			healthy := false
@@ -737,10 +851,26 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 					healthy = res.StatusCode == 200 && bytes.Contains(b, []byte(srv.alias))
 				}
 			}
+			if healthy && srv.engine == "llama.cpp" {
+				if res, e := srv.do(probe, "/props", nil); e == nil {
+					var props M
+					if json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(&props) == nil {
+						if n := num(obj(props["default_generation_settings"]), "n_ctx"); n > 0 {
+							srv.ctx = n
+							srv.contextEstimated = false
+						}
+						if vis, ok := obj(props["modalities"])["vision"].(bool); ok {
+							srv.vision = vis
+						}
+					}
+					res.Body.Close()
+				}
+			}
 			done()
 			if healthy {
 				s.mu.Lock()
 				if lifetime.Err() == nil && ready.Err() == nil {
+					srv.lastUsed = time.Now()
 					s.models = append([]*server{srv}, s.models...)
 					s.mu.Unlock()
 					return nil

@@ -182,6 +182,7 @@ export function settleMessage(original: Message, parts: Part[], state: Cursor, r
       generationSeq: state.seq,
       generationSettled: true,
       bq: {
+        ...original.metadata?.bq,
         model,
         tokens: state.tokens,
         input: state.input,

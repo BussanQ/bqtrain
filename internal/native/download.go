@@ -208,7 +208,7 @@ func (s *Service) variants(r *http.Request, online *manifest) (any, error) {
 			if w.format != "gguf" || companion(w.path) != "" || !(w.path == id || w.repo == id || w.cache == id || snapshotRoot(w.path) == id || filepath.Dir(w.path) == id) {
 				continue
 			}
-			vision = vision || sidecar(w.path, "mmproj") != ""
+			vision = vision || visionProjector(sidecar(w.path, "mmproj"))
 			localPath = w.path
 			rows = append(rows, M{"quant": w.q, "size_bytes": w.size, "filename": filepath.Base(w.path), "downloaded": !w.partial, "partial": w.partial, "cache_path": w.cache})
 		}
@@ -220,7 +220,7 @@ func (s *Service) variants(r *http.Request, online *manifest) (any, error) {
 		if len(rows) == 0 && !gguf(id) {
 			for _, v := range s.inventory() {
 				if v.format == "mlx" && (v.repo == id || v.path == id || v.cache == id) && v.q != "" {
-					rows = append(rows, M{"quant": v.q, "size_bytes": v.size, "filename": v.q + "/", "downloaded": true, "cache_path": v.cache})
+					rows = append(rows, M{"quant": v.q, "size_bytes": v.size, "filename": v.q + "/", "downloaded": !v.partial, "partial": v.partial, "cache_path": v.cache})
 				}
 			}
 			return M{"variant_format": "mlx", "variants": rows}, nil

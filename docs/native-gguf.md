@@ -1,5 +1,7 @@
 # 本地 GGUF 契约与验证
 
+> V0.4 的本机 MCP、搜索、文档检索与任务授权见[本机工具说明](native-tools.md)。下文中需 Studio 的工具流程描述原有桥接路径。
+
 改造前基线为 main 的 efdb003989ecca64690d1fca03518b5c73a38e5f，git status 干净。开发机为 macOS arm64，已有 Go 1.26、Node、Studio 虚拟环境、共享 Unsloth llama.cpp b13559 和 PATH 上的 llama-server。大模型与共享目录仅盘点。隔离样本使用 scripts/smoke_gguf.py 生成随机四层 Llama。
 
 | 入口 | 基线调用和返回 | 必须保留的行为 |

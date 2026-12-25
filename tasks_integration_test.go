@@ -354,11 +354,15 @@ func TestTaskStudioBrowser(t *testing.T) {
 
 func serviceBrowser(t *testing.T, a, remote *App) {
 	t.Helper()
-	base := a.State().Base
 	mode := "services"
 	if remote != nil {
 		mode = "task-studio"
 	}
+	serviceBrowserMode(t, a, remote, mode)
+}
+func serviceBrowserMode(t *testing.T, a, remote *App, mode string) {
+	t.Helper()
+	base := a.State().Base
 	ctx, cancel := context.WithTimeout(t.Context(), 75*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "node", "scripts/smoke_services.cjs", mode)
@@ -409,5 +413,90 @@ func serviceBrowser(t *testing.T, a, remote *App) {
 	t.Log(log)
 	if e != nil {
 		t.Fatal(e)
+	}
+}
+
+func TestNativeTaskEditBrowser(t *testing.T) {
+	if os.Getenv("BQ_SERVICE_UI") == "" || os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
+		t.Skip("requires isolated UI build and Playwright")
+	}
+	root := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/auth/login":
+			fmt.Fprint(w, `{"access_token":"fixture","refresh_token":"fixture"}`)
+		case "/api/chat/projects":
+			fmt.Fprint(w, `{"projects":[]}`)
+		case "/api/mcp/servers/":
+			fmt.Fprint(w, `[{"id":"studio-only","display_name":"Studio connector","is_enabled":true}]`)
+		case "/api/rag/knowledge-bases":
+			fmt.Fprint(w, `{"knowledgeBases":[{"id":"studio-book","name":"Studio book"}]}`)
+		case "/mcp":
+			var m data
+			json.NewDecoder(r.Body).Decode(&m)
+			result := data{"protocolVersion": "2025-03-26"}
+			switch m["method"] {
+			case "tools/list":
+				result = data{"tools": []data{{"name": "read", "inputSchema": data{"type": "object"}}}}
+			case "tools/call":
+				t.Error("unexpected invocation")
+			}
+			json.NewEncoder(w).Encode(data{"id": m["id"], "jsonrpc": "2.0", "result": result})
+		default:
+			if r.Method != "GET" {
+				t.Errorf("unexpected Studio mutation %s", r.URL.Path)
+			}
+			fmt.Fprint(w, `{}`)
+		}
+	}))
+	defer mock.Close()
+	launcher := filepath.Join(root, "fixture")
+	if e := os.WriteFile(launcher, []byte("#!/bin/sh\necho BQTRAIN_PORT="+strings.TrimPrefix(mock.URL, "http://127.0.0.1:")+"\nexec /bin/sleep 90\n"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	a := localApp(t, root, studio.Config{Python: launcher, Tools: true, StudioInference: true})
+	const mcp = "/api/mcp/servers/"
+	const kb = "/api/rag/knowledge-bases"
+	id := parse(t, call(t, a, mcp, "POST", data{"url": mock.URL + "/mcp", "display_name": "Local connector", "is_enabled": true}))["id"].(string)
+	call(t, a, mcp+id+"/refresh", "POST", data{})
+	call(t, a, mcp+id, "PUT", data{"tool_permissions": data{"read": "allow"}})
+	book := parse(t, call(t, a, kb, "POST", data{"name": "Local book"}))["id"].(string)
+	missing := parse(t, call(t, a, kb, "POST", data{"name": "Removed book"}))["id"].(string)
+	task := func(name, book string, withMCP bool) string {
+		m := data{"title": name, "prompt": "fixture", "enabled": false, "notify": "none", "schedule": data{"kind": "hourly", "hours": 3}, "timezone": "UTC", "model": "fixture.gguf", "nativeTools": true, "authorizeTools": true}
+		if book != "" {
+			m["knowledgeId"] = book
+			m["tools"] = []string{"search_knowledge_base"}
+		}
+		if withMCP {
+			m["mcpServerIds"] = []string{id}
+		}
+		saved := taskPost(t, a, "", m, 201)
+		if saved["blockedReason"] != nil || saved["toolGrant"] == "" {
+			t.Fatal(saved)
+		}
+		return saved["id"].(string)
+	}
+	off := task("Switch off", book, true)
+	edit := task("Edit local", book, true)
+	connector := task("MCP only", "", true)
+	revoked := task("Removed source", missing, false)
+	call(t, a, kb+"/"+missing, "DELETE", nil)
+	taskPost(t, a, "", data{"title": "Studio task", "prompt": "fixture", "enabled": false, "notify": "none", "schedule": data{"kind": "hourly", "hours": 3}, "timezone": "UTC", "mcpServerIds": []string{"studio-only"}}, 201)
+	serviceBrowserMode(t, a, nil, "task-native")
+	for _, tid := range []string{off, edit, revoked, connector} {
+		saved := parse(t, call(t, a, "/api/scheduled-tasks/"+tid, "GET", nil))
+		if saved["toolGrant"] != "" || saved["lastRun"] != nil || saved["enabled"] != false {
+			t.Fatal(saved)
+		}
+		if tid == off {
+			if saved["nativeTools"] != false || saved["knowledgeId"] != "" || saved["requiresStudio"] != false || len(saved["mcpServerIds"].([]any)) != 0 || len(saved["tools"].([]any)) != 0 {
+				t.Fatal(saved)
+			}
+		} else if saved["nativeTools"] != true || saved["blockedReason"] == nil {
+			t.Fatal(saved)
+		}
 	}
 }

@@ -1,5 +1,7 @@
 # 对话、提示词、助手、角色与多媒体
 
+> V0.4 的本机 MCP、搜索、文档检索与任务授权见[本机工具说明](native-tools.md)。下文中需 Studio 的工具流程描述原有桥接路径。
+
 五个页面的入口在 `frontend/src/chat/`，分别为 `Chat.vue`、`Prompts.vue`、`Assistants.vue`、`Characters.vue` 和 `Media.vue`。界面、对话树、事件处理与导入器由 Vue 和 TypeScript 实现。本机属主通过 Go 网关管理普通对话、历史与模型连接。高级功能和远程工作区继续使用 Studio。
 
 ## 在桌面应用中使用

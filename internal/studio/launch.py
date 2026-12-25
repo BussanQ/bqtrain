@@ -7,7 +7,7 @@ import threading
 from pathlib import Path
 
 
-def install_task_worker(reservation):
+def install_task_worker(reservation, tools_enabled=True):
     """Only the owner database is scheduled by the desktop.
 
     Keep Studio's original per-account executor, cancellation, permission
@@ -19,10 +19,31 @@ def install_task_worker(reservation):
 
     original = db.poll
 
+    def studio_task(task):
+        # Mirror Go usesAgent. A native grant is never a Studio permission,
+        # even when it was valid before the edit.
+        if (task is None or task["owner_subject"] != "unsloth"
+                or task["bq_native_tools"] != 0 or task["bq_knowledge_id"]
+                or task["bq_tool_grant"]):
+            return False
+        try:
+            tools = json.loads(task["tools_json"])
+            servers = json.loads(task["mcp_server_ids_json"])
+        except (TypeError, ValueError):
+            return False
+        if not isinstance(tools, list) or not isinstance(servers, list):
+            return False
+        if "search_knowledge_base" in tools or any(
+                not isinstance(key, str) or key.startswith("bqm-") for key in servers):
+            return False
+        return tools_enabled or not (tools or servers or task["skills_json"] or task["web_search"])
+
     def poll(now, stale_before, worker_id, next_run_after):
         if not is_owner_context():
             return original(now, stale_before, worker_id, next_run_after)
         with db._connect() as conn:
+            # Avoid the writer lock on an idle poll. This hint confers no
+            # authority: re-read the same occurrence after acquiring it.
             pending = "status='running' AND worker_id=?"
             row = conn.execute(
                 f"SELECT id FROM scheduled_task_runs WHERE {pending} LIMIT 1", (reservation,)
@@ -30,26 +51,63 @@ def install_task_worker(reservation):
             if row is None:
                 return None, now + 1000
             conn.execute("BEGIN IMMEDIATE")
+            key = (row["id"], reservation)
+            run = conn.execute(
+                f"SELECT * FROM scheduled_task_runs WHERE id=? AND {pending}", key
+            ).fetchone()
+            if run is None:
+                conn.rollback()
+                return None, now + 1000
+
+            # Go installs the pending record in the claim transaction.
+            # Any intervening task write consumes it, including a change
+            # back to the same configuration with an identical timestamp.
+            task = conn.execute(
+                "SELECT t.* FROM scheduled_tasks t JOIN bq_studio_pending p ON p.task_id=t.id"
+                " WHERE p.run_id=? AND p.reservation=? AND t.id=? AND p.task_updated_at=t.updated_at"
+                " AND p.allow_model_load=?",
+                (*key, run["task_id"], run["allow_model_load"]),
+            ).fetchone()
+            if (not studio_task(task) or run["heartbeat_at"] is None
+                    or run["heartbeat_at"] < stale_before):
+                conn.execute(
+                    "UPDATE scheduled_task_runs SET status='failed',finished_at=?,error_code='task_changed',"
+                    f" error='Studio 预留已失效，请检查任务配置与权限' WHERE id=? AND {pending}",
+                    (now, *key),
+                )
+                conn.commit()
+                return None, now + 1000
+
+            # Materialize the authorized snapshot inside the same transaction
+            # as the worker change. A later edit cannot alter this execution.
             changed = conn.execute(
                 f"UPDATE scheduled_task_runs SET worker_id=?, heartbeat_at=? WHERE id=? AND {pending}",
-                (worker_id, now, row["id"], reservation),
+                (worker_id, now, *key),
             )
             if changed.rowcount != 1:
+                conn.rollback()
                 return None, now + 1000
-            # Studio uses its own worker id for heartbeats and settlement.
-            # Persist both identities atomically with the ownership change.
-            conn.execute(
-                "INSERT OR REPLACE INTO bq_studio_handoffs(run_id,reservation,worker_id)"
-                " VALUES(?,?,?)",
-                (row["id"], reservation, worker_id),
-            )
             run = conn.execute(
                 "SELECT * FROM scheduled_task_runs WHERE id=?", (row["id"],)
             ).fetchone()
-            task = conn.execute(
-                "SELECT * FROM scheduled_tasks WHERE id=?", (run["task_id"],)
-            ).fetchone()
-            return (db._task_from_row(task), db._run_from_row(run)), now
+            try:
+                claimed = db._task_from_row(task), db._run_from_row(run)
+            except Exception:
+                # Do not retry an unreadable row on every poll or expose
+                # details from the task in an error message.
+                conn.execute(
+                    "UPDATE scheduled_task_runs SET worker_id=?,status='failed',finished_at=?,"
+                    " error_code='handoff_failed',error='Studio 无法读取本次任务' WHERE id=?",
+                    (reservation, now, row["id"]),
+                )
+                conn.commit()
+                return None, now + 1000
+            conn.execute(
+                "INSERT INTO bq_studio_handoffs(run_id,reservation,worker_id) VALUES(?,?,?)",
+                (*key, worker_id),
+            )
+            conn.commit()
+            return claimed, now
 
     db.poll = poll
 
@@ -65,7 +123,7 @@ def start():
     from utils.paths import studio_root
     if studio_root().resolve() != Path(os.environ["UNSLOTH_STUDIO_HOME"]).resolve():
         raise RuntimeError("Unexpected Studio workspace")
-    install_task_worker(cfg["task_worker"])
+    install_task_worker(cfg["task_worker"], cfg["tools"])
     parent = cfg["parent"]
     stopped = threading.Event()
 

@@ -411,6 +411,8 @@ onActivated(() => {
             <button class="title" @click="showLocal(row)" :title="row.path">{{ row.display_name }}</button>
             <div class="meta">
               <span class="pill">{{ row.model_format.toUpperCase() }}</span>
+              <span v-if="row.engine">{{ row.engine }}</span>
+              <span v-if="row.context_length">上下文 {{ row.context_estimated ? '约' : '' }}{{ row.context_length.toLocaleString() }}</span>
               <span v-if="systemRows.has(localKey(row))" class="pill">系统模型</span>
               <span v-if="row.partial" class="pill pending">
                 {{ row.companion_prefetch ? '依赖文件' : '部分下载' }}

@@ -102,7 +102,7 @@ func main() {
 		}},
 		Mac: &mac.Options{TitleBar: mac.TitleBarHiddenInset(), OnUrlOpen: a.deepLink, DisableEscapeExitsFullscreen: true,
 			Preferences: &mac.Preferences{TextInteractionEnabled: mac.Enabled, TabFocusesLinks: mac.Enabled, FullscreenEnabled: mac.Enabled},
-			About:       &mac.AboutInfo{Title: "BQTrain", Message: "本地模型训练与推理工作台 · 0.2.0\nGo · Wails · TypeScript · Vue 3\n使用独立安装的 Unsloth Studio 运行时"}},
+			About:       &mac.AboutInfo{Title: "BQTrain", Message: "本地模型训练与推理工作台 · 0.4.0\nGo · Wails · TypeScript · Vue 3\n使用独立安装的 Unsloth Studio 运行时"}},
 	})
 	if err != nil {
 		log.Fatal(err)

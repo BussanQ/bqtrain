@@ -17,6 +17,9 @@ interface Entry {
   id: string
   display_name?: string
   loaded?: boolean
+  model_format?: string
+  engine?: string
+  context_estimated?: boolean
   is_gguf?: boolean
   quant?: string
   task?: string
@@ -53,6 +56,10 @@ function localEntry(m: Entry, resident?: ResidentInfo): Model {
     name: m.display_name || shortName(id),
     loaded: !!m.loaded,
     isGGUF: m.is_gguf,
+    engine: m.engine,
+    format: m.model_format,
+    isLora: m.model_format === 'adapter',
+    contextEstimated: m.context_estimated,
     quant: m.quant,
     capabilities: {
       ...m.capabilities,
@@ -219,7 +226,7 @@ export function useModels() {
     }
     try {
       const offline = !engine.value?.config.remote && !studioConnected()
-      const needsStudio = model.isGGUF === false
+      const needsStudio = model.isGGUF === false && model.engine !== 'mlx-lm'
       if (offline && needsStudio && !(await prepareStudio())) return false
       let result
       try {

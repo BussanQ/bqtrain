@@ -273,7 +273,7 @@ func TestCrashRecovery(t *testing.T) {
 			"threadId":  "t",
 			"id":        id,
 			"role":      "assistant",
-			"content":   []M{{"type": "text", "text": "partial"}},
+			"content":   []M{{"type": "text", "text": "partial"}, {"type": "tool-call", "pending": true, "args": M{"pending": true}}},
 			"metadata":  M{"bqNativePending": id == "local", "generationSettled": false},
 			"createdAt": 2,
 		}); err != nil {
@@ -287,6 +287,10 @@ func TestCrashRecovery(t *testing.T) {
 		msg, err := one(s.db, messages+" AND id=?", "t", id)
 		if err != nil {
 			t.Fatal(err)
+		}
+		card := obj(list(msg["content"])[1])
+		if card["pending"] != (id == "studio") || obj(card["args"])["pending"] != true {
+			t.Fatal(msg)
 		}
 		if obj(msg["metadata"])["generationSettled"] != (id == "local") || !strings.Contains(encode(msg), "partial") {
 			t.Fatal(msg)

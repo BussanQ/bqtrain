@@ -362,15 +362,15 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M, c *
 			}
 			if key == "companions" {
 				if part != "" && v.cache != "" && !hasMain(weights, v.cache) {
-					rows = append(rows, v.row(active))
+					rows = append(rows, s.describe(v, v.row(active)))
 				}
 				continue
 			}
-			if part != "" && v.format == "gguf" || c != nil && v.format != "gguf" && key == "models" {
+			if part != "" && v.format == "gguf" || c != nil && v.format != "gguf" && v.format != "mlx" && key == "models" {
 				continue
 			}
 			if p == "hub/local" && v.cache == "" && v.source != "unsloth" || p == "hub/unsloth-models" && v.source == "unsloth" || key == "cached" && v.cache != "" && (p == "hub/cached-gguf") == (v.format == "gguf") {
-				rows = append(rows, v.row(active))
+				rows = append(rows, s.describe(v, v.row(active)))
 			}
 		}
 		if key == "models" {
@@ -428,6 +428,17 @@ func (s *Service) manageFiles(p, method string, m M) (any, error) {
 			return nil, errors.New("请在 Ollama 中管理共享权重")
 		}
 		if v.format != "gguf" {
+			s.mu.Lock()
+			blocked := s.loading != nil
+			for _, srv := range s.models {
+				if srv.uses(v.path) || cache != "" && strings.HasPrefix(srv.file, cache+string(filepath.Separator)) {
+					blocked = true
+				}
+			}
+			s.mu.Unlock()
+			if blocked && !strings.Contains(p, "reveal") {
+				return nil, errors.New("请先等待加载完成并卸载使用此目录的模型")
+			}
 			if path != "" || cache != "" {
 				return nil, pass
 			}
@@ -654,13 +665,14 @@ func checkpointWeight(base, source, repo, cache string) (weight, bool) {
 		switch f.Name() {
 		case "config.json":
 			config = true
-		case "adapter_config.json":
+		case "adapter_config.json", "adapter_model.safetensors", "adapters.safetensors":
 			adapter = true
 		case "model_index.json", "modular_model_index.json":
 			pipeline = true
 		}
 		if ext := modelWeightExt(f.Name()); ext != "" {
 			if info, e := os.Stat(join(base, f.Name())); e == nil && info.Mode().IsRegular() {
+				w.parts = append(w.parts, join(base, f.Name()))
 				w.size += info.Size()
 				w.updated = max(w.updated, info.ModTime().Unix())
 				if w.format == "" || ext == "safetensors" {
@@ -690,13 +702,10 @@ func checkpointWeight(base, source, repo, cache string) (weight, bool) {
 		return w, false
 	case adapter:
 		w.format = "adapter"
-	case config && msPrecision.MatchString(filepath.Base(base)):
-		w.format = "mlx"
-		w.q = filepath.Base(base)
-	case config && strings.Contains(strings.ToLower(repo), "mlx"):
-		w.format = "mlx"
 	case !config && cache == "":
 		return w, false
+	default:
+		w.classifyCheckpoint(config)
 	}
 	return w, true
 }

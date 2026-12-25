@@ -86,7 +86,7 @@ const task = computed(() => local?.task || remote.value?.pipeline_tag || '')
 const gguf = computed(
   () =>
     !!isGGUF({ ...props.model, remote: remote.value }) ||
-    (!!variants.value?.variants.length && variants.value.variant_format !== 'mlx')
+    (!local && !!variants.value?.variants.length && variants.value.variant_format !== 'mlx')
 )
 const mediaType = computed(() => {
   if (/video/.test(task.value)) return 'video'
@@ -349,11 +349,15 @@ onMounted(read)
           <div class="meta">
             <span v-if="local">{{ sources[local.source] || local.source }}</span>
             <span v-if="local?.model_format" class="pill">{{ local.model_format.toUpperCase() }}</span>
+            <span v-if="local?.engine">{{ local.engine }}</span>
+            <span v-if="local?.context_length">上下文 {{ local.context_estimated ? '约' : '' }}{{ local.context_length.toLocaleString() }}</span>
+            <span v-if="local?.capabilities?.tools" class="pill positive">工具调用</span>
+            <span v-else-if="local?.capabilities?.template_tools">模板含工具定义</span>
             <span v-if="local?.runtime">{{ local.runtime }}</span>
             <span v-if="local?.size_bytes">{{ size(local.size_bytes) }}</span>
             <span v-if="task">{{ taskName(task) }}</span>
             <span v-if="variants?.has_vision || local?.capabilities?.supports_vision" class="pill positive">
-              支持视觉
+              {{ local?.model_format === 'mlx' ? '含视觉配置，独立 MLX 不支持' : '支持视觉' }}
             </span>
             <span v-if="remote?.safetensors?.total">{{ fmtCount(remote.safetensors.total) }} 参数</span>
             <span v-if="remote?.downloads">{{ fmtCount(remote.downloads) }} 次下载</span>
@@ -561,6 +565,8 @@ onMounted(read)
     :variant="quant"
     :engram="engram"
     :isGGUF="gguf"
+    :format="local?.model_format"
+    :native-engine="local?.engine"
     :is-lora="local?.model_format === 'adapter' || remote?.library_name === 'peft'"
     :remote="!local"
     :local-path="local?.path"

@@ -1,7 +1,7 @@
 import { studioConnected, confirmAction, startStudio, api, stream, notify, request as sendRequest } from '../api'
 import { acceptEvent, appendReport, settleMessage, type Cursor } from './events'
-import { searchBody, asContext, type Reference } from './retrieval'
-import { isMediaTurn, humanError, isTerminal, newID, completionRequest, researchRequest, textOf } from './protocol'
+import { searchBody, asContext, retrievalBudget, type Reference } from './retrieval'
+import { isMediaTurn, humanError, isTerminal, newID, completionRequest, requestMessages, researchRequest, textOf } from './protocol'
 import type { ChatSettings, Generation, Message, Model, ResearchRun, Thread } from './protocol'
 
 export interface Job {
@@ -307,9 +307,12 @@ export async function runTurn(
       job.phase = '检索文档'
       const query = textOf(user).trim()
       if (!query) throw new Error('检索文档需要文字问题。')
+      const budget = studioConnected() ? undefined : retrievalBudget(
+        model.context, s.maxTokens, requestMessages(turns, s, model, instructions)
+      )
       const response = await sendRequest(
         '/api/rag/search',
-        searchBody(query, s, thread.id, thread.projectId),
+        { ...searchBody(query, s, thread.id, thread.projectId), budget_bytes: budget },
         'POST',
         {},
         job.controller.signal
@@ -323,7 +326,15 @@ export async function runTurn(
       job.phase = '准备生成'
     }
     const request = completionRequest(thread, turns, model, settings, job.id, instructions)
-    if (request.enable_tools && !studioConnected()) {
+    if (!studioConnected() && model.provider && (request.enable_tools || answer.metadata?.bq?.citations))
+      Object.assign(request, { provider_version: model.provider.updated_at })
+    if (!studioConnected() && answer.metadata?.bq?.citations)
+      Object.assign(request, { native_citations: answer.metadata.bq.citations })
+    if (request.enable_tools && !studioConnected() && !s.codeToolsEnabled && !model.provider?.remote_tools_only) {
+      Object.assign(request, { native_tools: true, share_tool_results: !!model.provider })
+    } else if (request.enable_tools && !studioConnected()) {
+      if (settings.ragEnabled || settings.mcpEnabledForChat)
+        throw new Error('本机资料与 MCP 不能和 Studio 专属工具混用。请关闭代码工具或手动启动 Studio 后重新选择资料和连接器。')
       if (!(await confirmAction('本次对话启用了工具。启动 Python Studio 后将沿用原有沙盒和审批设置，等待 Studio 的定时任务也可能开始。', '启动 Studio 使用工具？')) ||
           !(await startStudio())) throw new Error('工具需要 Studio。可在运行环境启动，或关闭工具后重试。')
     }

@@ -582,11 +582,24 @@ export function useChat() {
       stopRequested = false
       const page = route.key
       for (const l of targets) if (!(await checkExternal(l))) return
+      for (const { model } of targets) {
+        if (model?.provider && (config.ragEnabled || config.toolsEnabled) &&
+            !(await confirmAction('对话、检索片段和工具结果可能发送到「' + model.provider.display_name + '」。允许本轮共享？'))) return
+      }
       // Check once for both lanes, before creating threads or consuming the draft.
       const studioProvider = targets.some((l) => l.model?.provider?.native === false)
-      if (studioProvider || config.ragEnabled || asResearch) {
+      if (studioProvider || asResearch) {
         const current = () => !destroyed && !stopRequested && route.key === page
-        if (!(await ensureModelStudio(studioProvider ? '使用此提供商' : asResearch ? '深入研究' : '检索知识库', current))) return
+        if (!(await ensureModelStudio(studioProvider ? '使用此提供商' : '深入研究', current))) return
+      }
+      // An idle timer or an engine exit may have retired a previously loaded model.
+      const residentTargets = targets.filter(l => l.model?.engine && models.loaded(l.model))
+      if (residentTargets.length) {
+        const status = await api<{ serving?: string[]; serving_quants?: (string | null)[] }>('/api/inference/status')
+        if (residentTargets.some(({ model }) => !status.serving?.some((id, i) =>
+          id === model?.id && (!model.quant || status.serving_quants?.[i] === model.quant)
+        ))) await models.refresh()
+        if (destroyed || stopRequested || route.key !== page) return
       }
       const first = targets.find((l) => l.model && !l.model.provider && !models.loaded(l.model))
       if (first?.model) {

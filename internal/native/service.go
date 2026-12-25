@@ -64,6 +64,10 @@ var pass = errors.New("Studio route")
 var sent = errors.New("stream handled")
 
 type Service struct {
+	agent                        agentHub
+	public                       *http.Server
+	idle                         time.Duration
+	OwnerActive                  func() bool
 	transfers                    chan struct{}
 	bandwidth                    bandwidth
 	credentials                  credentialEnvelope
@@ -120,8 +124,11 @@ func New(parent context.Context, root string, cfg studio.Config, log func(string
 	if e != nil {
 		return nil, e
 	}
-	if _, e = db.Exec(schema); e == nil {
+	if _, e = db.Exec(schema + ";" + agentSchema); e == nil {
 		e = ownerSchema(db)
+	}
+	if e == nil {
+		_, e = db.Exec(indexSchema)
 	}
 	if e != nil {
 		db.Close()
@@ -131,7 +138,11 @@ func New(parent context.Context, root string, cfg studio.Config, log func(string
 	// Only turns explicitly marked by this backend can be recovered.
 	// A crash may leave the most recent checkpoint without a terminal event.
 	if _, e = db.Exec(`UPDATE chat_messages
- SET metadata_json=json_remove(json_set(metadata_json,'$.generationStatus','failed','$.generationSettled',json('true'),'$.incomplete.reason','interrupted'),'$.bqNativePending')
+ SET content_json=CASE WHEN json_valid(content_json) AND content_json LIKE '%"pending":true%' THEN
+  (SELECT json_group_array(json(CASE WHEN json_extract(value,'$.type')='tool-call' AND json_extract(value,'$.pending')=1
+   THEN json_set(value,'$.pending',json('false'),'$.isError',json('true'),'$.result','调用已中断，授权已失效') ELSE value END)) FROM json_each(content_json))
+  ELSE content_json END,
+ metadata_json=json_remove(json_set(metadata_json,'$.generationStatus','failed','$.generationSettled',json('true'),'$.incomplete.reason','interrupted'),'$.bqNativePending')
  WHERE metadata_json LIKE '%"bqNativePending":true%' AND json_valid(metadata_json)
  AND json_extract(metadata_json,'$.bqNativePending')=1 AND json_extract(metadata_json,'$.generationSettled')=0`); e != nil {
 		cancel()
@@ -162,6 +173,7 @@ func New(parent context.Context, root string, cfg studio.Config, log func(string
 	for i := range s.fileLocks {
 		s.fileLocks[i] = make(chan struct{}, 1)
 	}
+	s.startIdle()
 	return s, nil
 }
 
@@ -193,6 +205,7 @@ func (s *Service) Close() {
 	s.mu.Lock()
 	s.closing = true
 	s.mu.Unlock()
+	s.stopAPI()
 	s.wg.Wait()
 	s.mu.Lock()
 	for _, j := range s.runs {
@@ -216,12 +229,36 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 	s.mu.Unlock()
 	defer s.wg.Done()
 	p := strings.TrimPrefix(r.URL.Path, "/api/")
+	// The shared MCP and RAG routes belong to Studio while connected. The
+	// native scheduler always requires the owner's own resource IDs.
+	if p == "scheduled-tasks/native-resources" {
+		if r.Method != "GET" || !s.owner() {
+			fail(w, 403, noAccess)
+			return true
+		}
+		books, e := rows(s.db, "SELECT id,name FROM bq_books WHERE id GLOB 'bqk-*' ORDER BY createdAt DESC")
+		if e != nil {
+			fail(w, 500, e)
+			return true
+		}
+		servers, e := rows(s.db, `SELECT id,json_extract(config,'$.display_name') display_name FROM bq_connectors WHERE id GLOB 'bqm-*' ORDER BY rowid`)
+		if e != nil {
+			fail(w, 500, e)
+			return true
+		}
+		if !s.owner() {
+			fail(w, 403, noAccess)
+			return true
+		}
+		respond(w, 200, M{"knowledgeBases": books, "servers": servers})
+		return true
+	}
 	if p == "scheduled-tasks" || strings.HasPrefix(p, "scheduled-tasks/") {
 		return s.tasksHTTP(w, r, strings.TrimPrefix(p, "scheduled-tasks"), c)
 	}
 	m := M{}
 	// Preserve the original body when a shared endpoint belongs to Studio.
-	if r.Body != nil && r.Body != http.NoBody && r.Method != "GET" && (strings.HasPrefix(p, "providers/") || strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "hub/") || strings.HasPrefix(p, "chat/") || strings.HasPrefix(p, "settings/") || strings.HasPrefix(p, "llama/") || strings.HasPrefix(p, "picker/") || strings.HasPrefix(p, "models/")) && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") && !strings.HasPrefix(p, "hub/datasets/") {
+	if r.Body != nil && r.Body != http.NoBody && r.Method != "GET" && (strings.HasPrefix(p, "rag/") || strings.HasPrefix(p, "mcp/") || strings.HasPrefix(p, "providers/") || strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "hub/") || strings.HasPrefix(p, "chat/") || strings.HasPrefix(p, "settings/") || strings.HasPrefix(p, "llama/") || strings.HasPrefix(p, "picker/") || strings.HasPrefix(p, "models/")) && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") && !strings.HasPrefix(p, "hub/datasets/") {
 		b, e := io.ReadAll(io.LimitReader(r.Body, (128<<20)+1))
 		if e != nil || len(b) > 128<<20 {
 			http.Error(w, "请求过大或已中断", 413)
@@ -229,7 +266,7 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 		}
 		r.Body = io.NopCloser(bytes.NewReader(b))
 		if len(b) > 0 && (json.Unmarshal(b, &m) != nil || m == nil) {
-			if strings.HasPrefix(p, "providers/") || ModelTransfer(p) || strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") {
+			if strings.HasPrefix(p, "rag/") || strings.HasPrefix(p, "mcp/") || strings.HasPrefix(p, "providers/") || ModelTransfer(p) || strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") {
 				http.Error(w, "无效 JSON 请求", 400)
 				return true
 			}
@@ -252,6 +289,8 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 
 func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c *studio.Client, pid int) (any, error) {
 	switch p {
+	case "settings/native-runtime":
+		return s.runtimeSettings(r, m)
 	case sttRoute, sttRoute + "/cancel", sttRoute + "-status":
 		return s.speechTransfer(r, p, m)
 	case "system", "system/live", "system/hardware":
@@ -268,11 +307,18 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c
 			return M{"status": "ok", "hub_source": "modelscope", "native": true, "modelscope_pages": msPages}, nil
 		}
 		return M{"status": "ok", "hub_source": source, "hub_proxy": "/api/hub/proxy/native", "native": true, "mirror": s.endpoint() != "https://huggingface.co"}, nil
-	case "rag/knowledge-bases", "mcp/servers/":
-		if c != nil || r.Header.Get("X-BQ-Studio") != "" || r.Method != "GET" {
+	}
+	if strings.HasPrefix(p, "rag/") || strings.HasPrefix(p, "mcp/servers/") || p == "settings/web-search" {
+		if c != nil || r.Header.Get("X-BQ-Studio") != "" {
 			return nil, pass
 		}
-		return s.catalogResources(p)
+		if !s.owner() {
+			return nil, errors.New("仅桌面属主可用")
+		}
+		if strings.HasPrefix(p, "rag/") {
+			return s.knowledge(r, strings.TrimPrefix(p, "rag/"), m)
+		}
+		return s.connectors(r, p, m)
 	}
 	if strings.HasPrefix(p, "characters/chats/") && r.Method == "GET" && c == nil {
 		var exists bool
@@ -308,10 +354,14 @@ func merged(c *studio.Client, r *http.Request, field string, rows []M) []M {
 	}
 	var more map[string]json.RawMessage
 	if e := c.Get(r.Context(), r.URL.RequestURI(), &more); e == nil {
+		local := map[string]bool{}
+		for _, row := range rows {
+			local[str(row, "id")] = true
+		}
 		var data []M
 		if json.Unmarshal(more[field], &data) == nil {
 			for _, v := range data {
-				if v["model_format"] != "gguf" && v["is_gguf"] != true {
+				if v["model_format"] != "gguf" && v["is_gguf"] != true && !local[str(v, "id")] && !local[str(v, "path")] {
 					rows = append(rows, v)
 				}
 			}

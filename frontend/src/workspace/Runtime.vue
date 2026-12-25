@@ -186,7 +186,7 @@ async function browse() {
     <div class="page-head">
       <div>
         <h1>运行环境</h1>
-        <p class="muted">本机网关随应用启动，本地 GGUF 可独立运行。训练等功能需单独启动 Python Studio。</p>
+        <p class="muted">本机网关随应用启动，GGUF 和 MLX 可独立运行。训练等功能需单独启动 Python Studio。</p>
       </div>
       <button class="secondary" @click="desktop().OpenHome()">
         <FolderOpen :size="16" />
@@ -225,16 +225,17 @@ async function browse() {
       <template v-if="running && !engine.config.remote">
         <div class="between service">
           <div>
-            <h2>llama-server · {{ engine.modelLoading ? '加载中' : engine.modelCount ? '运行中' : '未加载模型' }}</h2>
+            <h2>本机推理 · {{ engine.modelLoading ? '加载中' : engine.modelCount ? '运行中' : '未加载模型' }}</h2>
             <p>{{ engine.modelCount || 0 }} 个原生模型驻留，加载时启动，卸载时停止。</p>
           </div>
+          <button v-if="!engine.ownerLocked && (!engine.pid || engine.managedLogin)" class="secondary" @click="navigate('settings', { tab: 'inference' })">推理与资源</button>
           <button class="secondary" @click="navigate('models')">管理模型</button>
         </div>
         <div class="between service">
           <div>
             <h2>Python Studio · {{ engine.studioStopping ? '停止中' : engine.studioStarting || studioStarting ? '启动中' : engine.studioLogin ? '等待登录' : engine.pid ? '运行中' : engine.python ? '已停止' : '未检测到解释器' }}</h2>
             <p v-if="engine.pid">PID {{ engine.pid }} · {{ engine.origin }}</p>
-            <p v-else>启动后可训练、导出和使用工具，等待 Studio 的任务也可能开始。</p>
+            <p v-else>启动后可训练、导出和使用 Studio 专属工具，等待 Studio 的任务也可能开始。</p>
           </div>
           <button v-if="engine.pid" class="secondary" :disabled="busy || engine.studioStopping" @click="stopStudio">停止 Studio</button>
           <button v-else-if="engine.python" class="secondary" :disabled="busy || studioStarting || engine.studioStarting" @click="startStudio">启动 Studio</button>
@@ -242,7 +243,7 @@ async function browse() {
       </template>
       <p class="warn" v-if="engine.error">{{ engine.error }}</p>
       <div v-if="phase === 'login' || engine.studioLogin" class="login">
-        <p class="muted">{{ engine.studioLogin ? '登录后可使用 Studio 功能。已有的本地 GGUF 会话可继续使用。' : '使用该 Studio 的账号登录。远程密码仅用于本次连接。' }}</p>
+        <p class="muted">{{ engine.studioLogin ? '登录后可使用 Studio 功能。已有的原生推理会话可继续使用。' : '使用该 Studio 的账号登录。远程密码仅用于本次连接。' }}</p>
         <form v-if="engine.passwordRequired" class="stack" @submit.prevent="perform('login')">
           <p>首次登录请设置新密码。</p>
           <input
@@ -312,7 +313,7 @@ async function browse() {
         </div>
         <label class="check">
           <input v-model="draft.tools" type="checkbox" />
-          允许在对话中使用工具（需启动 Studio）
+          允许聊天和定时任务使用工具（代码沙盒需要 Studio）
         </label>
         <div>
           <label class="check">

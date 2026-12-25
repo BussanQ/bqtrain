@@ -28,6 +28,9 @@ type taskField struct {
 }
 
 var taskFields = []taskField{
+	{"nativeTools", "bq_native_tools", "INTEGER NOT NULL DEFAULT 0", false},
+	{"toolGrant", "bq_tool_grant", "TEXT NOT NULL DEFAULT ''", ""},
+	{"knowledgeId", "bq_knowledge_id", "TEXT NOT NULL DEFAULT ''", ""},
 	{"title", "title", "TEXT NOT NULL", nil}, {"prompt", "prompt", "TEXT NOT NULL", nil},
 	{"schedule", "schedule_json", "TEXT NOT NULL", nil}, {"timezone", "timezone", "TEXT NOT NULL", nil},
 	{"enabled", "enabled", "INTEGER NOT NULL DEFAULT 1", true},
@@ -98,6 +101,33 @@ func taskSchema(db *sql.DB) error {
 			}
 		}
 	}
+	// The pending row is a single-use authorization for this occurrence.
+	// Every task write (including Studio's own edits) invalidates it in the
+	// writer's transaction, even for same-millisecond edits or a mode ABA.
+	// A transfer to a real worker consumes it before any later edit can act.
+	_, e = tx.Exec(`
+ CREATE TABLE IF NOT EXISTS bq_studio_pending(
+ run_id TEXT PRIMARY KEY REFERENCES scheduled_task_runs(id) ON DELETE CASCADE,
+ task_id TEXT NOT NULL,reservation TEXT NOT NULL,task_updated_at INTEGER NOT NULL,
+ allow_model_load INTEGER NOT NULL);
+ CREATE TRIGGER IF NOT EXISTS bq_consume_studio_pending
+ AFTER UPDATE OF status,worker_id,task_id ON scheduled_task_runs
+ WHEN NEW.status!='running' OR NEW.worker_id IS NOT OLD.worker_id OR NEW.task_id IS NOT OLD.task_id
+ BEGIN
+   DELETE FROM bq_studio_pending WHERE run_id=OLD.id;
+ END;
+ CREATE TRIGGER IF NOT EXISTS bq_invalidate_studio_pending
+ AFTER UPDATE ON scheduled_tasks
+ BEGIN
+   UPDATE scheduled_task_runs SET status='failed',error_code='task_changed',
+     error='任务已修改，已取消尚未领取的 Studio 运行，请确认后手动重试',
+     finished_at=CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)
+   WHERE task_id=OLD.id AND status='running' AND (id,worker_id) IN
+     (SELECT run_id,reservation FROM bq_studio_pending WHERE task_id=OLD.id);
+ END;`)
+	if e != nil {
+		return e
+	}
 	return tx.Commit()
 }
 
@@ -117,7 +147,7 @@ func taskRows(tx *sql.Tx, where string, args ...any) ([]M, error) {
 	}
 	tasks, e := rows(tx, sel+" FROM scheduled_tasks "+where, args...)
 	for _, t := range tasks {
-		for _, k := range []string{"enabled", "named", "allowModelLoad", "archiveSuccessful"} {
+		for _, k := range []string{"enabled", "named", "allowModelLoad", "archiveSuccessful", "nativeTools"} {
 			t[k] = num(t, k) == 1
 		}
 		t["status"] = "active"
@@ -155,6 +185,11 @@ func (s *Service) taskSummary(tx *sql.Tx, t M) error {
 func (s *Service) taskRequirements(db reader, t M) M {
 	reason := s.taskStudioReason(db, t)
 	result := M{"requiresStudio": reason != "", "studioReason": reason}
+	if usesAgent(t) {
+		if err := taskPermission(db, t); err != nil && !(err == grantNeeded && t["id"] == nil && t["authorizeTools"] == true) {
+			result["blockedReason"] = err.Error()
+		}
+	}
 	if s.taskBlocked(t) {
 		result["blockedReason"] = "当前运行环境禁用了工具，请开启工具或移除工具、技能与连接器。"
 	}
@@ -162,7 +197,7 @@ func (s *Service) taskRequirements(db reader, t M) M {
 }
 
 func taskActivity(tx *sql.Tx, q string) (M, error) {
-	state, e := one(tx, `SELECT (SELECT COUNT(*) FROM scheduled_task_runs WHERE `+activeRun+`) activeRuns,MIN(next_run_at) nextRunAt FROM scheduled_tasks WHERE enabled=1`)
+	state, e := one(tx, `SELECT (SELECT COUNT(*) FROM scheduled_task_runs WHERE task_id IN (SELECT id FROM scheduled_tasks WHERE owner_subject='unsloth') AND `+activeRun+`) activeRuns,MIN(next_run_at) nextRunAt FROM scheduled_tasks WHERE enabled=1 AND owner_subject='unsloth'`)
 	if e != nil {
 		return nil, e
 	}
@@ -172,7 +207,7 @@ func taskActivity(tx *sql.Tx, q string) (M, error) {
 		if e != nil || since < 0 {
 			return nil, errors.New("无效的时间游标")
 		}
-		runs, e := rows(tx, taskRuns+",t.title taskTitle,t.notify taskNotify,t.model taskModel"+runTable+`JOIN scheduled_tasks t ON t.id=r.task_id WHERE r.finished_at>=? ORDER BY r.finished_at,r.rowid LIMIT 201`, since)
+		runs, e := rows(tx, taskRuns+",t.title taskTitle,t.notify taskNotify,t.model taskModel"+runTable+`JOIN scheduled_tasks t ON t.id=r.task_id WHERE t.owner_subject='unsloth' AND r.finished_at>=? ORDER BY r.finished_at,r.rowid LIMIT 201`, since)
 		if e != nil {
 			return nil, e
 		}
@@ -203,7 +238,7 @@ func validateTask(tx *sql.Tx, t, patch M) error {
 			return bad
 		}
 	}
-	for _, k := range []string{"enabled", "named", "allowModelLoad", "archiveSuccessful"} {
+	for _, k := range []string{"enabled", "named", "allowModelLoad", "archiveSuccessful", "nativeTools"} {
 		if _, ok := t[k].(bool); !ok {
 			return bad
 		}
@@ -230,7 +265,7 @@ func validateTask(tx *sql.Tx, t, patch M) error {
 			if k == "skills" && (!skillPattern.MatchString(id) || strings.Contains(id, "--")) {
 				return bad
 			}
-			if k == "tools" && !slices.Contains([]string{"computer", "code", "web_search"}, id) {
+			if k == "tools" && !slices.Contains([]string{"computer", "code", "web_search", "search_knowledge_base"}, id) {
 				return bad
 			}
 			if slices.Contains(clean, v) {
@@ -272,6 +307,9 @@ func saveTask(tx *sql.Tx, t, changes M, create bool) error {
 			timing = true
 		}
 		t[k] = v
+	}
+	if _, ok := t["knowledgeId"].(string); !ok {
+		return noAccess
 	}
 	if e := validateTask(tx, t, changes); e != nil {
 		return e
@@ -341,8 +379,23 @@ func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string,
 	}
 	// Studio alone authorizes Full access and computer control.
 	if payload["access"] == "full" || slices.Contains(list(payload["tools"]), any("computer")) {
+		if c != nil && payload["nativeTools"] != true && payload["authorizeTools"] != true {
+			// A legacy editor can omit the mode. Do not delegate an edit
+			// of a native grant to Studio, which cannot revoke it.
+			var native bool
+			if r.Method == "PATCH" {
+				if err := s.db.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM scheduled_tasks WHERE owner_subject='unsloth' AND id=? AND bq_native_tools=1)", strings.TrimPrefix(path, "/")).Scan(&native); err != nil {
+					fail(w, 500, err)
+					return true
+				}
+			}
+			if !native {
+				return false
+			}
+		}
 		if c != nil {
-			return false
+			fail(w, 403, noAccess)
+			return true
 		}
 		fail(w, 403, errors.New("完全访问和操作电脑需先启动 Studio 验证权限"))
 		return true
@@ -377,6 +430,9 @@ func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string,
 		return true
 	}
 	if r.Method != "GET" {
+		if strings.HasSuffix(path, "/cancel") || r.Method == "DELETE" || r.Method == "PATCH" && (len(payload) > 1 || payload["enabled"] == nil) {
+			s.cancelTask(strings.TrimSuffix(strings.TrimPrefix(path, "/"), "/cancel"))
+		}
 		s.scheduler.signal()
 	}
 	if path == "" && r.Method == "GET" {
@@ -404,6 +460,16 @@ func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string,
 }
 func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload M) (int, any, error) {
 	method := r.Method
+	if tid, ok := strings.CutSuffix(strings.TrimPrefix(path, "/"), "/cancel"); ok && method == "POST" {
+		result, e := tx.Exec("UPDATE scheduled_task_runs SET status='failed',error_code='cancelled',error='用户已取消',finished_at=? WHERE task_id=? AND (status='queued' OR (status='running' AND worker_id=?)) AND task_id IN (SELECT id FROM scheduled_tasks WHERE owner_subject='unsloth' AND bq_native_tools=1)", now(), tid, s.scheduler.worker)
+		if e != nil {
+			return 500, nil, e
+		}
+		if n, _ := result.RowsAffected(); n == 0 {
+			return 409, nil, errors.New("没有可取消的本机工具任务")
+		}
+		return 200, M{"cancelled": true}, nil
+	}
 	if path == "/runs" && method == "GET" {
 		a, e := taskActivity(tx, r.URL.Query().Get("since"))
 		if e != nil {
@@ -412,7 +478,7 @@ func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload 
 		return 200, a, nil
 	}
 	if path == "" && method == "GET" {
-		tasks, e := taskRows(tx, "ORDER BY created_at DESC,rowid DESC")
+		tasks, e := taskRows(tx, "WHERE owner_subject='unsloth' ORDER BY created_at DESC,rowid DESC")
 		if e != nil {
 			return 500, nil, e
 		}
@@ -440,7 +506,7 @@ func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload 
 			t[f.key] = f.initial
 		}
 	} else {
-		items, e := taskRows(tx, "WHERE id=?", id)
+		items, e := taskRows(tx, "WHERE owner_subject='unsloth' AND id=?", id)
 		if e != nil {
 			return 500, nil, e
 		}
@@ -451,6 +517,14 @@ func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload 
 	}
 	switch {
 	case run && method == "POST":
+		if usesAgent(t) {
+			if !s.cfg.Tools {
+				return 403, nil, noAccess
+			}
+			if err := taskPermission(tx, t); err != nil {
+				return 403, nil, err
+			}
+		}
 		if len(payload) > 1 || len(payload) == 1 && payload["loadModel"] == nil {
 			return 422, nil, errors.New("无效的运行参数")
 		}
@@ -479,10 +553,13 @@ func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload 
 		_, e := tx.Exec("DELETE FROM scheduled_tasks WHERE id=?", id)
 		return 204, nil, e
 	case create || method == "PATCH":
+		if err := applyGrant(tx, t, payload); err != nil {
+			return 422, nil, err
+		}
 		if e := saveTask(tx, t, payload, create); e != nil {
 			return 422, nil, e
 		}
-		items, e := taskRows(tx, "WHERE id=?", id)
+		items, e := taskRows(tx, "WHERE owner_subject='unsloth' AND id=?", id)
 		if e != nil {
 			return 500, nil, e
 		}

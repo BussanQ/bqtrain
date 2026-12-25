@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -127,6 +128,9 @@ func (s *Service) taskBlocked(t M) bool {
 
 // Use the same decision for dispatch, saved tasks and unsaved drafts.
 func (s *Service) taskStudioReason(db reader, t M) string {
+	if usesAgent(t) {
+		return ""
+	}
 	switch {
 	case t["access"] == "full":
 		return "完全访问需由 Studio 验证权限。"
@@ -155,6 +159,13 @@ func (s *Service) taskStudioReason(db reader, t M) string {
 			return "当前推理配置需要 Studio 提供模型。"
 		}
 		return ""
+	}
+	// The scheduler can hold a DB transaction here. Resolve local paths
+	// without inventory or settings queries on the same connection.
+	if filepath.IsAbs(id) && !gguf(id) {
+		if v, ok := checkpointWeight(id, "custom", "", ""); ok && v.nativeMLX("auto") {
+			return ""
+		}
 	}
 	if !gguf(id) && q == "" && !strings.Contains(strings.ToLower(id), "gguf") {
 		return "所选模型需要 Studio 推理。"
@@ -193,7 +204,7 @@ func (q *taskScheduler) claim(ts int64, studioWorker string) (M, M, error) {
 	}
 	for _, t := range candidates {
 		delegate := q.service.taskStudioReason(tx, t) != ""
-		if studioWorker != "" && str(t, "model") == "" {
+		if !usesAgent(t) && studioWorker != "" && str(t, "model") == "" {
 			count, _ := q.service.ModelState()
 			delegate = delegate || count == 0
 		}
@@ -245,6 +256,15 @@ func (q *taskScheduler) claim(ts int64, studioWorker string) (M, M, error) {
 		}
 		if e != nil {
 			return nil, nil, e
+		}
+		if delegate {
+			// Publish only after advancing the schedule, under the same
+			// writer lock. No subsequent save may reuse this reservation.
+			if _, e = tx.Exec(`INSERT INTO bq_studio_pending
+ (run_id,task_id,reservation,task_updated_at,allow_model_load) VALUES(?,?,?,?,?)`,
+				rid, id, worker, t["updatedAt"], load); e != nil {
+				return nil, nil, e
+			}
 		}
 		if e = tx.Commit(); e != nil {
 			return nil, nil, e

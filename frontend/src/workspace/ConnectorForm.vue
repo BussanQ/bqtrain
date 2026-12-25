@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { Cable, ExternalLink, Loader2 } from 'lucide-vue-next'
-import { api, confirmAction, engine, external, notify, pick, copy } from '../api'
+import { studioConnected, api, confirmAction, engine, external, notify, pick, copy } from '../api'
 import { esc, lines, useAction } from './common'
 import Sheet from './Sheet.vue'
 const props = defineProps<{ server?: any; catalog?: any; builtin?: any; draft?: any }>()
 const emit = defineEmits<{ close: []; saved: [server?: any, oauth?: boolean] }>()
+const native = computed(() => !studioConnected())
 const old = props.server,
   app = props.catalog,
   studio = props.builtin,
@@ -17,6 +18,7 @@ const enabled = ref<boolean>(old?.is_enabled ?? !draft?.turned_off)
 const protocol = ref(old?.program || draft?.local ? 'stdio' : 'http'),
   cmd = ref(''),
   args = ref('')
+const legacy = ref(old?.legacy_sse === true)
 const oauth = ref(old?.use_oauth ?? (app?.auth === 'oauth' || !!draft?.use_oauth))
 const token = ref(''),
   headers = ref(draft?.headers ? JSON.stringify(draft.headers, null, 2) : ''),
@@ -77,7 +79,7 @@ onMounted(async () => {
   }
 })
 const notice = computed(() =>
-  local.value ? '本地命令会在运行 Studio 的电脑上启动程序，请先核对命令、参数和环境变量。' : ''
+  local.value && native.value ? '可信程序以当前用户身份运行，不在代码沙盒内。参数明文保存，密钥请写入环境变量。' : local.value ? '本地命令会在运行 Studio 的电脑上启动程序，请先核对命令、参数和环境变量。' : ''
 )
 function parseHeader() {
   if (clear.value) return null
@@ -146,6 +148,7 @@ async function run(save: boolean) {
     const use_oauth = !local.value && oauth.value
     const values = {
       url: await address(),
+      legacy_sse: native.value ? !local.value && legacy.value : undefined,
       headers: parseHeader(),
       use_oauth,
       oauth_client_id: use_oauth ? clientID.value || undefined : undefined,
@@ -162,6 +165,7 @@ async function run(save: boolean) {
       throw new Error('地址已变化，请重新填写或清除已保存的请求头')
     const payload = {
       ...values,
+      if_updated_at: native.value ? old?.updated_at : undefined,
       display_name: name.value.trim(),
       is_enabled: enabled.value,
       oauth_flow: use_oauth ? 'web' : undefined,
@@ -238,7 +242,7 @@ async function run(save: boolean) {
           <p class="callout">{{ notice }}</p>
           <label>
             可执行程序
-            <input v-model.trim="cmd" required placeholder="例如 uvx 或 npx" />
+            <input v-model.trim="cmd" required :placeholder="native ? '可信可执行文件的绝对路径' : '例如 uvx 或 npx'"  />
           </label>
           <label>
             启动参数
@@ -250,7 +254,11 @@ async function run(save: boolean) {
             服务器地址
             <input type="url" required v-model="url" :readonly="!!app" placeholder="https://example.org/mcp" />
           </label>
-          <label v-if="!app" class="check">
+          <label v-if="native" class="check">
+            <input type="checkbox" v-model="legacy" />
+            兼容旧版 HTTP + SSE（默认使用 Streamable HTTP）
+          </label>
+          <label v-if="!app && !native" class="check">
             <input type="checkbox" v-model="oauth" />
             使用 OAuth 登录
           </label>
@@ -312,7 +320,7 @@ async function run(save: boolean) {
           </template>
         </template>
         <details :open="!!draft && !!Object.keys(draft.headers || {}).length">
-          <summary>{{ local ? '环境变量' : '自定义请求头' }}与图片输入</summary>
+          <summary>{{ local ? '环境变量' : '自定义请求头' }}{{ native ? '' : '与图片输入' }}</summary>
           <div class="stack">
             <label v-if="old" class="check">
               <input type="checkbox" v-model="clear" />
@@ -330,7 +338,7 @@ async function run(save: boolean) {
                 :placeholder="old ? '留空保留现有值，填写将整组替换' : '{}'"
               ></textarea>
             </label>
-            <label>
+            <label v-if="!native">
               图片输入映射 JSON
               <textarea
                 class="mono"

@@ -346,7 +346,7 @@ func TestProviderMemberBoundary(t *testing.T) {
 		t.Fatal(e)
 	}
 	a := localApp(t, root, studio.Config{Python: fixture})
-	paths := []string{"/api/providers/", "/api/providers/registry", "/api/providers/public-key", "/api/chat/threads", "/api/chat/settings", "/api/scheduled-tasks"}
+	paths := []string{"/api/rag/knowledge-bases", "/api/mcp/servers/", "/api/settings/web-search", "/api/inference/tool-confirm", "/api/providers/", "/api/providers/registry", "/api/providers/public-key", "/api/chat/threads", "/api/chat/settings", "/api/scheduled-tasks", "/api/scheduled-tasks/native-resources"}
 	for _, path := range paths {
 		if code, _ := requestLocal(a.State().Base, path, "GET", nil, true); code != 401 {
 			t.Fatal(path, code)

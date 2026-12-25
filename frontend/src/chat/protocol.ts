@@ -2,6 +2,7 @@ import { separateSources, type Reference } from './retrieval.ts'
 
 /** Wire formats shared by the conversation, generation and history panels. */
 export interface Provider {
+  updated_at?: string
   id: string
   display_name: string
   native?: boolean
@@ -24,6 +25,9 @@ export interface Model {
   loaded?: boolean
   isLora?: boolean
   isGGUF?: boolean
+  engine?: string
+  format?: string
+  contextEstimated?: boolean
   context?: number
   capabilities?: {
     vision?: boolean
@@ -430,7 +434,7 @@ export function requestMessages(messages: Message[], s: ChatSettings, model: Mod
               {
                 id: p.toolCallId,
                 type: 'function',
-                function: { name: p.toolName, arguments: typeof args === 'string' ? args : JSON.stringify(args) },
+                function: { name: typeof p.provenance?.function_name === 'string' ? p.provenance.function_name : p.toolName, arguments: typeof args === 'string' ? args : JSON.stringify(args) },
               },
             ],
           })

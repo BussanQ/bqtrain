@@ -47,7 +47,7 @@ const needsService = computed(() => {
   if (!connected()) return true
   if (studioConnected()) return false
   if (engine.value?.ownerLocked && !['monitor', 'settings', 'more'].includes(current.value.id)) return true
-  return !['chat', 'models', 'monitor', 'settings', 'runtime', 'more', 'tasks'].includes(current.value.id)
+  return !['chat', 'models', 'monitor', 'settings', 'runtime', 'more', 'tasks', 'knowledge', 'connectors'].includes(current.value.id)
 })
 // Never carry a member's cached view into an owner session (or vice versa).
 const sessionKey = computed(() => [engine.value?.base, engine.value?.ownerLocked,

@@ -76,6 +76,9 @@ export interface LocalModel {
   updated_at?: number
   model_format: string
   runtime?: string
+  context_estimated?: boolean
+  context_length?: number
+  engine?: string
   artifact_kind?: string
   task?: string
   format_variant?: string
@@ -92,6 +95,8 @@ export interface LocalModel {
     can_download?: boolean
     requires_variant?: boolean
     supports_vision?: boolean
+    tools?: boolean
+    template_tools?: boolean
     train_block_reason?: string
   }
   cache_path?: string
@@ -265,7 +270,7 @@ export function repoId(raw: string): string {
   return /^[\w][\w.-]*\/[\w][\w.-]*$/.test(id) && !/[.-](?:\/|$)/.test(id) ? id : ''
 }
 export const isGGUF = (m: ModelInfo) =>
-  m.local?.model_format === 'gguf' ||
+  m.local?.model_format ? m.local.model_format === 'gguf' :
   m.remote?.tags?.includes('gguf') ||
   /(?:^|[-_.\/])gguf(?:$|[-_.])/i.test(m.repo || m.name)
 export const localKey = (m: LocalModel) => m.inventory_id || JSON.stringify([m.source, m.id, m.path])

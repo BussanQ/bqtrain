@@ -27,6 +27,7 @@ const list = ref<any[]>([]),
   next = ref(0),
   computer = ref('')
 const { choices, refresh } = useModels()
+const books = ref<any[]>([])
 const projects = ref<any[]>([]),
   threads = ref<any[]>([]),
   connectors = ref<any[]>([])
@@ -50,6 +51,17 @@ const local = computed(() => !engine.value?.config.remote)
 const studioOffline = computed(() => local.value && !engine.value?.ownerLocked && !studioConnected())
 const { busy, perform } = useAction()
 const form = ref(reset())
+const owner = computed(() => local.value && !engine.value?.ownerLocked &&
+  (!studioConnected() || !!engine.value?.managedLogin))
+const originallyNative = ref(false)
+const disablingNative = computed(() => originallyNative.value && !form.value.nativeTools)
+function switchTools() {
+  // A mode change starts with no authority or IDs from the previous source.
+  Object.assign(form.value, {
+    tools: [], mcpServerIds: [], knowledgeId: '', authorizeTools: false,
+    access: 'sandboxed', sandboxLevel: 'high', skills: '',
+  })
+}
 const skills = computed(() => {
   const names = lines(form.value.skills)
   return form.value.skills.trim() === '*' ? '*' : names.length ? names : null
@@ -62,8 +74,8 @@ const retry = ref(0)
 // never re-enable the action for a discarded selection or another draft.
 const draft = computed(() => {
   if (!modal.value || !studioOffline.value) return
-  const { projectId, threadId, model, tools, mcpServerIds, access } = form.value
-  return { projectId, threadId, model, tools, mcpServerIds, access, skills: skills.value }
+  const { projectId, threadId, model, tools, mcpServerIds, access, nativeTools, knowledgeId, authorizeTools, sandboxLevel } = form.value
+  return { projectId, threadId, model, tools, mcpServerIds, access, nativeTools, knowledgeId, authorizeTools, sandboxLevel, skills: skills.value }
 })
 watch([draft, retry], async ([value], _, cleanup) => {
   requirements.value = undefined
@@ -104,6 +116,9 @@ function reset(t?: any) {
     archiveSuccessful: !!t?.archiveSuccessful,
     projectId: t?.projectId || '',
     threadId: t?.threadId || '',
+    nativeTools: !!t?.nativeTools,
+    knowledgeId: t?.knowledgeId || '',
+    authorizeTools: false,
     tools: [...(t?.tools || [])] as string[],
     skills: t?.skills === '*' ? '*' : t?.skills?.join(', ') || '',
     access: t?.access || 'sandboxed',
@@ -158,7 +173,9 @@ function modelID(m: Model) {
 }
 function edit(t?: any, duplicate = false) {
   task.value = duplicate ? '' : t?.id || ''
+  originallyNative.value = owner.value && !!t?.nativeTools
   form.value = reset(t)
+  form.value.nativeTools = originallyNative.value
   if (duplicate) {
     form.value.enabled = false
     form.value.title += ' 副本'
@@ -166,21 +183,49 @@ function edit(t?: any, duplicate = false) {
   schedule.value = scheduleDraft(t?.schedule)
   modal.value = true
 }
+// Resource selection is independent of Studio's project/model refresh.
+// Discard even a late response from the previous mode, task or session.
+watch([modal, form, studioConnected, owner, () => form.value.nativeTools, () => engine.value?.base],
+  async ([open], _, cleanup) => {
+    connectors.value = []
+    books.value = []
+    if (!open) return
+    if (!owner.value && (originallyNative.value || form.value.nativeTools)) {
+      modal.value = false
+      return
+    }
+    if (disablingNative.value) return
+    const controller = new AbortController()
+    cleanup(() => controller.abort())
+    const { signal } = controller
+    try {
+      if (owner.value && form.value.nativeTools) {
+        const data = await api(root + '/native-resources', undefined, 'GET', {}, signal)
+        if (signal.aborted) return
+        books.value = data.knowledgeBases
+        connectors.value = data.servers
+      } else if (studioConnected()) {
+        const data = await api('/api/mcp/servers/', undefined, 'GET', {}, signal)
+        if (!signal.aborted) connectors.value = data.servers || data
+      }
+    } catch (err) {
+      if (!signal.aborted && form.value.nativeTools) alertError(err)
+    }
+  }
+)
 watch([modal, studioConnected], async ([open], _, cleanup) => {
   if (!open) return
   let stale = false
   cleanup(() => (stale = true))
   try {
-    const [p, c, m] = await Promise.all([
+    const [p, c] = await Promise.all([
       api('/api/chat/projects'),
       api('/api/chat/threads'),
-      api('/api/mcp/servers/').catch(() => []),
       refresh(),
     ])
     if (stale) return
     projects.value = p.projects
     threads.value = c.threads.filter((t: any) => !t.pairId && !t.archived)
-    connectors.value = m.servers || m
   } catch (err) {
     if (!stale) alertError(err)
   }
@@ -188,8 +233,14 @@ watch([modal, studioConnected], async ([open], _, cleanup) => {
 function submit() {
   perform(async () => {
     const f = form.value
+    const { nativeTools, knowledgeId, authorizeTools, ...basic } = f
     const changes = {
-      ...f,
+      ...basic,
+      ...(owner.value && (originallyNative.value || nativeTools) ? {
+        nativeTools,
+        knowledgeId: nativeTools && f.tools.includes('search_knowledge_base') ? knowledgeId : '',
+        authorizeTools: nativeTools && authorizeTools,
+      } : {}),
       projectId: f.projectId || null,
       threadId: f.threadId || null,
       skills: skills.value,
@@ -198,7 +249,7 @@ function submit() {
       schedule: toSchedule(schedule.value),
     }
     if (
-      f.enabled &&
+      (f.enabled || authorizeTools) &&
       (f.tools.length || f.mcpServerIds.length || f.skills.trim() || f.access === 'full' || f.model.startsWith('external::')) &&
       !(await confirmAction('任务在你不操作时也能按所选权限运行。使用外部服务可能传输内容并产生费用。确定启用？'))
     )
@@ -215,7 +266,9 @@ function submit() {
 function action(t: any, kind: string) {
   perform(async () => {
     const url = root + '/' + esc(t.id)
-    if (kind === 'delete') {
+    if (kind === 'cancel') {
+      await api(url + '/cancel', {})
+    } else if (kind === 'delete') {
       if (!(await confirmAction('删除任务「' + t.title + '」和运行记录？已有对话会保留。'))) return
       await api(url, undefined, 'DELETE')
     } else if (kind === 'run') {
@@ -305,6 +358,7 @@ function action(t: any, kind: string) {
               <button class="icon danger" :disabled="busy" @click="action(t, 'delete')" title="删除">
                 <Trash2 :size="15" />
               </button>
+              <button v-if="t.nativeTools && ['queued', 'running'].includes(t.lastRun?.status)" :disabled="busy" @click="action(t, 'cancel')">取消运行</button>
               <button
                 class="secondary"
                 :disabled="busy || !!t.blockedReason || ['queued', 'running'].includes(t.lastRun?.status)"
@@ -526,14 +580,14 @@ function action(t: any, kind: string) {
             <div class="grid2">
               <label>
                 访问级别
-                <select v-model="form.access">
+                <select v-model="form.access" :disabled="disablingNative">
                   <option value="sandboxed">沙盒</option>
                   <option value="full">完全访问</option>
                 </select>
               </label>
               <label v-if="form.access === 'sandboxed'">
                 沙盒限制
-                <select v-model="form.sandboxLevel">
+                <select v-model="form.sandboxLevel" :disabled="disablingNative">
                   <option value="high">严格</option>
                   <option value="low">宽松</option>
                 </select>
@@ -542,7 +596,24 @@ function action(t: any, kind: string) {
             <p class="failure" v-if="form.access === 'full'">
               完全访问可在无人值守时修改文件或执行命令，仅用于信任的任务。
             </p>
-            <div class="tools">
+            <label v-if="owner && (studioOffline || originallyNative || form.nativeTools)" class="check">
+              <input v-model="form.nativeTools" type="checkbox" @change="switchTools" />
+              使用本机工具（无需 Studio）
+            </label>
+            <p class="hint" v-if="disablingNative">保存后将撤回授权并移除工具、知识库和连接器。任务将按普通对话运行。</p>
+            <div v-if="form.nativeTools" class="stack callout">
+              <p>请指定支持工具的模型并使用严格沙盒。仅启用联网搜索、检索和所选连接器中已设为始终允许的工具。变更权限后需重新授权。</p>
+              <label class="check"><input v-model="form.tools" type="checkbox" value="search_knowledge_base" />检索知识库</label>
+              <select v-if="form.tools.includes('search_knowledge_base')" v-model="form.knowledgeId" :required="form.authorizeTools">
+                <option value="">请选择知识库</option>
+                <option v-for="b in books" :value="b.id">{{ b.name }}</option>
+              </select>
+              <label class="check">
+                <input v-model="form.authorizeTools" type="checkbox" />
+                明确允许此任务无人值守调用所选工具，并允许向所选服务或外部模型发送参数、文档片段和结果。未勾选保存会撤回授权。
+              </label>
+            </div>
+            <div v-if="!disablingNative" class="tools">
               <label class="check" v-for="(label, k) in toolOptions" :title="k === 'computer' ? computer : ''">
                 <input
                   type="checkbox"
@@ -553,7 +624,7 @@ function action(t: any, kind: string) {
                 {{ label }}
               </label>
             </div>
-            <label>
+            <label v-if="!disablingNative">
               允许的技能
               <input v-model="form.skills" placeholder="名称以逗号分隔，* 代表全部" />
             </label>

@@ -162,10 +162,10 @@ const mac = computed(() => engine.value?.platform === 'darwin')
           <section class="panel stack">
             <div class="between">
               <h2>BQTrain</h2>
-              <span class="badge">0.2.0</span>
+              <span class="badge">0.4.0</span>
             </div>
             <p class="hint">
-              桌面端使用 Go、Wails 和 Vue。本机 Go 网关负责 GGUF、外部模型对话、下载、监控和定时任务。训练等功能需要单独启动 Studio。
+              桌面端使用 Go、Wails 和 Vue。本机 Go 网关负责 GGUF、MLX、本机兼容 API、外部模型对话、MCP、搜索、文档检索、下载、监控和定时任务。训练等功能需要单独启动 Studio。
             </p>
             <div class="tools">
               <button @click="navigate('runtime')" class="secondary">管理运行环境</button>

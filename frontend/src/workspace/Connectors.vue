@@ -17,11 +17,13 @@ import {
   Upload,
   Wrench,
 } from 'lucide-vue-next'
-import { api, confirmAction, copy, engine, external, notify } from '../api'
+import SearchConfig from './SearchConfig.vue'
+import { studioConnected, api, confirmAction, copy, engine, external, notify } from '../api'
 import { errorText, esc, useLoad, useAction } from './common'
 import Blank from './Blank.vue'
 import Sheet from './Sheet.vue'
 import ConnectorForm from './ConnectorForm.vue'
+const native = computed(() => !studioConnected())
 const base = '/api/mcp/servers'
 const current = ref('mine'),
   search = ref(''),
@@ -132,6 +134,7 @@ function manage(s: any, refresh = false) {
     try {
       if (refresh) {
         const report = await api(path(s) + '/refresh', {})
+        if (report.server) chosen.value = s = report.server
         if (!report.ok)
           throw new Error(report.error || (report.sign_in_required ? '请先登录' : '工具列表刷新失败'))
       }
@@ -155,7 +158,7 @@ function saveTools() {
       !(await confirmAction('始终允许的工具可能在未经逐次确认的情况下执行。保存这些权限？'))
     )
       return
-    await api(path(chosen.value), { disabled_tools: disabled.value, tool_permissions: changed }, 'PUT')
+    await api(path(chosen.value), { disabled_tools: disabled.value, tool_permissions: changed, if_updated_at: native.value ? chosen.value.updated_at : undefined }, 'PUT')
     close()
     notify('工具权限已保存')
     await reload()
@@ -271,7 +274,7 @@ function importLocal(s: any) {
         <p>管理模型可用的 MCP 服务、开发工具和登录授权。</p>
       </div>
       <div class="row">
-        <button class="secondary" @click="startImport">
+        <button v-if="!native" class="secondary" @click="startImport">
           <Upload :size="15" />
           导入
         </button>
@@ -281,7 +284,9 @@ function importLocal(s: any) {
         </button>
       </div>
     </div>
-    <div class="tabs-row">
+    <SearchConfig v-if="native" />
+    <p class="hint" v-if="native">本机连接独立保存。添加后请刷新工具并检查权限。OAuth、目录导入和内置应用可在手动启动 Studio 后使用。</p>
+    <div class="tabs-row" v-if="!native">
       <button
         v-for="(v, k) in { mine: '我的连接', catalog: '应用目录', tools: '本地工具' }"
         :class="{ active: current === k }"
@@ -347,7 +352,7 @@ function importLocal(s: any) {
               <RefreshCw :size="13" />
               刷新工具
             </button>
-            <button @click="action(s, 'clear-data')" :disabled="busy">清除数据</button>
+            <button @click="action(s, 'clear-data')" :disabled="busy">{{ native ? '清除凭据和权限' : '清除数据' }}</button>
             <div class="fill" />
             <template v-if="s.use_oauth">
               <button v-if="auth(s)?.state === 'signed_in'" @click="action(s, 'oauth/sign-out')">
@@ -367,9 +372,9 @@ function importLocal(s: any) {
         v-else
         :icon="Cable"
         :title="search ? '没有匹配的连接器' : '还没有连接器'"
-        info="从应用目录选择服务，或添加自己的 HTTP 与 stdio 服务器。"
+        info="请添加可信的 HTTP 或 stdio 服务器。"
       >
-        <button
+        <button v-if="!native"
           class="secondary"
           @click="
             () => {
@@ -458,7 +463,7 @@ function importLocal(s: any) {
               <pre class="code">{{ JSON.stringify(t.inputSchema, null, 2) }}</pre>
             </details>
             <select class="perm" v-model="permissions[t.name]" :disabled="disabled.includes(t.name)">
-              <option value="changes">按变更询问</option>
+              <option value="changes">{{ native ? '每次询问（默认）' : '按变更询问' }}</option>
               <option value="ask">每次询问</option>
               <option value="allow">始终允许</option>
             </select>

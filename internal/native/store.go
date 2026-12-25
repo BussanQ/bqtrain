@@ -148,17 +148,22 @@ func (s *Service) secret(store secretStore, kind, scope, save string) (string, e
 
 const overrides = "openai_api_auto_switch_overrides"
 
+func (s *Service) savedMLX(v weight) bool {
+	prefs, _ := s.override(v.path, v.q)
+	return prefs["engine"] == "mlx-lm"
+}
+
 func (s *Service) override(id, q string) (M, string) {
 	all := obj(s.get(overrides, nil))
 	keys := []string{id + ":" + q, id}
-	if gguf(id) && filepath.IsAbs(id) {
-		if q == "" {
+	if filepath.IsAbs(id) {
+		if gguf(id) && q == "" {
 			q = quant(id)
 			keys = append(keys, id+":"+q)
 		}
 		for _, w := range s.inventory() {
 			if id == w.path && w.repo != "" {
-				if snap := snapshotRoot(w.path); snap != "" {
+				if snap := snapshotRoot(join(w.path, "config.json")); snap != "" {
 					keys = append(keys, snap+":"+q, snap)
 				}
 				keys = append(keys, w.repo+":"+q, w.repo)
@@ -177,7 +182,7 @@ func (s *Service) override(id, q string) (M, string) {
 func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (any, error) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	if c != nil && p != "settings/hub" && p != "settings/hub/source" && p != "settings/hugging-face-token" && p != "settings/download-transport" && p != "settings/download-speed-limit" && p != "settings/llama-cpp-path" {
+	if c != nil && p != "settings/multi-model" && p != "settings/openai-auto-switch/overrides" && p != "settings/hub" && p != "settings/hub/source" && p != "settings/hugging-face-token" && p != "settings/download-transport" && p != "settings/download-speed-limit" && p != "settings/llama-cpp-path" {
 		return nil, pass
 	}
 	put := r.Method == "PUT"
@@ -284,7 +289,7 @@ func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (an
 				}
 				if len(s.models) > 1 {
 					for _, extra := range s.models[1:] {
-						extra.cancel()
+						extra.stop()
 					}
 				}
 				s.mu.Unlock()

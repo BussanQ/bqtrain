@@ -1,0 +1,271 @@
+package native
+
+import (
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+func smallFile(path string) []byte {
+	st, e := os.Stat(path)
+	if e != nil || !st.Mode().IsRegular() || st.Size() > 8<<20 {
+		return nil
+	}
+	f, e := os.Open(path)
+	if e != nil {
+		return nil
+	}
+	defer f.Close()
+	b, _ := io.ReadAll(io.LimitReader(f, 8<<20))
+	return b
+}
+func configAt(path string) M {
+	var m M
+	if json.Unmarshal(smallFile(path), &m) != nil {
+		return nil
+	}
+	return m
+}
+
+var mlxLabel = regexp.MustCompile("(?i)(^|[-_./])mlx($|[-_./])")
+var tensorShard = regexp.MustCompile(`^(.*)-([0-9]{5})-of-([0-9]{5})\.safetensors$`)
+
+func (v weight) nativeMLX(engine string) bool {
+	if engine == "mlx-lm" {
+		return v.format == "mlx" || v.format == "safetensors"
+	}
+	if v.format != "mlx" || engine != "" && engine != "auto" && engine != "mlx" {
+		return false
+	}
+	info, _ := v.metadata()
+	return info["vision_config"] != true && info["model_file"] == nil
+}
+
+func (srv *server) displayName() string {
+	if srv.name != "" {
+		return srv.name
+	}
+	return filepath.Base(srv.file)
+}
+
+func visionProjector(path string) bool {
+	if path == "" {
+		return false
+	}
+	info, e := readHeader(path)
+	return e == nil && (info["general.architecture"] == "clip" || info["general.type"] == "mmproj")
+}
+
+// A converted, unquantized checkpoint need not have an MLX directory
+// name. Read only the bounded metadata header of its first tensor file.
+func tensorFormat(files []string) string {
+	for _, name := range files {
+		if filepath.Ext(name) != ".safetensors" {
+			continue
+		}
+		f, err := os.Open(name)
+		if err != nil {
+			return ""
+		}
+		defer f.Close()
+		var length uint64
+		if binary.Read(f, binary.LittleEndian, &length) != nil || length == 0 || length > 8<<20 {
+			return ""
+		}
+		var head struct {
+			Metadata map[string]string `json:"__metadata__"`
+		}
+		if json.NewDecoder(io.LimitReader(f, int64(length))).Decode(&head) != nil {
+			return ""
+		}
+		return head.Metadata["format"]
+	}
+	return ""
+}
+
+func (w *weight) classifyCheckpoint(config bool) {
+	cfg := configAt(join(w.path, "config.json"))
+	quant := obj(cfg["quantization"])
+	if len(quant) == 0 {
+		quant = obj(cfg["quantization_config"])
+	}
+	if config && w.format == "safetensors" && (str(quant, "quant_method") == "mlx" ||
+		num(quant, "group_size") > 0 && num(quant, "bits") > 0 && str(quant, "quant_method") == "" && cfg["quantization"] != nil ||
+		msPrecision.MatchString(filepath.Base(w.path)) || mlxLabel.MatchString(w.repo+"/"+filepath.Base(w.path)) || w.source == "omlx" || tensorFormat(w.parts) == "mlx") {
+		w.format = "mlx"
+		if msPrecision.MatchString(filepath.Base(w.path)) {
+			w.q = filepath.Base(w.path)
+		}
+	}
+	index := join(w.path, "model.safetensors.index.json")
+	if _, err := os.Stat(index); err == nil {
+		files := obj(configAt(index)["weight_map"])
+		if len(files) == 0 {
+			w.partial = true
+		}
+		seen := map[string]bool{}
+		for _, v := range files {
+			name, _ := v.(string)
+			if seen[name] {
+				continue
+			}
+			seen[name] = true
+			if !filepath.IsLocal(name) || filepath.Base(name) != name {
+				w.partial = true
+				break
+			}
+			if st, e := os.Stat(join(w.path, name)); e != nil || !st.Mode().IsRegular() || st.Size() == 0 {
+				w.partial = true
+				break
+			}
+		}
+	}
+	groups := map[string]int{}
+	for _, path := range w.parts {
+		if a := tensorShard.FindStringSubmatch(filepath.Base(path)); a != nil {
+			groups[a[1]+":"+a[3]]++
+		}
+	}
+	for _, path := range w.parts {
+		if a := tensorShard.FindStringSubmatch(filepath.Base(path)); a != nil {
+			count, _ := strconv.Atoi(a[3])
+			part, _ := strconv.Atoi(a[2])
+			if part < 1 || part > count || count != groups[a[1]+":"+a[3]] {
+				w.partial = true
+			}
+		}
+	}
+}
+
+func (s *Service) checkpoint(id, q string) (weight, bool) {
+	if gguf(id) {
+		return weight{}, false
+	}
+	if filepath.IsAbs(id) {
+		base := id
+		if strings.HasSuffix(base, ".safetensors") {
+			if st, e := os.Stat(base); e != nil || !st.Mode().IsRegular() {
+				return weight{}, false
+			}
+			base = filepath.Dir(base)
+		}
+		if q != "" && msPrecision.MatchString(q) && filepath.Base(base) != q {
+			if v, ok := checkpointWeight(join(base, q), "custom", "", ""); ok {
+				return v, true
+			}
+		}
+		if v, ok := checkpointWeight(base, "custom", "", ""); ok && (q == "" || q == v.q) && v.format != "safetensors" {
+			return v, true
+		}
+	}
+	for _, v := range s.inventory() {
+		if v.format == "gguf" || q != "" && !strings.EqualFold(v.q, q) {
+			continue
+		}
+		if v.path == id || v.repo == id || v.cache == id || snapshotRoot(join(v.path, "config.json")) == id || filepath.IsAbs(id) && v.path == filepath.Dir(id) && strings.HasSuffix(id, ".safetensors") {
+			return v, true
+		}
+	}
+	if filepath.IsAbs(id) && q == "" {
+		if strings.HasSuffix(id, ".safetensors") {
+			id = filepath.Dir(id)
+		}
+		return checkpointWeight(id, "custom", "", "")
+	}
+	return weight{}, false
+}
+
+func (v weight) metadata() (M, error) {
+	if v.format == "gguf" {
+		return readHeader(v.path)
+	}
+	cfg := configAt(join(v.path, "config.json"))
+	text := obj(cfg["text_config"])
+	if len(text) == 0 {
+		text = cfg
+	}
+	tok := configAt(join(v.path, "tokenizer_config.json"))
+	template := str(tok, "chat_template")
+	if b := smallFile(join(v.path, "chat_template.jinja")); len(b) > 0 {
+		template = string(b)
+	}
+	info := M{"tokenizer.chat_template": template, "vision_config": len(obj(cfg["vision_config"])) > 0,
+		"model_file": cfg["model_file"], "model_type": cfg["model_type"], "embedding_length": text["hidden_size"], "attention.head_count": text["num_attention_heads"],
+		"attention.head_count_kv": text["num_key_value_heads"], "block_count": text["num_hidden_layers"], "head_dim": text["head_dim"]}
+	for _, n := range []int{num(text, "max_position_embeddings"), num(text, "n_positions"), num(text, "seq_length"), num(cfg, "max_position_embeddings"), num(tok, "model_max_length")} {
+		if n > 0 && n <= 1<<24 {
+			info["context_length"] = n
+			break
+		}
+	}
+	return info, nil
+}
+
+func window(info M) int {
+	if n := num(info, "context_length"); n > 0 && n <= 1<<24 {
+		return n
+	}
+	return 4096
+}
+
+func templateTools(template string) bool {
+	return strings.Contains(template, "tools") && strings.Contains(template, "tool_call")
+}
+
+func (s *Service) describe(v weight, row M) M {
+	info, _ := v.metadata()
+	row["model_format"] = v.format
+	row["context_length"] = window(info)
+	row["context_estimated"] = num(info, "context_length") != window(info)
+	caps := obj(row["capabilities"])
+	row["engine"] = "studio"
+	if v.format == "gguf" && info["general.type"] == "adapter" {
+		row["model_format"] = "adapter"
+		caps["can_chat"] = false
+		row["engine"] = "llama.cpp · LoRA"
+	} else if v.format == "gguf" {
+		row["engine"] = "llama.cpp"
+		caps["vision"] = visionProjector(sidecar(v.path, "mmproj"))
+		caps["tools"] = s.cfg.Tools && templateTools(str(info, "tokenizer.chat_template"))
+	} else if (v.format == "mlx" || v.format == "safetensors") && info["vision_config"] != true && info["model_file"] == nil &&
+		(v.format == "mlx" || s.savedMLX(v)) {
+		row["engine"] = "mlx-lm"
+		caps["vision"] = false
+		caps["tools"] = false
+	}
+	caps["supports_vision"] = caps["vision"] == true || info["vision_config"] == true
+	caps["template_tools"] = templateTools(str(info, "tokenizer.chat_template"))
+	row["capabilities"] = caps
+	return row
+}
+
+func checkMLX(v weight, info, m M) error {
+	if v.partial {
+		return errors.New("MLX 权重分片不完整")
+	}
+	if info["model_file"] != nil {
+		return errors.New("独立 MLX 禁止自定义模型代码，请使用 Studio 进行审查")
+	}
+	if str(info, "model_type") == "" {
+		return errors.New("config.json 缺少 model_type")
+	}
+	if info["vision_config"] == true {
+		return errors.New("独立 mlx-lm 仅支持文本模型，多模态模型请使用 Studio")
+	}
+	if str(m, "chat_template_override") == "" && str(info, "tokenizer.chat_template") == "" {
+		return errors.New("未找到对话模板，请在启动参数指定模板")
+	}
+	if num(m, "max_seq_length") > window(info) {
+		return errors.New("上下文长度超过模型窗口")
+	}
+	if num(m, "n_parallel") > 1 {
+		return errors.New("独立 mlx-lm 每个进程仅支持单路推理")
+	}
+	return nil
+}

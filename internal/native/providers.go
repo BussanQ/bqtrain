@@ -18,7 +18,7 @@ import (
 // OwnerRoute lets ordinary owner requests reach Go even in Studio inference mode.
 // Unsupported actions still fall through to the authenticated Studio client.
 func OwnerRoute(path string) bool {
-	return strings.HasPrefix(path, "/api/providers/") || strings.HasPrefix(path, "/api/chat/") || strings.HasPrefix(path, "/api/inference/chat") || path == "/api/inference/cancel" || path == "/api/inference/active-generations" || path == "/v1/chat/completions"
+	return strings.HasPrefix(path, "/api/inference/tool-") || path == "/api/settings/native-runtime" || strings.HasPrefix(path, "/api/providers/") || strings.HasPrefix(path, "/api/chat/") || strings.HasPrefix(path, "/api/inference/chat") || path == "/api/inference/cancel" || path == "/api/inference/active-generations" || path == "/v1/chat/completions"
 }
 
 const providerKey = "provider_api_key"
@@ -188,7 +188,11 @@ func (s *Service) providers(r *http.Request, path string, m M, c *studio.Client)
 				if _, e = tx.Exec("DELETE FROM llm_providers WHERE id=?", id); e != nil {
 					return nil, e
 				}
-				return M{"success": true}, tx.Commit()
+				e = tx.Commit()
+				if e == nil {
+					s.revoke("provider:" + id)
+				}
+				return M{"success": true}, e
 			case "PUT":
 			default:
 				return nil, errors.New("提供商操作无效")
@@ -312,7 +316,11 @@ func (s *Service) providers(r *http.Request, path string, m M, c *studio.Client)
 	if e != nil {
 		return nil, e
 	}
-	return p, tx.Commit()
+	e = tx.Commit()
+	if e == nil {
+		s.revoke("provider:" + id)
+	}
+	return p, e
 }
 
 var headerName = regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")

@@ -53,7 +53,7 @@ func readHeader(path string) (M, error) {
 		}
 		switch kind {
 		case 8:
-			keep := key == "tokenizer.chat_template" || key == "general.architecture"
+			keep := key == "tokenizer.chat_template" || key == "general.architecture" || key == "general.type"
 			v, e := text(keep)
 			if e != nil {
 				return nil, invalid
@@ -93,17 +93,56 @@ func readHeader(path string) (M, error) {
 	return info, nil
 }
 
+func readBaseGGUF(path string) (M, error) {
+	info, err := readHeader(path)
+	if info["general.type"] == "adapter" || info["general.type"] == "mmproj" || companion(path) != "" {
+		return nil, errors.New("GGUF 附件需要与基础模型一起加载")
+	}
+	return info, err
+}
+
 func estimate(v weight, meta, m M) M {
 	n := num(m, "n_ctx")
+	if n == 0 {
+		n = num(m, "max_seq_length")
+	}
 	fixed := n > 0
 	if !fixed {
-		n = num(meta, "context_length")
-		if n == 0 {
-			n = 4096
+		n = window(meta)
+	}
+	if v.format == "mlx" || v.format == "safetensors" {
+		m = M{}
+	}
+	if v.format == "gguf" {
+		var files []string
+		if m["disable_vision"] != true {
+			files = append(files, sidecar(v.path, "mmproj"))
+		}
+		if precision := str(m, "engram_precision"); precision != "" {
+			files = append(files, engramPath(v.path, precision))
+		}
+		if draft := str(m, "spec_draft_model"); draft != "" {
+			files = append(files, draft)
+		}
+		args := list(m["llama_extra_args"])
+		for i, arg := range args {
+			if (arg == "--lora" || arg == "--lora-scaled") && i+1 < len(args) {
+				if file, ok := args[i+1].(string); ok {
+					files = append(files, file)
+				}
+			}
+		}
+		for _, path := range files {
+			if st, e := os.Stat(path); e == nil && st.Mode().IsRegular() {
+				v.size += st.Size()
+			}
 		}
 	}
 	heads := max(1, num(meta, "attention.head_count"))
 	dim := num(meta, "embedding_length") / heads
+	if num(meta, "head_dim") > 0 {
+		dim = num(meta, "head_dim")
+	}
 	kvheads := num(meta, "attention.head_count_kv")
 	if kvheads == 0 {
 		kvheads = heads
@@ -119,7 +158,10 @@ func estimate(v weight, meta, m M) M {
 	case "q5_0", "q5_1":
 		size = 0.75
 	}
-	kv := int64(float64(2*dim*kvheads*num(meta, "block_count")*n*max(1, num(m, "n_parallel"))) * size)
+	if num(meta, "attention.head_count") <= 0 || kvheads > 1<<20 || dim > 1<<20 || num(meta, "block_count") > 1<<16 || kvheads < 0 || dim < 0 || num(meta, "block_count") < 0 {
+		dim = 0
+	}
+	kv := int64(2 * float64(dim) * float64(kvheads) * float64(num(meta, "block_count")) * float64(n) * float64(max(1, num(m, "n_parallel"))) * size)
 	compute := int64(4 * max(512, num(m, "n_ubatch")) * num(meta, "embedding_length") * 4)
 	total := v.size + kv + compute
 	gpu := total

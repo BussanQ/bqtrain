@@ -43,6 +43,11 @@ func (a *App) startLocal(ctx context.Context, root string, cfg studio.Config) (*
 		return nil, err
 	}
 	l.native = n
+	n.OwnerActive = func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		return a.local == l && a.state.Phase == "running" && !l.stopping && ((!l.loginRequired && a.client == nil) || a.state.ManagedLogin && !a.state.StudioLogin)
+	}
 	n.ToolClient = func(ctx context.Context) (*studio.Client, error) {
 		c, err := a.connected()
 		if err != nil {
@@ -175,7 +180,7 @@ func (a *App) StopStudio() error {
 	}
 	done, login := l.exited, a.state.StudioLogin
 	a.mu.Unlock()
-	warning := "停止 Python Studio 会中断正在使用 Studio 的操作、工具调用和定时任务。Go 网关与原生 GGUF 模型将继续运行。"
+	warning := "停止 Python Studio 会中断正在使用 Studio 的操作、工具调用和定时任务。Go 网关与原生 GGUF、MLX 模型将继续运行。"
 	if c != nil && !login {
 		warning += serviceWarning(a.ctx, c, true)
 	}

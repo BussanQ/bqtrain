@@ -145,25 +145,45 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 	if id == "" {
 		id = randomID()
 	}
+	if p == "/v1/chat/completions" && (req["enable_tools"] == true || req["native_tools"] == true || req["mcp_enabled"] == true) {
+		return nil, noAccess
+	}
+	if c == nil && req["enable_tools"] == true && req["native_tools"] == nil && p != "inference/chat/count_tokens" {
+		req["native_tools"] = true
+	}
+	nativeTools := req["native_tools"] == true && req["enable_tools"] == true
+	if nativeTools && (len(list(req["tools"])) > 0 || req["provider_base_url"] != nil || req["encrypted_api_key"] != nil) {
+		return nil, noAccess
+	}
+	if nativeTools && (!s.owner() || !s.cfg.Tools) {
+		return nil, noAccess
+	}
 	model := str(req, "model")
 	var srv *server
 	if str(req, "provider_id") != "" || str(req, "external_model") != "" {
-		if req["enable_tools"] == true || req["mcp_enabled"] == true || len(list(req["tools"])) > 0 || p == "inference/chat/count_tokens" {
+		if !nativeTools && (req["enable_tools"] == true || req["mcp_enabled"] == true) || len(list(req["tools"])) > 0 || p == "inference/chat/count_tokens" {
 			return nil, pass
 		}
 		model = str(req, "external_model")
 		var err error
 		srv, err = s.externalServer(str(req, "provider_id"), model)
+		if nativeTools && err == pass {
+			return nil, unsupportedTools
+		}
 		if err != nil {
 			return nil, err
 		}
+		if v := req["provider_version"]; v != nil && v != srv.external.config["updated_at"] {
+			return nil, errors.New("提供商配置已改变，请重新选择并确认分享范围")
+		}
+		delete(req, "provider_version")
 		if v := req["provider_type"]; v != nil && v != srv.external.config["provider_type"] {
 			return nil, errors.New("提供商配置已更改，请重新选择模型")
 		}
 	}
 	s.mu.Lock()
 	if srv == nil {
-		if c != nil && s.cfg.StudioInference && len(s.models) == 0 && s.loading == nil {
+		if !nativeTools && c != nil && s.cfg.StudioInference && len(s.models) == 0 && s.loading == nil {
 			s.mu.Unlock()
 			return nil, pass
 		}
@@ -171,7 +191,7 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 	}
 	if srv == nil {
 		s.mu.Unlock()
-		if c != nil && !gguf(model) {
+		if !nativeTools && c != nil && !gguf(model) {
 			return nil, pass
 		}
 		return nil, errors.New("请求的本地模型未加载，请先加载模型")
@@ -180,7 +200,7 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 		s.mu.Unlock()
 		return nil, errors.New("生成标识重复")
 	}
-	if s.loading != nil && srv.external == nil {
+	if srv.stopping {
 		s.mu.Unlock()
 		return nil, errors.New("正在切换模型")
 	}
@@ -191,7 +211,7 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 	ctx, cancel := context.WithCancel(parent)
 	s.active[id] = &generation{srv: srv, cancel: cancel}
 	s.mu.Unlock()
-	release := func() { cancel(); s.mu.Lock(); delete(s.active, id); s.mu.Unlock() }
+	release := func() { cancel(); s.releaseGeneration(id) }
 	if p == base {
 		req["cancel_id"] = id
 		req["thread_id"] = m["threadId"]
@@ -309,11 +329,20 @@ func (b *timedResponse) Close() error {
 }
 
 func (s *Service) complete(ctx context.Context, srv *server, m M) (*http.Response, error) {
+	delete(m, "native_citations")
+	if m["native_tools"] == true && m["enable_tools"] == true {
+		return s.agentResponse(ctx, srv, m), nil
+	}
+	delete(m, "native_tools")
+	delete(m, "share_tool_results")
 	if srv.external != nil {
 		m["model"] = srv.id
 		return srv.external.complete(ctx, m)
 	}
 	if m["enable_tools"] == true {
+		if srv.engine == "mlx-lm" {
+			return nil, errors.New("独立 MLX 仅支持文本对话，请关闭工具")
+		}
 		return s.toolCompletion(ctx, srv, m)
 	}
 	m["model"] = srv.alias
@@ -379,6 +408,9 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 	req["stream"] = true
 	parts := []M{}
 	usage := M{"model": srv.id}
+	if refs := list(req["native_citations"]); len(refs) > 0 && len(encode(refs)) <= 20000 {
+		usage["citations"] = refs
+	}
 	lastSave := time.Now()
 	var finish string
 	consume := func() error {
@@ -389,7 +421,7 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 		defer res.Body.Close()
 		if res.StatusCode != 200 {
 			raw, _ := io.ReadAll(io.LimitReader(res.Body, 2000))
-			return fmt.Errorf("llama-server HTTP %d %s", res.StatusCode, raw)
+			return fmt.Errorf("%s HTTP %d %s", srv.engine, res.StatusCode, raw)
 		}
 		scan := bufio.NewScanner(res.Body)
 		scan.Buffer(make([]byte, 65536), 16<<20)
@@ -452,6 +484,13 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 		return errors.New("推理连接提前结束")
 	}
 	e := consume()
+	for _, part := range parts {
+		if part["pending"] == true {
+			part["pending"] = false
+			part["isError"] = true
+			part["result"] = "调用已停止"
+		}
+	}
 	j.mu.Lock()
 	j.status = "completed"
 	j.ended = now()

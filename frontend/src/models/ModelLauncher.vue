@@ -30,6 +30,8 @@ interface MemoryQuote {
   context_is_pinned: boolean
 }
 interface Validation {
+  warning?: string
+  context_estimated?: boolean
   valid: boolean
   message: string
   is_vision?: boolean
@@ -52,6 +54,8 @@ const props = defineProps<{
   variant?: string
   engram?: string
   isGGUF?: boolean
+  format?: string
+  nativeEngine?: string
   isLora?: boolean
   remote?: boolean
   localPath?: string
@@ -124,6 +128,8 @@ async function readSaved() {
   saved.value = result.resolved || {}
   savedKey.value = result.resolved_key || ''
   prefs.value = readLaunch(saved.value)
+  if (nativeMLX.value) prefs.value.engine = 'mlx-lm'
+  if (nativeGGUF.value) prefs.value.engine = 'llama.cpp'
   prefsReady.value = true
 }
 async function run(label: string, fn: () => Promise<void>) {
@@ -138,10 +144,14 @@ async function run(label: string, fn: () => Promise<void>) {
     busy.value = ''
   }
 }
-const needsStudio = computed(() => !props.isGGUF && !studioConnected())
+const preferMLX = ref(false)
+const localOwner = computed(() => !engine.value?.config.remote && (!studioConnected() || engine.value?.managedLogin) && !(studioConnected() && engine.value?.config.studioInference))
+const nativeMLX = computed(() => localOwner.value && (preferMLX.value || props.nativeEngine === 'mlx-lm'))
+const nativeGGUF = computed(() => localOwner.value && props.isGGUF)
+const needsStudio = computed(() => !props.isGGUF && !nativeMLX.value && !studioConnected())
 watch(needsStudio, async (waiting) => {
   if (waiting) return
-  if (studioConnected())
+  if (studioConnected() && !nativeMLX.value && !nativeGGUF.value)
     void api<ManagedEngine[]>(
       '/api/engines',
       undefined,
@@ -165,6 +175,8 @@ function withModel() {
   const settings = launchBody(prefs.value)
   return {
     ...settings,
+    ...(nativeMLX.value ? { n_parallel: 1, cache_type_kv: undefined, gpu_memory_mode: 'auto', n_ubatch: undefined } : {}),
+    engine: nativeMLX.value ? 'mlx-lm' : nativeGGUF.value ? 'llama.cpp' : settings.engine,
     model_path: props.model,
     gguf_variant: props.variant || undefined,
     engram_precision: props.engram || undefined,
@@ -180,7 +192,7 @@ function getTemplate() {
   return run('template', async () => {
     if (prefs.value.chat_template_override && !(await confirmAction('覆盖当前模板编辑内容？'))) return
     const data = await api<{ chat_template?: string }>(
-      '/api/picker/chat-template/' + encodeURIComponent(props.model) + '?' + query({ gguf_variant: props.variant })
+      '/api/picker/chat-template/' + encodeURIComponent(props.model) + '?' + query({ gguf_variant: props.variant, engine: nativeMLX.value ? 'mlx-lm' : undefined })
     )
     if (!data.chat_template) throw new Error('模型没有可读取的默认模板。')
     prefs.value.chat_template_override = data.chat_template
@@ -217,7 +229,7 @@ function clear() {
       if (!(await confirmAction('删除 ' + savedKey.value + ' 的启动偏好并恢复默认值？'))) return
       await api(overrideURL, { model_id: savedKey.value, remove: true }, 'PUT')
       await readSaved()
-    } else prefs.value = readLaunch()
+    } else prefs.value = readLaunch({ engine: nativeMLX.value ? 'mlx-lm' : nativeGGUF.value ? 'llama.cpp' : 'auto' })
   })
 }
 async function sample(id: string) {
@@ -259,7 +271,7 @@ function load() {
           trust_remote_code: !!fingerprint.value,
           approved_remote_code_fingerprint: fingerprint.value || undefined,
           load_request_id: id,
-          require_idle: true,
+          require_idle: !alongside.value,
           alongside: alongside.value,
           force_reload: reload.value,
           is_lora: !!props.isLora,
@@ -291,9 +303,10 @@ async function cancel() {
 </script>
 <template>
   <CatalogDialog v-if="needsStudio" title="加载模型" :width="640" @close="emit('close')">
-    <ServicePrompt :title="name" reason="加载非 GGUF 模型需要 Python Studio">
+    <ServicePrompt :title="name" reason="此格式默认使用 Python Studio">
       启动后可继续设置加载参数，等待 Studio 的定时任务也可能开始。
     </ServicePrompt>
+    <button v-if="format === 'safetensors' && localOwner" class="secondary" @click="preferMLX = true">尝试用独立 mlx-lm 加载文本模型</button>
   </CatalogDialog>
   <CatalogDialog v-else title="加载模型" :width="740" :locked="lock" @close="emit('close')">
     <div v-if="settingWarning" class="note">{{ settingWarning }}</div>
@@ -315,12 +328,14 @@ async function cancel() {
         保存偏好
       </button>
     </div>
+    <p v-if="nativeMLX" class="note">独立 mlx-lm 仅支持文本，按权重原精度加载，单路生成。请先在「设置 → 推理与资源」指定 Python 并检测环境。</p>
     <form ref="form" @submit.prevent="load">
       <fieldset :disabled="lock || (!prefsReady && !settingWarning)" class="stack">
         <div class="fields">
           <label class="field">
             推理引擎
-            <select v-model="prefs.engine">
+            <input v-if="nativeMLX || nativeGGUF" readonly :value="nativeMLX ? 'mlx-lm' : 'llama.cpp'" />
+            <select v-else v-model="prefs.engine">
               <option value="auto">自动选择</option>
               <option
                 v-if="prefs.engine !== 'auto' && !engines.some((e) => e.engine === prefs.engine)"
@@ -342,11 +357,15 @@ async function cancel() {
             上下文长度（0 为自动）
             <input v-model.number="prefs.max_seq_length" min="0" max="1048576" type="number" required />
           </label>
-          <label class="field">
+          <label v-if="nativeGGUF" class="field">
+            随机种子
+            <input type="number" min="0" max="2147483647" placeholder="自动" v-model.number="prefs.engine_seed" />
+          </label>
+          <label v-if="!nativeMLX" class="field">
             并行请求数
             <input type="number" v-model.number="prefs.n_parallel" min="1" max="64" placeholder="自动" />
           </label>
-          <label class="field">
+          <label v-if="!nativeMLX" class="field">
             推测解码
             <select v-model="prefs.speculative_type">
               <option value="auto">自动</option>
@@ -362,11 +381,11 @@ async function cancel() {
           </label>
         </div>
         <div class="wrap-row checks">
-          <label class="check" v-if="!isGGUF">
+          <label class="check" v-if="!isGGUF && !nativeMLX">
             <input type="checkbox" v-model="prefs.load_in_4bit" />
             4 位量化
           </label>
-          <label class="check">
+          <label v-if="!nativeMLX" class="check">
             <input type="checkbox" v-model="prefs.disable_vision" />
             禁用视觉
           </label>
@@ -379,7 +398,7 @@ async function cancel() {
             强制重新加载
           </label>
         </div>
-        <details v-if="prefs.engine !== 'auto'" open>
+        <details v-if="!nativeMLX && !nativeGGUF && prefs.engine !== 'auto'" open>
           <summary>引擎参数</summary>
           <div class="fields">
             <label class="field">
@@ -446,7 +465,7 @@ async function cancel() {
             </template>
           </div>
         </details>
-        <details>
+        <details v-if="!nativeMLX">
           <summary>设备、内存与缓存</summary>
           <div class="fields">
             <label class="field">
@@ -506,7 +525,7 @@ async function cancel() {
             </label>
           </div>
         </details>
-        <details v-if="!isGGUF">
+        <details v-if="!isGGUF && !nativeMLX">
           <summary>Apple Silicon · MLX</summary>
           <div class="fields">
             <label class="field">
@@ -549,7 +568,7 @@ async function cancel() {
             <p class="hint wide">实验选项可能改变生成结果或影响精度。仅支持 MLX 的模型生效。</p>
           </div>
         </details>
-        <details v-if="!isGGUF">
+        <details v-if="!isGGUF && !nativeMLX">
           <summary>AMD NPU · FastFlowLM</summary>
           <div class="fields">
             <label class="field">
@@ -584,7 +603,7 @@ async function cancel() {
             <p class="hint">仅在兼容的 AMD NPU 设备上生效。</p>
           </div>
         </details>
-        <details>
+        <details v-if="!nativeMLX">
           <summary>提示批次、推理与高级设置</summary>
           <div class="fields">
             <label class="field">
@@ -648,7 +667,7 @@ async function cancel() {
         </details>
       </fieldset>
     </form>
-    <details v-if="!isGGUF" class="ft review" :open="reviewing">
+    <details v-if="!isGGUF && !nativeMLX" class="ft review" :open="reviewing">
       <summary>自定义模型代码审查{{ fingerprint ? ' · 已确认当前版本' : '' }}</summary>
       <fieldset :disabled="lock">
         <RemoteCode v-model="fingerprint" :name="model" token="" :path="localPath" />
@@ -663,7 +682,7 @@ async function cancel() {
         <span v-if="checked.is_vision" class="pill">视觉</span>
         <span v-if="checked.is_lora" class="pill">LoRA</span>
         <span v-if="checked.context_length" class="hint">
-          原生上下文 {{ checked.context_length.toLocaleString() }}
+          {{ checked.context_estimated ? '回退上下文' : '原生上下文' }} {{ checked.context_length.toLocaleString() }}
         </span>
         <span class="push" />
         <b v-if="quote?.available">
@@ -671,6 +690,7 @@ async function cancel() {
           {{ size(quote.total_bytes) }}
         </b>
       </div>
+      <p v-if="checked.warning" class="bad">{{ checked.warning }}</p>
       <p v-if="reviewing && !fingerprint" class="bad">该模型要求额外审查。请检查扫描结果并确认可信后加载。</p>
       <template v-if="quote?.available">
         <div class="estimate">

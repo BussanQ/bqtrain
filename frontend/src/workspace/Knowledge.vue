@@ -16,7 +16,7 @@ import {
   Loader2,
   Link2Off,
 } from 'lucide-vue-next'
-import { api, confirmAction, desktop, engine, navigate, upload, download, notify, route } from '../api'
+import { studioConnected, api, confirmAction, desktop, engine, navigate, upload, download, notify, route } from '../api'
 import { esc, date, useLoad, useAction, errorText } from './common'
 import Blank from './Blank.vue'
 import Sheet from './Sheet.vue'
@@ -47,6 +47,7 @@ const files = ref<HTMLInputElement>(),
   uploadProgress = ref('')
 const active = computed(() => bases.value.find((k) => k.id === selected.value))
 const owner = computed(() => props.project || selected.value)
+const nativeIndex = computed(() => !studioConnected())
 const root = '/api/rag/'
 const base = computed(() => root + (props.project ? 'projects/' : 'knowledge-bases/') + esc(owner.value))
 const local = computed(() => !engine.value?.config.remote && engine.value?.platform !== 'windows')
@@ -151,7 +152,7 @@ function add() {
         if (caption.value) data.append('caption', 'true')
         await upload(path, data)
       }
-      notify('已提交索引任务。首次使用可能需要下载嵌入模型。', 'info')
+      notify(nativeIndex.value ? '文档已在本机完成索引。' : '已提交索引任务。首次使用可能需要下载嵌入模型。', 'info')
     } finally {
       uploadProgress.value = ''
       await load()
@@ -239,7 +240,7 @@ async function search() {
         <p>为对话提供可检索的参考资料</p>
       </div>
       <div class="row">
-        <button class="secondary" @click="navigate('settings', { tab: 'embedding' })">
+        <button v-if="!nativeIndex" class="secondary" @click="navigate('settings', { tab: 'embedding' })">
           <Settings2 :size="15" />
           嵌入模型
         </button>
@@ -249,6 +250,7 @@ async function search() {
         </button>
       </div>
     </div>
+    <p class="hint" v-if="nativeIndex">本机离线向量索引 · 支持 UTF-8 文本、Markdown、CSV、JSON 与 DOCX，正文上限 1 MiB。同名上传替换旧索引，仅保留解析文本。Studio 的知识库和关联目录独立管理。</p>
     <div class="failure" v-if="error || unavailable">{{ error || unavailable }}</div>
     <div
       class="between callout"
@@ -263,7 +265,7 @@ async function search() {
       v-if="!owner"
       :loading="loading"
       title="创建第一个知识库"
-      info="上传文档或关联文件夹后，可以在对话中引用这些资料。"
+      info="上传文档后，可以在对话中引用这些资料。"
       :icon="BookOpenText"
     >
       <button v-if="!unavailable" class="secondary" @click="edit()">新建知识库</button>
@@ -296,7 +298,7 @@ async function search() {
             文档
             <span class="badge">{{ docs.length }}</span>
           </button>
-          <button :class="{ active: mode === 'folders' }" @click="mode = 'folders'">
+          <button v-if="!nativeIndex" :class="{ active: mode === 'folders' }" @click="mode = 'folders'">
             关联目录
             <span class="badge">{{ links.length }}</span>
           </button>
@@ -309,11 +311,11 @@ async function search() {
               {{ uploadProgress || '添加文档' }}
             </button>
             <input ref="files" hidden type="file" multiple @change="add" />
-            <label class="check">
+            <label v-if="!nativeIndex" class="check">
               <input type="checkbox" v-model="ocr" />
               启用 OCR
             </label>
-            <label class="check">
+            <label v-if="!nativeIndex" class="check">
               <input type="checkbox" v-model="caption" />
               图片描述
             </label>
@@ -332,7 +334,7 @@ async function search() {
               <span class="badge" :class="{ tinted: d.status === 'completed' }">
                 {{ stateNames[d.status] || d.status }}
               </span>
-              <button class="icon" title="保存文件" @click="saveDoc(d)"><Download :size="15" /></button>
+              <button v-if="!nativeIndex" class="icon" title="保存文件" @click="saveDoc(d)"><Download :size="15" /></button>
               <button class="icon danger" title="移除文档" :disabled="d.managed" @click="removeDoc(d)">
                 <Trash2 :size="15" />
               </button>
@@ -341,7 +343,7 @@ async function search() {
           <Blank
             v-else
             title="还没有文档"
-            info="可上传 PDF、文本或办公文档，首次生成向量时可能需要下载嵌入模型。"
+            :info="nativeIndex ? '可上传 UTF-8 文本或 DOCX 文件，无需下载嵌入模型。' : '可上传 PDF、文本或办公文档，首次生成向量时可能需要下载嵌入模型。'"
           />
         </template>
         <template v-else-if="mode === 'folders'">
