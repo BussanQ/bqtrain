@@ -44,6 +44,12 @@ import Activity from './workspace/Activity.vue'
 const error = ref('')
 const loading = computed(() => !error.value && (!engine.value || engine.value.phase === 'starting'))
 const current = computed(() => pages.find((p) => p.id === route.page) || pages[0])
+const currentParent = computed(() => pages.find((p) => p.children?.some((child) => child.id === route.page)))
+function activeNav(id: string) {
+  return id === route.page ||
+    (id === currentParent.value?.id && prefs.collapsedMenus[id]) ||
+    (id === 'more' && extra.some((page) => page.id === route.page))
+}
 const needsService = computed(() => {
   if (current.value.id === 'runtime') return false
   if (!connected()) return true
@@ -202,6 +208,8 @@ if (pages.some((p) => p.id === prefs.landing)) route.page = prefs.landing
 watch(
   () => route.key,
   () => {
+    const parent = currentParent.value
+    if (parent && prefs.collapsedMenus[parent.id]) prefs.collapsedMenus[parent.id] = false
     if (!travel) {
       const previous = history.value[index.value]
       if (
@@ -287,18 +295,52 @@ onUnmounted(() => {
       <nav aria-label="主导航">
         <div v-for="group in groups" :key="group.name" class="rail-group">
           <div class="group-label">{{ group.name }}</div>
-          <button
-            v-for="p in group.items"
-            :key="p.id"
-            class="nav-btn"
-            :title="p.title"
-            :class="{ active: p.id === route.page || (p.id === 'more' && extra.some((e) => e.id === route.page)) }"
-            @click="navigate(p.id)"
-          >
-            <component :is="p.icon" :size="17" />
-            <span>{{ p.title }}</span>
-            <i v-if="p.id === 'train' && trainingLabel" class="led active-led"></i>
-          </button>
+          <template v-for="p in group.items" :key="p.id">
+            <div class="nav-row">
+              <button
+                class="nav-btn"
+                :title="p.title"
+                :class="{ active: activeNav(p.id) }"
+                :aria-current="p.id === route.page ? 'page' : undefined"
+                @click="navigate(p.id)"
+              >
+                <component :is="p.icon" :size="17" />
+                <span>{{ p.title }}</span>
+                <i v-if="p.id === 'train' && trainingLabel" class="led active-led"></i>
+              </button>
+              <button
+                v-if="p.children"
+                class="nav-toggle"
+                :title="(prefs.collapsedMenus[p.id] ? '展开' : '收起') + p.title + '子菜单'"
+                :aria-controls="'submenu-' + p.id"
+                :aria-expanded="!prefs.collapsedMenus[p.id]"
+                @click="prefs.collapsedMenus[p.id] = !prefs.collapsedMenus[p.id]"
+              >
+                <ChevronRight :size="14" />
+              </button>
+            </div>
+            <div
+              v-if="p.children"
+              v-show="!prefs.collapsedMenus[p.id]"
+              :id="'submenu-' + p.id"
+              class="nav-children"
+              role="group"
+              :aria-label="p.title + '子菜单'"
+            >
+              <button
+                v-for="child in p.children"
+                :key="child.id"
+                class="nav-btn"
+                :title="child.title"
+                :class="{ active: child.id === route.page }"
+                :aria-current="child.id === route.page ? 'page' : undefined"
+                @click="navigate(child.id)"
+              >
+                <component :is="child.icon" :size="15" />
+                <span>{{ child.title }}</span>
+              </button>
+            </div>
+          </template>
         </div>
       </nav>
       <footer>
@@ -532,6 +574,35 @@ nav::-webkit-scrollbar {
   color: var(--muted);
   padding: 0 11px 5px;
 }
+.nav-row {
+  position: relative;
+  display: flex;
+}
+.nav-toggle {
+  position: absolute;
+  inset: 2px 3px 2px auto;
+  width: 28px;
+  padding: 0;
+  color: var(--muted);
+  border-radius: 6px;
+}
+.nav-toggle:hover {
+  color: var(--text);
+}
+.nav-toggle[aria-expanded='true'] svg {
+  transform: rotate(90deg);
+}
+.nav-children {
+  display: grid;
+  gap: inherit;
+  margin-left: 19px;
+  padding-left: 8px;
+  border-left: 1px solid var(--border);
+}
+.nav-children .nav-btn {
+  font-size: 13px;
+  gap: 9px;
+}
 .nav-btn {
   width: 100%;
   justify-content: flex-start;
@@ -609,6 +680,25 @@ footer {
 }
 .folded .rail {
   padding-inline: 10px;
+}
+.folded nav {
+  margin-inline: -10px;
+  padding-inline: 10px;
+}
+.folded .nav-toggle {
+  right: -9px;
+  width: 20px;
+}
+.folded .nav-children {
+  margin: 0;
+  padding: 0;
+  border-left: none;
+  box-shadow: inset 1px 0 var(--border);
+}
+.folded .nav-row .led {
+  position: absolute;
+  top: 4px;
+  left: 4px;
 }
 .folded .rail-top,
 .folded .nav-btn,

@@ -36,6 +36,7 @@ export type Page = {
   load: PageLoader
   studio: string
   keywords: string
+  children?: Page[]
 }
 function entry(
   id: string,
@@ -43,9 +44,10 @@ function entry(
   icon: Component,
   load: PageLoader,
   studio: string,
-  keywords: string
+  keywords: string,
+  children?: Page[]
 ): Page {
-  return { id, title, icon, load, studio, keywords }
+  return { id, title, icon, load, studio, keywords, children }
 }
 export const groups = [
   {
@@ -89,31 +91,34 @@ export const groups = [
         '/hub',
         'models hub 搜索 下载 权重 GGUF 引擎'
       ),
-      entry('data', '数据集', NotebookTabs, () => import('./models/Data.vue'), '/hub', 'dataset 预览 数据 上传'),
-      entry(
-        'recipes',
-        '数据配方',
-        Workflow,
-        () => import('./models/Recipes.vue'),
-        '/data-recipes',
-        'recipe 数据合成'
-      ),
+      entry('data', '数据集', NotebookTabs, () => import('./models/Data.vue'), '/hub', 'dataset 预览 数据 上传', [
+        entry(
+          'recipes',
+          '数据配方',
+          Workflow,
+          () => import('./models/Recipes.vue'),
+          '/data-recipes',
+          'recipe 数据合成'
+        ),
+      ]),
       entry(
         'train',
         '训练',
         FlaskConical,
         () => import('./training/Train.vue'),
         '/studio',
-        'train LoRA 微调 训练 配置'
-      ),
-      entry('runs', '训练记录', GitBranch, () => import('./training/Runs.vue'), '/studio', 'runs 历史 对比 实验'),
-      entry(
-        'export',
-        '导出',
-        HardDriveUpload,
-        () => import('./training/Export.vue'),
-        '/export',
-        'export 权重 导出 量化 合并'
+        'train LoRA 微调 训练 配置',
+        [
+          entry('runs', '训练记录', GitBranch, () => import('./training/Runs.vue'), '/studio', 'runs 历史 对比 实验'),
+          entry(
+            'export',
+            '导出',
+            HardDriveUpload,
+            () => import('./training/Export.vue'),
+            '/export',
+            'export 权重 导出 量化 合并'
+          ),
+        ]
       ),
     ],
   },
@@ -214,7 +219,9 @@ export const targets = [
   },
   { id: 'keys', title: 'API 密钥', icon: Terminal, keywords: 'keys token 服务 接口 OpenAI', tab: 'keys' },
 ]
-export const pages = [...groups.flatMap((g) => g.items), ...extra, ...system]
+// Search, startup preferences and route resolution also include hidden subpages.
+const railPages = groups.flatMap((group) => group.items)
+export const pages = [...railPages.flatMap((p) => [p, ...(p.children ?? [])]), ...extra, ...system]
 export const views = Object.fromEntries(
   pages.map((p) => {
     return [

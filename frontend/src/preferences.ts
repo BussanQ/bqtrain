@@ -4,6 +4,7 @@ type Prefs = {
   accent: 'teal' | 'ocean' | 'indigo' | 'clay'
   theme: 'light' | 'dark' | 'system'
   folded: boolean
+  collapsedMenus: Record<string, boolean>
   compact: boolean
   menuBar: boolean
   landing: string
@@ -13,6 +14,7 @@ const defaults: Prefs = {
   accent: 'teal',
   theme: 'system',
   folded: false,
+  collapsedMenus: { data: true, train: true },
   compact: false,
   menuBar: true,
   landing: 'chat',
@@ -22,7 +24,11 @@ let saved: Partial<Prefs> = {}
 try {
   saved = JSON.parse(localStorage.getItem('bq-prefs') || '{}')
 } catch {}
-export const prefs = reactive({ ...defaults, ...saved })
+export const prefs = reactive({
+  ...defaults,
+  ...saved,
+  collapsedMenus: { ...defaults.collapsedMenus, ...saved?.collapsedMenus },
+})
 const match = window.matchMedia('(prefers-color-scheme: dark)')
 export const dark = ref(match.matches)
 match.addEventListener('change', (e) => (dark.value = e.matches))

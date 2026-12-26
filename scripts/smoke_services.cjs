@@ -309,6 +309,7 @@ async function test() {
     assert.equal((await bridge('state')).pid, 0)
     await nav('训练')
     await button('启动 Studio').waitFor()
+    await page.locator('nav [aria-controls="submenu-train"]').click()
     await nav('导出')
     await button('启动 Studio').waitFor()
     await page.locator('.topbar button[title="后退"]').click()

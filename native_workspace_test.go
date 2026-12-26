@@ -182,6 +182,15 @@ func TestNativeRecipePipeline(t *testing.T) {
 
 // This scenario uses the built Vue bundle and the authenticated desktop
 // gateway. Only native dialogs and the external text model are fixtures.
+func TestSidebarBrowser(t *testing.T) {
+	if os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
+		t.Skip("requires Playwright and a built frontend")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("BQTRAIN_PYTHON", "")
+	browserFixture(t, localApp(t, t.TempDir(), studio.Config{}), "sidebar")
+}
+
 func TestNativeWorkspaceBrowser(t *testing.T) {
 	if os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
 		t.Skip("requires Playwright and a built frontend")
