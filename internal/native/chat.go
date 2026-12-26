@@ -146,6 +146,10 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 	if id == "" {
 		id = randomID()
 	}
+	_, projectContext := req["native_project_context"]
+	if projectContext && (p != base && p != "inference/chat/completions" || !s.owner() || !validProjectContextRequest(req)) {
+		return nil, noAccess
+	}
 	if p == "/v1/chat/completions" && (req["enable_tools"] == true || req["native_tools"] == true || req["mcp_enabled"] == true) {
 		return nil, noAccess
 	}
@@ -184,7 +188,7 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 	}
 	s.mu.Lock()
 	if srv == nil {
-		if req["native_engine"] != "splash" && !nativeTools && c != nil && s.cfg.StudioInference && len(s.models) == 0 && s.loading == nil {
+		if !projectContext && req["native_engine"] != "splash" && !nativeTools && c != nil && s.cfg.StudioInference && len(s.models) == 0 && s.loading == nil {
 			s.mu.Unlock()
 			return nil, pass
 		}
@@ -196,7 +200,7 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 	}
 	if srv == nil {
 		s.mu.Unlock()
-		if !nativeTools && c != nil && !gguf(model) {
+		if !projectContext && !nativeTools && c != nil && !gguf(model) {
 			return nil, pass
 		}
 		return nil, errors.New("请求的本地模型未加载，请先加载模型")
@@ -217,6 +221,16 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 	s.active[id] = &generation{srv: srv, cancel: cancel}
 	s.mu.Unlock()
 	release := func() { cancel(); s.releaseGeneration(id) }
+	if projectContext {
+		thread, user := str(req, "thread_id"), str(req, "user_message_id")
+		if p == base {
+			thread, user = str(m, "threadId"), str(m, "userMessageId")
+		}
+		if err := s.applyProjectContext(req, srv, thread, user); err != nil {
+			release()
+			return nil, err
+		}
+	}
 	if p == base {
 		req["cancel_id"] = id
 		req["thread_id"] = m["threadId"]

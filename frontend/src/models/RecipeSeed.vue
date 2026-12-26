@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { Check, FileText, LoaderCircle, RefreshCw, Trash2, Upload, X } from 'lucide-vue-next'
-import { api, confirmAction, notify, upload } from '../api'
+import { api, confirmAction, nativeOwner, notify, pick, upload } from '../api'
 import CatalogDialog from './CatalogDialog.vue'
 import RecipeJson from './RecipeJson.vue'
 import SamplesTable from './SamplesTable.vue'
@@ -97,6 +97,17 @@ function change(value: string) {
   if (value === 'unstructured') fields.value = ['chunk_text', 'source_file']
   if (value === 'github_repo') checkToken()
 }
+async function chooseSeed() {
+  try {
+    const path = await pick('dataset')
+    if (!path) return
+    source.value.path = path
+    reset()
+    await inspect()
+  } catch (e) {
+    error.value = errorText(e)
+  }
+}
 async function getLocal() {
   try {
     local.value = (await api<{ datasets: LocalDataset[] }>('/api/hub/datasets/local')).datasets
@@ -108,8 +119,8 @@ async function checkToken() {
   try {
     const res = await api<{ has_token: boolean }>(prefix + '/seed/github/env-token')
     notice.value = res.has_token
-      ? '已检测到 Studio 环境中的 GitHub 凭据。'
-      : '需要在 Studio 环境中配置 GH_TOKEN 或 GITHUB_TOKEN。'
+      ? '已检测到运行环境中的 GitHub 凭据。'
+      : '可通过 GH_TOKEN 或 GITHUB_TOKEN 配置凭据。'
   } catch (e) {
     notice.value = errorText(e)
   }
@@ -121,7 +132,7 @@ async function inspect() {
   try {
     if (kind.value === 'local') {
       const path = String(source.value.path).trim()
-      if (!path) throw Error('选择数据集或输入 Studio 可读取的路径。')
+      if (!path) throw Error('请选择数据集或输入工作区可读取的路径。')
       const res = await api<Format>('/api/hub/datasets/check-format', {
         dataset_name: path.replace(/\/\*\.parquet$/, ''),
       })
@@ -289,13 +300,17 @@ onMounted(() => {
           </select>
         </label>
         <label class="field">
-          Studio 可读取的文件路径
+          工作区可读取的文件路径
           <input
             required
             :disabled="!!busy"
             v-model="source.path"
             @input="reset()"
-            placeholder="JSONL、CSV、JSON 或 Parquet"
+            :placeholder="
+              nativeOwner()
+                ? '已授权的 JSONL、CSV、JSON、TSV、TXT、Parquet 或 Arrow'
+                : 'JSONL、CSV、JSON 或 Parquet'
+            "
           />
         </label>
       </div>
@@ -395,16 +410,34 @@ onMounted(() => {
         <p class="hint">启动任务时才会访问 GitHub。{{ notice }}</p>
       </template>
       <RecipeJson v-else label="数据来源" v-model="config.source" />
+      <p v-if="kind === 'local' && nativeOwner()" class="hint">
+        本机文件的读取授权只在本次应用运行期间有效。要在重启后继续使用，请上传到数据集。
+      </p>
       <div v-if="['local', 'unstructured', 'hf'].includes(kind)" class="wrap-row">
         <template v-if="kind !== 'hf'">
           <input
             hidden
             type="file"
             :multiple="docType"
-            :accept="docType ? undefined : '.json,.csv,.jsonl,.parquet'"
+            :accept="
+              docType
+                ? undefined
+                : nativeOwner()
+                  ? '.json,.csv,.jsonl,.parquet,.tsv,.txt,.arrow'
+                  : '.json,.csv,.jsonl,.parquet'
+            "
             ref="chooser"
             @change="addFiles($event.target as HTMLInputElement)"
           />
+          <button
+            v-if="nativeOwner() && !docType"
+            class="secondary"
+            type="button"
+            :disabled="!!busy"
+            @click="chooseSeed"
+          >
+            选择本机文件
+          </button>
           <button class="secondary" type="button" :disabled="!!busy" @click="chooser?.click()">
             <Upload :size="15" />
             {{ docType ? '添加文档' : '上传到数据集' }}

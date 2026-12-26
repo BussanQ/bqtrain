@@ -25,6 +25,9 @@ var noAccess = errors.New("工具未授权、已停用或配置已改变，请�
 var unsupportedTools = errors.New("该模型或协议不支持本机工具，请选择支持工具的 GGUF 或兼容的外部模型")
 
 func desktopTools(db reader, m M, background bool) (map[string]toolSpec, error) {
+	if _, e := projectToolScope(db, m); e != nil {
+		return nil, e
+	}
 	tools := map[string]toolSpec{}
 	for _, v := range list(m["enabled_tools"]) {
 		name, _ := v.(string)
@@ -352,7 +355,20 @@ func (s *Service) agentLoop(parent context.Context, srv *server, m, task M, emit
 	if !background && (m["stream"] != true || srv.external != nil && m["share_tool_results"] != true) {
 		return nil, nil, errors.New("请使用流式对话，并确认向外部模型发送工具结果")
 	}
+	project, e := projectToolScope(s.db, m)
+	if e != nil {
+		return nil, nil, e
+	}
 	resources := searchScopes(obj(m["rag_scope"]))
+	if project != "" {
+		if str(obj(m["rag_scope"]), "project_id") == project {
+			s.syncDueProjectLinks(parent, project)
+		}
+		resources = append(resources, "projects/"+project)
+	}
+	if thread := str(m, "thread_id"); thread != "" {
+		resources = append(resources, "threads/"+thread)
+	}
 	if slices.Contains(list(m["enabled_tools"]), any("web_search")) {
 		resources = append(resources, "search")
 	}

@@ -1,12 +1,9 @@
 package native
 
 import (
-	"archive/zip"
-	"bytes"
 	"context"
 	"database/sql"
 	"encoding/binary"
-	"encoding/xml"
 	"errors"
 	"hash/fnv"
 	"io"
@@ -17,7 +14,6 @@ import (
 	"sort"
 	"strings"
 	"unicode"
-	"unicode/utf8"
 )
 
 const indexSchema = `
@@ -32,66 +28,50 @@ CREATE TRIGGER IF NOT EXISTS bq_clear_project AFTER DELETE ON chat_projects BEGI
 END;
 `
 
-func readDocument(r *http.Request) (string, string, error) {
-	bad := errors.New("请选择非空 UTF-8 文本、Markdown、CSV、JSON 或 DOCX，提取正文不超过 1 MiB")
+type knowledgeFile struct {
+	name, text string
+	raw        []byte
+}
+
+func decodeKnowledgeFile(ctx context.Context, name string, r io.Reader) (knowledgeFile, error) {
+	bad := errors.New("请选择 8 MiB 以内的文档，提取正文不超过 1 MiB")
+	raw, e := io.ReadAll(io.LimitReader(r, (8<<20)+1))
+	if e != nil || len(raw) > 8<<20 {
+		return knowledgeFile{}, bad
+	}
+	extName := name
+	if !documentExtension(name) {
+		extName = "document.txt"
+	}
+	text, e := extractDocumentText(ctx, extName, raw)
+	if e != nil {
+		return knowledgeFile{}, e
+	}
+	if len(text) > 1<<20 {
+		return knowledgeFile{}, bad
+	}
+	return knowledgeFile{name, text, raw}, nil
+}
+
+func readDocument(r *http.Request) (knowledgeFile, error) {
 	r.Body = http.MaxBytesReader(nil, r.Body, 9<<20)
 	reader, e := r.MultipartReader()
 	if e != nil {
-		return "", "", bad
+		return knowledgeFile{}, errors.New("请选择文档")
 	}
 	for {
 		part, e := reader.NextPart()
 		if e != nil {
-			return "", "", bad
+			return knowledgeFile{}, errors.New("请选择文档")
 		}
 		if part.FormName() != "file" {
 			continue
 		}
 		name := filepath.Base(part.FileName())
-		if name == "." || name == ".." || len(name) > 240 {
-			return "", "", bad
+		if !workspaceBaseName(name) {
+			return knowledgeFile{}, errors.New("文件名无效")
 		}
-		raw, e := io.ReadAll(io.LimitReader(part, 8<<20+1))
-		if e != nil || len(raw) > 8<<20 {
-			return "", "", bad
-		}
-		if strings.EqualFold(filepath.Ext(name), ".docx") {
-			arc, e := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
-			if e != nil {
-				return "", "", bad
-			}
-			file, e := arc.Open("word/document.xml")
-			if e != nil {
-				return "", "", bad
-			}
-			defer file.Close()
-			d := xml.NewDecoder(io.LimitReader(file, 8<<20))
-			var buf strings.Builder
-			for {
-				token, e := d.Token()
-				if e == io.EOF {
-					break
-				}
-				if e != nil || buf.Len() > 1<<20 {
-					return "", "", bad
-				}
-				if t, ok := token.(xml.StartElement); ok && t.Name.Local == "t" {
-					var v string
-					if d.DecodeElement(&v, &t) != nil {
-						return "", "", bad
-					}
-					buf.WriteString(v)
-				}
-				if t, ok := token.(xml.EndElement); ok && t.Name.Local == "p" {
-					buf.WriteByte('\n')
-				}
-			}
-			raw = []byte(buf.String())
-		}
-		if len(raw) > 1<<20 || !utf8.Valid(raw) || bytes.IndexByte(raw, 0) >= 0 || len(bytes.TrimSpace(raw)) == 0 {
-			return "", "", bad
-		}
-		return name, strings.TrimSpace(strings.TrimPrefix(string(raw), "\ufeff")), nil
+		return decodeKnowledgeFile(r.Context(), name, part)
 	}
 }
 
@@ -274,6 +254,9 @@ func (s *Service) retrieve(ctx context.Context, m M, budget int) ([]M, error) {
 	if query == "" || len(query) > 4096 || len(scopes) == 0 {
 		return nil, errors.New("请指定检索范围并输入有效的问题")
 	}
+	if id := str(m, "project_id"); id != "" && str(m, "kb_id") == "" {
+		s.syncDueProjectLinks(ctx, id)
+	}
 	tokens := terms(query)
 	if len(tokens) > 256 {
 		tokens = tokens[:256]
@@ -295,6 +278,12 @@ func (s *Service) retrieve(ctx context.Context, m M, budget int) ([]M, error) {
 	}
 	defer tx.Rollback()
 	hits := []M{}
+	if project, thread := str(m, "project_id"), str(m, "thread_id"); project != "" && thread != "" && str(m, "kb_id") == "" {
+		var linked bool
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM chat_threads WHERE id=? AND project_id=?)", thread, project).Scan(&linked); e != nil || !linked {
+			return nil, errors.New("对话已不属于该项目，请刷新后重新选择检索范围")
+		}
+	}
 	for _, scope := range scopes {
 		if !scopeExists(tx, scope) {
 			return nil, errors.New("关联的知识库、会话或项目不存在")
@@ -309,7 +298,7 @@ func (s *Service) retrieve(ctx context.Context, m M, budget int) ([]M, error) {
 			contexts[token] = docs
 		}
 		v := embed(tokens, contexts)
-		chunks, e := rows(tx, "SELECT c.id chunkId,d.id documentId,filename,content text,embedding FROM bq_chunks c JOIN bq_documents d ON d.id=c.doc WHERE d.scope=? ORDER BY c.rowid", scope)
+		chunks, e := rows(tx, "SELECT c.id chunkId,d.id documentId,filename,content text,embedding,s.doc IS NOT NULL downloadable FROM bq_chunks c JOIN bq_documents d ON d.id=c.doc LEFT JOIN bq_project_sources s ON s.doc=d.id WHERE d.scope=? ORDER BY c.rowid", scope)
 		if e != nil {
 			return nil, e
 		}
@@ -319,6 +308,7 @@ func (s *Service) retrieve(ctx context.Context, m M, budget int) ([]M, error) {
 			}
 			blob, _ := ch["embedding"].([]byte)
 			delete(ch, "embedding")
+			ch["downloadable"] = num(ch, "downloadable") == 1
 			score := v.cosine(blob)
 			if m["mode"] == "hybrid" || m["mode"] == "lexical" {
 				matches := 0
@@ -375,6 +365,9 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 	method := r.Method
 	switch path {
 	case "linked-folders":
+		if r.URL.Query().Get("scope_type") == "project" {
+			return s.projectLinks(ctx, r.URL.Query().Get("scope_id"))
+		}
 		return M{"linkedFolders": []M{}}, nil
 	case "reembed":
 		return nil, nil
@@ -386,18 +379,30 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 		hits, e := s.retrieve(ctx, m, budget)
 		return M{"results": hits}, e
 	case "extract-text":
-		_, text, e := readDocument(r)
-		return M{"text": text, "truncated": false}, e
+		doc, e := readDocument(r)
+		return M{"text": doc.text, "truncated": false}, e
 	case "knowledge-bases":
 		if method == "GET" {
 			books, e := rows(s.db, `SELECT k.*,count(d.id) documentCount,count(d.id) indexedCount FROM bq_books k LEFT JOIN bq_documents d ON d.scope='knowledge-bases/'||k.id GROUP BY k.id ORDER BY k.createdAt DESC`)
 			return M{"ragAvailable": true, "native": true, "knowledgeBases": books}, e
 		}
 	}
-	var name, text string
+	if len(parts) == 3 && parts[0] == "projects" && parts[2] == "linked-folders" && method == "POST" {
+		return s.addProjectLink(ctx, parts[1], m)
+	}
+	if len(parts) >= 2 && parts[0] == "linked-folders" && strings.HasPrefix(parts[1], "bqf-") {
+		return s.projectLinkAction(ctx, method, parts, m)
+	}
+	if len(parts) == 3 && parts[0] == "documents" && parts[2] == "file-url" && method == "GET" {
+		return s.projectDocumentURL(parts[1])
+	}
+	var doc knowledgeFile
 	var e error
+	if len(parts) == 3 && parts[0] == "projects" && parts[2] == "documents" && method == "GET" {
+		s.syncDueProjectLinks(ctx, parts[1])
+	}
 	if len(parts) == 3 && parts[2] == "documents" && method == "POST" {
-		name, text, e = readDocument(r)
+		doc, e = readDocument(r)
 		if e != nil {
 			return nil, e
 		}
@@ -437,6 +442,13 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 				}
 			}
 		case "documents":
+			var linked bool
+			if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM bq_project_sources WHERE doc=? AND link IS NOT NULL)", parts[1]).Scan(&linked); e != nil {
+				return nil, e
+			}
+			if linked {
+				return nil, errors.New("请从关联目录移除索引，原文件会保留")
+			}
 			var scope string
 			if e = tx.QueryRow("SELECT scope FROM bq_documents WHERE id=?", parts[1]).Scan(&scope); e != nil {
 				return nil, e
@@ -465,18 +477,40 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 	}
 	field := map[string]string{"knowledge-bases": "kbId", "threads": "threadId", "projects": "projectId"}[parts[0]]
 	if method == "GET" {
-		docs, e := rows(tx, "SELECT d.id,filename,createdAt,count(c.id) numChunks,'completed' status FROM bq_documents d JOIN bq_chunks c ON c.doc=d.id WHERE scope=? GROUP BY d.id ORDER BY createdAt DESC", scope)
+		docs, e := rows(tx, "SELECT d.id,filename,createdAt,count(c.id) numChunks,'completed' status,s.link IS NOT NULL managed,s.doc IS NOT NULL downloadable FROM bq_documents d JOIN bq_chunks c ON c.doc=d.id LEFT JOIN bq_project_sources s ON s.doc=d.id WHERE scope=? GROUP BY d.id ORDER BY createdAt DESC", scope)
 		for _, doc := range docs {
 			doc[field] = parts[1]
+			doc["managed"] = num(doc, "managed") == 1
+			doc["downloadable"] = num(doc, "downloadable") == 1
 		}
 		return M{"documents": docs}, e
 	}
 	if method != "POST" {
 		return nil, errors.New("无效的文档操作")
 	}
+	id, chunks, e := putKnowledgeDocument(ctx, tx, scope, doc.name, doc.text)
+	if e != nil {
+		return nil, e
+	}
+	if parts[0] == "projects" {
+		if _, e = tx.Exec("INSERT INTO bq_project_sources(doc,original) VALUES(?,?)", id, doc.raw); e != nil {
+			return nil, e
+		}
+	}
+	if e = reindex(ctx, tx, scope); e != nil {
+		return nil, e
+	}
+	if e = tx.Commit(); e == nil {
+		s.revoke(scope)
+	}
+	return M{"id": id, field: parts[1], "filename": doc.name, "status": "completed", "numChunks": chunks}, e
+}
+
+func putKnowledgeDocument(ctx context.Context, tx *sql.Tx, scope, name, text string) (string, int, error) {
+	var e error
 	id := "bqd-" + randomID()
 	if _, e = tx.Exec("INSERT OR REPLACE INTO bq_documents VALUES(?,?,?,?)", id, scope, name, now()); e != nil {
-		return nil, e
+		return "", 0, e
 	}
 	chunks := 0
 	for runes := []rune(text); len(runes) > 0; {
@@ -487,7 +521,7 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 			}
 		}
 		if _, e = tx.ExecContext(ctx, "INSERT INTO bq_chunks VALUES(?,?,?,zeroblob(0))", randomID()[:16], id, string(runes[:end])); e != nil {
-			return nil, e
+			return "", 0, e
 		}
 		chunks++
 		if end == len(runes) {
@@ -495,11 +529,6 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 		}
 		runes = runes[end-64:]
 	}
-	if e = reindex(ctx, tx, scope); e != nil {
-		return nil, e
-	}
-	if e = tx.Commit(); e == nil {
-		s.revoke(scope)
-	}
-	return M{"id": id, field: parts[1], "filename": name, "status": "completed", "numChunks": chunks}, e
+
+	return id, chunks, nil
 }

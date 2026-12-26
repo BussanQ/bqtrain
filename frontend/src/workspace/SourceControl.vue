@@ -10,14 +10,21 @@ import {
   RefreshCw,
   Undo2,
 } from 'lucide-vue-next'
-import { api, confirmAction, navigate, notify } from '../api'
+import { api, confirmAction, nativeOwner, navigate, notify } from '../api'
 import { esc, date, useAction, useLoad } from './common'
 import Blank from './Blank.vue'
 import Sheet from './Sheet.vue'
 const props = defineProps<{ path: string }>()
 const emit = defineEmits<{ refresh: [] }>()
 const git = props.path + '/git'
-type Change = { path: string; oldPath?: string; status: string; added?: number; removed?: number }
+type Change = {
+  path: string
+  oldPath?: string
+  status: string
+  added?: number
+  removed?: number
+  unsupported?: boolean
+}
 const changeNames: Record<string, string> = {
   modified: '修改',
   added: '新增',
@@ -47,19 +54,26 @@ const { busy, perform } = useAction()
 const { reload, error, loading } = useLoad(async () => {
   state.value = await api(git)
   if (!state.value.writable) return
+  if (nativeOwner()) saved.value = state.value.saved || ''
   selected.value = []
   if (scope.value === 'history' && !sha.value) await loadHistory()
   else await loadChanges()
 })
 const local = computed(() => scope.value === 'uncommitted')
 const canChange = computed(
-  () => !busy.value && !loading.value && !state.value?.replying?.length && !state.value?.operation
+  () =>
+    !busy.value &&
+    !loading.value &&
+    !state.value?.archived &&
+    !state.value?.replying?.length &&
+    !state.value?.operation
 )
 const eligible = computed(
   () =>
     data.value?.changes
       .filter(
         (c) =>
+          !c.unsupported &&
           c.status !== 'conflicted' &&
           !state.value?.secret?.includes(c.path) &&
           !state.value?.large?.includes(c.path)
@@ -118,6 +132,7 @@ function change(op: string, body: unknown, label: string, method = 'POST') {
     panel.value = ''
     branch.value = ''
     await reload()
+    if (op === 'worktree') emit('refresh')
     if (op === 'worktrees' && response.id) {
       emit('refresh')
       navigate('projects', { project: response.id })
@@ -160,7 +175,7 @@ function move(b: any) {
         </span>
         <div class="fill" />
         <template v-if="state.remote">
-          <button :disabled="busy" @click="change('fetch', undefined, '从远端获取最新引用')">获取</button>
+          <button :disabled="!canChange" @click="change('fetch', undefined, '从远端获取最新引用')">获取</button>
           <button
             :disabled="!canChange || !state.branch"
             @click="change('pull', { branch: state.branch }, '拉取远端变更至 ' + state.branch)"
@@ -178,7 +193,7 @@ function move(b: any) {
             更新
           </button>
           <button
-            :disabled="busy || !state.remoteUrl || !state.head || !state.branch"
+            :disabled="!canChange || !state.remoteUrl || !state.head || !state.branch"
             @click="
               change(
                 'push',
@@ -198,6 +213,7 @@ function move(b: any) {
       <div class="callout" v-if="state.replying?.length || state.operation">
         仓库正由项目对话或其他 Git 操作使用。请等待完成后刷新。
       </div>
+      <p v-if="state.archived" class="hint">归档项目只能查看版本记录和变更，恢复项目后可执行 Git 操作。</p>
       <div class="tools">
         <select v-model="scope" @change="changeScope" :disabled="busy || loading" aria-label="查看范围">
           <option value="uncommitted">工作区变更</option>
@@ -238,7 +254,15 @@ function move(b: any) {
             <Undo2 :size="14" />
             撤销上次提交
           </button>
-          <button @click="panel = 'identity'">提交身份</button>
+          <button :disabled="!canChange" @click="panel = 'identity'">提交身份</button>
+          <button
+            v-if="nativeOwner() && state.worktree"
+            class="danger"
+            :disabled="!canChange"
+            @click="change('worktree', undefined, '移除当前工作树并清空项目工作区，保留分支与提交历史', 'DELETE')"
+          >
+            移除工作树
+          </button>
         </template>
       </div>
       <template v-if="scope === 'history' && !sha">
@@ -291,9 +315,9 @@ function move(b: any) {
               v-model="selected"
               :value="c.path"
               :aria-label="c.path"
-              :disabled="busy || c.status === 'conflicted'"
+              :disabled="busy || c.status === 'conflicted' || c.unsupported"
             />
-            <button class="subject fill" @click="showDiff(c)">
+            <button class="subject fill" :disabled="c.unsupported" @click="perform(() => showDiff(c))">
               <span class="truncate">{{ c.oldPath ? c.oldPath + ' → ' : '' }}{{ c.path }}</span>
             </button>
             <span v-if="c.added != null" class="positive mono">+{{ c.added }}</span>
@@ -305,7 +329,7 @@ function move(b: any) {
         <div class="stack panel" v-if="local">
           <textarea rows="3" v-model="message" placeholder="用中文说明本次提交的修改"></textarea>
           <div class="end">
-            <button v-if="!state.identity" @click="panel = 'identity'">设置提交身份</button>
+            <button v-if="!state.identity" :disabled="!canChange" @click="panel = 'identity'">设置提交身份</button>
             <button
               class="primary"
               :disabled="!canChange || !pathSet.length || !message.trim() || !state.identity"
@@ -367,7 +391,11 @@ function move(b: any) {
             <Plus :size="14" />
             新建分支
           </button>
-          <button :disabled="busy" @click="change('worktrees', { branch }, '在新项目中打开工作树 ' + branch)">
+          <button
+            v-if="!nativeOwner() || !state.worktree"
+            :disabled="!canChange"
+            @click="change('worktrees', { branch }, '在新项目中打开工作树 ' + branch)"
+          >
             打开为工作树
           </button>
         </div>

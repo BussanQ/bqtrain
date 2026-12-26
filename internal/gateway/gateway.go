@@ -4,6 +4,7 @@ package gateway
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
@@ -51,6 +52,33 @@ func (g *Gateway) Close() {
 	if g.client != nil {
 		g.client.Close()
 	}
+}
+
+// The save dialog uses exactly the same route and session as the webview,
+// including when the Python service is absent. Keep the capability on loopback.
+func (g *Gateway) Download(ctx context.Context, path, body string) (*http.Response, error) {
+	if !studio.ValidPath(path) {
+		return nil, errors.New("无效的下载路径")
+	}
+	method := http.MethodGet
+	if body != "" {
+		method = http.MethodPost
+	}
+	req, err := http.NewRequestWithContext(ctx, method, g.Base+path, strings.NewReader(body))
+	if err != nil {
+		return nil, errors.New("无效的下载请求")
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	// RoundTrip has no redirect, cookie or proxy handling here. Avoid logging
+	// an error containing a capability URL or a signed download token.
+	transport := &http.Transport{DisableKeepAlives: true, DisableCompression: true}
+	res, err := transport.RoundTrip(req)
+	if err != nil {
+		return nil, errors.New("工作区下载连接中断")
+	}
+	return res, nil
 }
 
 const headers = "Content-Type, Accept, Range, X-Unsloth-Events, X-HF-Token, X-Unsloth-HF-Token, Last-Event-ID, X-Request-ID, X-Unsloth-Device-Id, X-Unsloth-Project-Access, X-Unsloth-Native-Path-Lease"

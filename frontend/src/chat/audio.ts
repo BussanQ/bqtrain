@@ -40,6 +40,8 @@ export interface AudioInfo {
   clipped_samples: number
   integrated_lufs?: number
   true_peak_dbtp?: number
+  peak_dbfs?: number
+  rms_dbfs?: number
   speech_start_s?: number
   speech_end_s?: number
 }

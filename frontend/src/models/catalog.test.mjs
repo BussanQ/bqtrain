@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
+  datasetExtensions,
   datasetTrainParams,
   infrastructure,
   jobKey,
@@ -106,6 +107,11 @@ test('selected GGUF favors installed variants and skips cleanup-only placeholder
   assert.equal(selectedVariant(result, 'missing'), 'ready')
   assert.equal(selectedVariant(result, 'recommended'), 'recommended')
   assert.equal(selectedVariant({ variants: [] }), '')
+})
+
+test('native dataset uploads include text, tabular and Arrow formats while remote accepts the legacy set', () => {
+  assert.deepEqual(datasetExtensions(false), ['.csv', '.json', '.jsonl', '.parquet'])
+  assert.deepEqual(datasetExtensions(true), [...datasetExtensions(false), '.tsv', '.txt', '.arrow'])
 })
 
 test('dataset forwarding preserves the exact cached source, split and suggested mapping', () => {

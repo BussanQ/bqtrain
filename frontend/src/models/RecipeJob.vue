@@ -12,7 +12,7 @@ import {
   Square,
   Upload,
 } from 'lucide-vue-next'
-import { api, confirmAction, download, external, navigate, notify } from '../api'
+import { api, confirmAction, download, external, nativeOwner, navigate, notify } from '../api'
 import { errorText, query, repoId, when, type Sample } from './catalog'
 import { prefix, type Config } from './recipe'
 import { jobPath, stateNames, terminal, type Execution, type LogLine } from './recipeJobs'
@@ -22,6 +22,34 @@ import SamplesTable from './SamplesTable.vue'
 const props = defineProps<{ job: Execution; live: boolean; logs: LogLine[]; warning: string }>()
 const emit = defineEmits<{ close: []; cancel: [] }>()
 const tab = ref('dataset')
+const processor = ref('')
+const responding = ref('')
+const confirmed = ref<string[]>([])
+const readable = computed(
+  () => props.live || (props.job.status === 'completed' && !!props.job.artifact_path && nativeOwner())
+)
+const approvals = computed(() =>
+  ((props.job.approvals || []) as Config[]).filter((a) => !confirmed.value.includes(a.approval_id))
+)
+async function confirmTool(id: string, decision: 'allow' | 'deny') {
+  if (responding.value || !props.live || !props.job.bqNative || !nativeOwner()) return
+  responding.value = id
+  error.value = ''
+  try {
+    await api(path + '/tool-confirm', { approval_id: id, decision })
+    confirmed.value.push(id)
+  } catch (e) {
+    error.value = errorText(e)
+  } finally {
+    responding.value = ''
+  }
+}
+function selectProcessor(input: Event) {
+  processor.value = (input.target as HTMLSelectElement).value
+  rows.value = []
+  total.value = 0
+  void read()
+}
 const page = ref(0),
   limit = 20,
   total = ref(0)
@@ -52,12 +80,19 @@ const tabs = computed(() => [
   ...(done.value && props.job.artifact_path ? [{ id: 'publish', name: '发布到 Hub' }] : []),
 ])
 async function read(index = 0) {
-  if (busy.value || !props.live) return
+  if (busy.value || !readable.value) return
   busy.value = 'dataset'
   error.value = ''
   try {
     const data = await api<{ dataset: Sample[]; total: number }>(
-      path + '/dataset?' + query({ limit, offset: index * limit })
+      path +
+        '/dataset?' +
+        query({
+          limit,
+          offset: index * limit,
+          processor: processor.value || undefined,
+          artifact_path: props.live ? undefined : props.job.artifact_path,
+        })
     )
     page.value = index
     rows.value = data.dataset
@@ -85,7 +120,12 @@ async function save(format: 'jsonl' | 'parquet') {
     const signed = await api<{ path: string; filename: string }>(
       path +
         '/download-url?' +
-        query({ format, artifact_path: props.job.artifact_path, filename: props.job.recipeName || 'dataset' })
+        query({
+          format,
+          artifact_path: props.job.artifact_path,
+          filename: props.job.recipeName || 'dataset',
+          processor: processor.value || undefined,
+        })
     )
     if (!signed.path.startsWith('/jobs/' + props.job.jobId + '/download?')) throw Error('收到无效的下载链接。')
     await download(prefix + signed.path, signed.filename)
@@ -142,7 +182,7 @@ function clock(ts?: number) {
   return new Date(ts * (ts < 1e12 ? 1000 : 1)).toLocaleTimeString('zh-CN', { hour12: false })
 }
 watch([done, () => props.job.has_analysis], () => {
-  if (done.value && !rows.value.length && !busy.value) read()
+  if (done.value && !busy.value) read()
   if (done.value) loadAnalysis()
 })
 watch(tab, () => {
@@ -211,6 +251,19 @@ onMounted(() => {
           {{ job.source_progress.message || job.source_progress.status }}
         </p>
       </div>
+      <template v-if="running && job.bqNative && nativeOwner()">
+        <div v-for="approval in approvals" :key="approval.approval_id" class="note stack">
+          <strong>允许 {{ approval.server }} 调用 {{ approval.tool_name }} 吗？</strong>
+          <pre class="arguments">{{ approval.arguments_text }}</pre>
+          <div class="wrap-row">
+            <span class="hint push">仅对这次调用有效，结果会发回模型。</span>
+            <button :disabled="!!responding" @click="confirmTool(approval.approval_id, 'deny')">拒绝</button>
+            <button class="primary" :disabled="!!responding" @click="confirmTool(approval.approval_id, 'allow')">
+              允许一次
+            </button>
+          </div>
+        </div>
+      </template>
       <div v-if="job.error || warning || error" class="error-box">{{ job.error || warning || error }}</div>
       <div v-if="job.artifact_path" class="path">{{ job.artifact_path }}</div>
       <div class="tabs">
@@ -225,7 +278,14 @@ onMounted(() => {
         </button>
       </div>
       <template v-if="tab === 'dataset'">
-        <template v-if="live">
+        <template v-if="readable">
+          <label v-if="job.bqNative && stats?.processors?.length" class="field">
+            查看和导出
+            <select :value="processor" :disabled="!!busy" @change="selectProcessor">
+              <option value="">主数据集</option>
+              <option v-for="name in stats.processors" :key="name" :value="name">结构转换 · {{ name }}</option>
+            </select>
+          </label>
           <SamplesTable v-if="rows.length" :key="page" :rows="rows" :offset="page * limit" />
           <div v-else class="empty">
             <Database :size="22" class="muted" />
@@ -266,7 +326,7 @@ onMounted(() => {
           {{
             job.artifact_path
               ? '在数据集页面查看已保存的数据，或从下方导出。'
-              : '预览保存在 Studio 的当前任务中，历史记录只保留任务摘要。'
+              : '历史记录只保留预览摘要。需要再次查看样本时，请重新运行预览。'
           }}
         </p>
       </template>
@@ -348,7 +408,12 @@ onMounted(() => {
           </label>
           <label class="field">
             写入令牌
-            <input type="password" autocomplete="off" v-model.trim="token" placeholder="留空使用 Studio 凭据" />
+            <input
+              type="password"
+              autocomplete="off"
+              v-model.trim="token"
+              placeholder="留空使用已保存的 Hugging Face 凭据"
+            />
           </label>
           <label class="field wide">
             数据集说明
@@ -379,6 +444,7 @@ onMounted(() => {
           Parquet
         </button>
       </template>
+      <span v-if="processor" class="hint">导出 {{ processor }}</span>
       <span class="push" />
       <button :disabled="busy === 'publish'" @click="emit('close')">{{ running ? '后台运行' : '关闭' }}</button>
       <button v-if="job.artifact_path && done" class="primary" :disabled="!!busy" @click="showDataset">
@@ -389,6 +455,12 @@ onMounted(() => {
   </CatalogDialog>
 </template>
 <style scoped>
+.arguments {
+  max-height: 140px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
 .tabs {
   margin-bottom: 0;
 }

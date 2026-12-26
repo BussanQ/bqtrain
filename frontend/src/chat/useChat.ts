@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { api, confirmAction, connected, engine, navigate, notify, route } from '../api'
+import { api, confirmAction, connected, engine, nativeOwner, navigate, notify, route } from '../api'
 import {
   audioCount,
   branch,
@@ -8,9 +8,12 @@ import {
   humanError,
   keyOf,
   lastDescendant,
+  localProjectTurn,
   modelKey,
+  modelRequestID,
   newID,
   restoreSettings,
+  restrictProjectMCP,
   textOf,
   threadSettings,
   visibleMessage,
@@ -19,6 +22,7 @@ import {
   type Message,
   type Model,
   type Project,
+  type ProjectGrant,
   type Thread,
 } from './protocol'
 import { emptyLane, pathID, recover, runTurn, saveMessage, stopJob, threadPath, type Lane } from './generation'
@@ -82,6 +86,15 @@ export function useChat() {
   const projects = ref<Project[]>([])
   const projectId = ref('')
   const project = computed(() => projects.value.find((p) => p.id === projectId.value))
+  const projectGrant = ref<ProjectGrant>()
+  function clearProjectGrant() {
+    const grant = projectGrant.value
+    projectGrant.value = undefined
+    if (grant && nativeOwner())
+      void api('/api/chat/projects/' + pathID(grant.projectId) + '/context', { token: grant.token }, 'DELETE').catch(() => {})
+  }
+  watch([projectId, () => route.key, () => engine.value?.base, () => primary.value.model?.id,
+    () => primary.value.model?.quant, () => primary.value.model?.provider?.id], clearProjectGrant)
   const pinned = ref<string[]>([])
   const presets = ref<Preset[]>([])
   const kb = ref<Knowledge[]>([])
@@ -169,6 +182,7 @@ export function useChat() {
     editing.value = undefined
   }
   function restore() {
+    clearProjectGrant()
     const item = drafts.get(draftKey())
     draft.value = item?.text || ''
     attachments.value = item?.files || []
@@ -538,6 +552,21 @@ export function useChat() {
     )
       return
     const targets = retry ? [retry.lane] : lanes.value
+    const grant = projectGrant.value
+    if (grant) {
+      const model = primary.value.model
+      if (!nativeOwner() || grant.projectId !== projectId.value || !model || model.provider ||
+        !models.loaded(model) || modelRequestID(model) !== grant.model || grant.expiresAt <= Date.now() ||
+        (grant.threadId && grant.threadId !== primary.value.thread?.id)) {
+        clearProjectGrant()
+        notify('本轮项目授权已失效，请重新选择资料并确认本机模型。', 'info')
+        return
+      }
+      if (retry || continuation || compare.value || research.value) {
+        notify('本轮项目资料仅授权给一个本机模型。请发送普通消息或移除本轮资料。', 'info')
+        return
+      }
+    }
     if (
       cast.value?.scene.settings?.replyOrder !== 'manual' &&
       cast.value &&
@@ -577,7 +606,8 @@ export function useChat() {
     preparing.value = true
     const asResearch = research.value && !retry
     const previousKey = draftKey()
-    const config = JSON.parse(JSON.stringify(settings.value)) as ChatSettings
+    const copy = JSON.parse(JSON.stringify(settings.value)) as ChatSettings
+    const config = grant ? localProjectTurn(copy) : nativeOwner() ? restrictProjectMCP(copy, project.value?.mcpServerIds) : copy
     const context = [...turns.value[0].slice(-12).map(textOf), draft.value].join('\n')
     const instructions = [project.value?.instructions, sceneInstructions(cast.value, context)]
       .filter(Boolean)
@@ -611,6 +641,8 @@ export function useChat() {
         if (destroyed || stopRequested || route.key !== page) return
       }
       const first = targets.find((l) => l.model && !l.model.provider && !models.loaded(l.model))
+      if (grant && (first || !nativeOwner() || projectGrant.value !== grant))
+        throw new Error('本机模型或项目已更改，请重新确认本轮资料。')
       if (first?.model) {
         const firstLocal = targets.find((l) => !l.model?.provider)
         if (first === firstLocal && !(await models.load(first.model))) return
@@ -680,6 +712,7 @@ export function useChat() {
     void refreshHistory().catch(report)
     if (destroyed || stopRequested) return
     sending.value = true
+    if (grant) projectGrant.value = undefined
     try {
       // Different local checkpoints may require a swap. Run those serially; independent providers stream together.
       if (
@@ -704,7 +737,7 @@ export function useChat() {
         }
       } else
         await Promise.all(
-          pending.map(({ lane, turns }) => runTurn(lane, turns, config, instructions, asResearch, role))
+          pending.map(({ lane, turns }) => runTurn(lane, turns, config, instructions, asResearch, role, grant))
         )
     } finally {
       sending.value = false
@@ -743,7 +776,7 @@ export function useChat() {
         t,
         messages,
         l.model,
-        settings.value,
+        nativeOwner() ? restrictProjectMCP(settings.value, project.value?.mcpServerIds) : settings.value,
         newID(),
         project.value?.instructions || ''
       )
@@ -817,6 +850,7 @@ export function useChat() {
     tokenCount.value = undefined
   })
   onBeforeUnmount(() => {
+    clearProjectGrant()
     destroyed = true
     visit++
     for (const lane of lanes.value) lane.job?.controller.abort()
@@ -838,6 +872,8 @@ export function useChat() {
     projects,
     projectId,
     project,
+    projectGrant,
+    clearProjectGrant,
     pinned,
     presets,
     kb,

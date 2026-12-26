@@ -70,6 +70,12 @@ func externalTarget(value string) (string, string) {
 var providerClient = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 var badReply = errors.New("外部模型返回无效或不完整的响应")
 
+type providerHTTPError int
+
+func (e providerHTTPError) Error() string {
+	return fmt.Sprintf("外部模型请求失败 HTTP %d", int(e))
+}
+
 func (c connection) request(ctx context.Context, path string, body M) (*http.Response, error) {
 	var r io.Reader
 	method := "GET"
@@ -99,7 +105,7 @@ func (c connection) request(ctx context.Context, path string, body M) (*http.Res
 	}
 	if res.StatusCode != 200 {
 		res.Body.Close()
-		return nil, fmt.Errorf("外部模型请求失败 HTTP %d", res.StatusCode)
+		return nil, providerHTTPError(res.StatusCode)
 	}
 	return res, nil
 }

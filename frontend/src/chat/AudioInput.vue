@@ -8,11 +8,12 @@ import {
   PencilLine,
   Plus,
   Save,
+  Scissors,
   Trash2,
   Upload,
   X,
 } from 'lucide-vue-next'
-import { alertError, api, blobURL, confirmAction, notify } from '../api'
+import { alertError, api, blobURL, confirmAction, nativeOwner, notify } from '../api'
 import { audioPath, audioTime, sourcePath, sourceRef, type Source, type Voice, type AudioInfo } from './audio'
 import { useRecorder } from './recorder'
 import Dialog from './Dialog.vue'
@@ -23,12 +24,54 @@ const source = defineModel<Source>()
 const file = ref<HTMLInputElement>()
 const busy = ref(false)
 const drag = ref(false)
+const trim = ref<{ start: number; end: number }>()
+const uploaded = ref<Source[]>()
+const native = nativeOwner()
+async function previous() {
+  if (uploaded.value) {
+    uploaded.value = undefined
+    return
+  }
+  busy.value = true
+  try {
+    uploaded.value = (await api<{ inputs: Source[] }>(audioPath + '/inputs?limit=250')).inputs
+  } catch (e) {
+    alertError(e)
+  } finally {
+    busy.value = false
+  }
+}
+function chooseInput(event: Event) {
+  const id = (event.target as HTMLSelectElement).value
+  const item = uploaded.value?.find((v) => v.id === id)
+  if (item) source.value = { ...item, kind: 'input' }
+  uploaded.value = undefined
+}
+async function crop() {
+  if (!source.value || !trim.value || busy.value) return
+  busy.value = true
+  try {
+    const record = await api<Source>(audioPath + '/inputs/trim', {
+      source: sourceRef(source.value),
+      start_s: trim.value.start,
+      end_s: trim.value.end,
+    })
+    source.value = { ...record, kind: 'input' }
+    notify('已另存片段并选作输入')
+  } catch (e) {
+    alertError(e)
+  } finally {
+    busy.value = false
+  }
+}
 const voiceForm = ref<{ name: string; transcript: string; language: string }>()
 const stats = ref<AudioInfo>()
 const mic = reactive(useRecorder(upload))
 watch([busy, () => mic.recording], () => emit('busy', busy.value || mic.recording))
 watch(source, () => {
   stats.value = undefined
+  trim.value = undefined
+  uploaded.value = undefined
 })
 onDeactivated(() => {
   voiceForm.value = undefined
@@ -56,15 +99,23 @@ function onFile(event: Event) {
   void upload(el.files?.[0])
   el.value = ''
 }
-async function clear(removeVoice = false) {
+async function clear(removeFile = false) {
   const s = source.value
   if (!s) return
-  if (removeVoice && !(await confirmAction('删除音色「' + s.name + '」及其参考音频？'))) return
+  if (
+    native &&
+    removeFile &&
+    s.kind === 'input' &&
+    !(await confirmAction('从本机删除这份已上传的音频？已保存的音色和转写文本将保留。'))
+  )
+    return
+  if (removeFile && s.kind === 'voice' && !(await confirmAction('删除音色「' + s.name + '」及其参考音频？')))
+    return
   busy.value = true
   try {
-    if (s.kind === 'input' || removeVoice) await api(sourcePath(s), undefined, 'DELETE')
+    if ((!native && s.kind === 'input') || removeFile) await api(sourcePath(s), undefined, 'DELETE')
     source.value = undefined
-    if (removeVoice) emit('refresh')
+    if (removeFile && s.kind === 'voice') emit('refresh')
   } catch (e) {
     alertError(e)
   } finally {
@@ -133,7 +184,9 @@ async function saveVoice() {
         <AudioLines :size="15" />
         <span class="truncate" :title="source.name">{{ source.name }}</span>
         <small v-if="source.duration_s">{{ audioTime(source.duration_s) }}</small>
-        <button class="icon" title="移除音频" :disabled="busy" @click="clear()"><X :size="15" /></button>
+        <button class="icon" title="移除音频" :disabled="busy" @click="clear()">
+          <X :size="15" />
+        </button>
       </div>
       <audio controls preload="metadata" :src="blobURL(sourcePath(source) + '/file')"></audio>
       <div class="row tools">
@@ -141,23 +194,45 @@ async function saveVoice() {
           <ChartNoAxesCombined :size="14" />
           分析
         </button>
+        <button
+          v-if="native"
+          :disabled="busy"
+          @click="trim = trim ? undefined : { start: 0, end: Math.min(30, source.duration_s || 30) }"
+        >
+          <Scissors :size="14" />
+          裁剪
+        </button>
         <button :disabled="busy" @click="editVoice">
           <component :is="source.kind === 'voice' ? PencilLine : Plus" :size="14" />
           {{ source.kind === 'voice' ? '编辑音色' : '存入音色库' }}
         </button>
         <button
-          v-if="source.kind === 'voice'"
+          v-if="source.kind === 'voice' || (native && source.kind === 'input')"
           class="danger icon"
           :disabled="busy"
-          title="删除音色"
+          :title="source.kind === 'voice' ? '删除音色' : '删除上传的音频'"
           @click="clear(true)"
         >
           <Trash2 :size="14" />
         </button>
       </div>
+      <div v-if="trim" class="columns">
+        <label class="field">
+          起点（秒）
+          <input type="number" min="0" step="0.01" v-model.number="trim.start" />
+        </label>
+        <label class="field">
+          终点（秒）
+          <input type="number" min="0" step="0.01" v-model.number="trim.end" />
+        </label>
+        <button class="secondary" :disabled="busy || !(trim.end > trim.start)" @click="crop">另存片段</button>
+        <button @click="trim = undefined">取消</button>
+      </div>
       <small v-if="stats">
         {{ stats.duration_s.toFixed(1) }} 秒 · {{ stats.sample_rate }} Hz · {{ stats.channels }} 声道
         <template v-if="stats.integrated_lufs != null">· {{ stats.integrated_lufs.toFixed(1) }} LUFS</template>
+        <template v-if="stats.peak_dbfs != null">· 峰值 {{ stats.peak_dbfs.toFixed(1) }} dBFS</template>
+        <template v-if="stats.rms_dbfs != null">· RMS {{ stats.rms_dbfs.toFixed(1) }} dBFS</template>
         · {{ stats.clipped_samples }} 个削波采样
       </small>
     </div>
@@ -182,8 +257,18 @@ async function saveVoice() {
         <component :is="mic.recording ? CircleStop : Mic" :size="15" />
         {{ mic.recording ? audioTime(mic.seconds) : '录音' }}
       </button>
+      <button v-if="native && !mic.recording" :disabled="busy" @click="previous">已上传</button>
       <button v-if="mic.recording" class="icon" title="放弃录音" @click="mic.cancel"><X :size="15" /></button>
     </div>
+    <template v-if="native && uploaded && !source && !mic.recording">
+      <select v-if="uploaded.length" aria-label="选择已上传的音频" @change="chooseInput" :disabled="busy">
+        <option value="" disabled selected>已上传的音频</option>
+        <option v-for="item in uploaded" :key="item.id" :value="item.id">
+          {{ item.name }} · {{ audioTime(item.duration_s) }}
+        </option>
+      </select>
+      <small v-else>没有已上传的音频。</small>
+    </template>
     <Dialog
       v-if="voiceForm"
       :title="source?.kind === 'voice' ? '编辑音色' : '存入音色库'"

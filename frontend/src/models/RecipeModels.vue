@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { Cable, Check, Cpu, Network, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
-import { api, confirmAction } from '../api'
+import { api, confirmAction, nativeOwner } from '../api'
 import { errorText } from './catalog'
 import {
   clone,
@@ -31,6 +31,25 @@ const service = computed<Config | undefined>(() =>
 const local = computed(() => service.value?.is_local === true)
 const used = computed(() => draft.value.model_configs.filter((m) => m.provider === service.value?.name).length)
 const loaded = ref<{ id: string; quant?: string }[]>([])
+interface SavedConnection {
+  id: string
+  display_name: string
+  endpoint: string
+  models: string[]
+}
+const connections = ref<SavedConnection[]>([])
+const bound = computed(() =>
+  connections.value.find((c) => c.id === service.value?.bq_provider_id && c.endpoint === service.value.endpoint)
+)
+const selectedSource = computed(() =>
+  local.value
+    ? 'local'
+    : bound.value
+      ? 'saved:' + bound.value.id
+      : service.value?.bq_provider_id
+        ? 'unavailable'
+        : 'custom'
+)
 const form = ref<HTMLFormElement>()
 const error = ref('')
 const busy = ref(false)
@@ -54,7 +73,7 @@ function add(local: boolean) {
   const d = draft.value
   let provider = local && d.model_providers.find((p) => p.is_local === true)
   if (!provider) {
-    const name = uniqueName(local ? 'studio' : 'remote', existing())
+    const name = uniqueName(local ? 'local' : 'remote', existing())
     provider = local ? providerDefaults(name) : { name, provider_type: 'openai', is_local: false, endpoint: '' }
     d.model_providers.push(provider)
   }
@@ -62,6 +81,27 @@ function add(local: boolean) {
   const config = modelDefaults(provider.name, missing || uniqueName('generator', existing()))
   if (!local) config.model = ''
   index.value = d.model_configs.push(config) - 1
+}
+function changeSource(event: Event) {
+  const m = model.value
+  const previous = service.value
+  if (!m || !previous) return
+  const source = (event.target as HTMLSelectElement).value
+  const saved = connections.value.find((c) => 'saved:' + c.id === source)
+  const providers = draft.value.model_providers
+  const name = used.value === 1 ? previous.name : uniqueName(source === 'local' ? 'local' : 'remote', existing())
+  const next = providerDefaults(name)
+  if (source !== 'local') {
+    next.is_local = false
+    next.endpoint = saved?.endpoint || ''
+    if (saved) next.bq_provider_id = saved.id
+  }
+  if (used.value === 1) providers.splice(providers.indexOf(previous), 1, next)
+  else providers.push(next)
+  m.provider = next.name
+  m.model = source === 'local' ? 'local' : saved?.models[0] || ''
+  delete m.gguf_variant
+  error.value = ''
 }
 function check() {
   error.value = ''
@@ -97,7 +137,10 @@ function pick(id: string) {
 }
 async function residents() {
   try {
-    loaded.value = (await api('/api/inference/loaded-models')).data || []
+    loaded.value = (await api(nativeOwner() ? prefix + '/models' : '/api/inference/loaded-models')).data || []
+    if (nativeOwner()) {
+      connections.value = (await api<{ providers: SavedConnection[] }>(prefix + '/providers')).providers
+    }
   } catch (e) {
     error.value = errorText(e)
   }
@@ -215,10 +258,29 @@ onMounted(residents)
             </select>
           </label>
           <p v-if="!service" class="note wide">当前模型未指定服务连接。可在配方 JSON 中添加 provider。</p>
-          <template v-else-if="local">
+          <label v-if="service && nativeOwner()" class="field wide">
+            模型来源
+            <select :value="selectedSource" @change="changeSource">
+              <option value="local">本机已加载的模型</option>
+              <option value="custom">自定义 OpenAI 兼容端点</option>
+              <option v-if="service.bq_provider_id && !bound" :value="selectedSource" disabled>
+                原连接已变更或不可用，请重新选择
+              </option>
+              <option v-for="c in connections" :value="'saved:' + c.id" :key="c.id">
+                已保存 · {{ c.display_name }} · {{ c.endpoint }}
+              </option>
+            </select>
+          </label>
+          <template v-if="service && local">
             <div class="wide">
               <div class="row">
-                <span class="hint push">本地服务 · 每次运行可使用一个已加载模型</span>
+                <span class="hint push">
+                  {{
+                    nativeOwner()
+                      ? '本机服务 · 使用已加载的模型，图像模型请先在多媒体中选择'
+                      : '本地服务 · 每次运行可使用一个已加载模型'
+                  }}
+                </span>
                 <button type="button" class="link" @click="residents">
                   <RefreshCw :size="13" />
                   刷新
@@ -255,7 +317,17 @@ onMounted(residents)
               <input v-model.trim="model.gguf_variant" placeholder="Q4_K_M" />
             </label>
           </template>
-          <template v-else>
+          <template v-else-if="service?.bq_provider_id && nativeOwner()">
+            <label class="field wide">
+              服务端模型名
+              <select v-if="bound?.models.length" required v-model="model.model">
+                <option v-for="id in bound.models" :key="id" :value="id">{{ id }}</option>
+              </select>
+              <input v-else required v-model.trim="model.model" placeholder="模型 ID" />
+            </label>
+            <p class="hint wide">运行时使用本机保存的连接。配方只记录连接标识与端点，密钥不会随配方导出。</p>
+          </template>
+          <template v-else-if="service">
             <label class="field wide">
               服务端点 · {{ service.name }}
               <input
@@ -283,7 +355,7 @@ onMounted(residents)
               <input required v-model.trim="model.model" placeholder="模型 ID" />
             </label>
             <p class="hint wide">
-              由 Studio 从进程环境读取密钥。{{
+              运行时从进程环境读取密钥。{{
                 used > 1 ? '此服务的端点与密钥设置会同时应用到 ' + used + ' 个别名。' : ''
               }}
             </p>
@@ -328,7 +400,7 @@ onMounted(residents)
         <div v-else class="empty">
           <span class="empty-mark"><Cpu :size="21" /></span>
           <h3>添加模型连接</h3>
-          <p>使用 Studio 已加载的模型，或连接外部 API。生成列通过别名调用模型，采样和表达式可以独立运行。</p>
+          <p>使用已加载的模型，或连接外部 API。生成列通过别名调用模型，采样和表达式可以独立运行。</p>
         </div>
       </div>
       <div v-else class="stack">
@@ -355,6 +427,7 @@ onMounted(residents)
         <p class="hint">
           工具集通过 providers 引用服务名。可添加 allow_tools
           数组限制可用工具。保存后在生成列的高级设置中选择工具集。
+          <template v-if="nativeOwner()">本机 stdio 命令需要绝对路径，每次调用需在运行窗口确认。</template>
         </p>
         <div v-for="p in tools?.providers?.filter(Boolean)" :key="p.name" class="wrap-row">
           <b>{{ p.name }}</b>

@@ -193,7 +193,7 @@ onMounted(() => {
       <div v-if="job.error" class="error-box">{{ job.error }}</div>
       <p v-if="job.note && activeJob(job)" class="hint">{{ job.note }}</p>
     </div>
-    <p v-if="jobs.length" class="hint">仅显示本次浏览期间的记录和当前活跃的任务。清除记录不会删除文件。</p>
+    <p v-if="jobs.length" class="hint">显示近期记录和当前活跃的任务。清除记录不会删除文件。</p>
   </section>
 </template>
 <style scoped>

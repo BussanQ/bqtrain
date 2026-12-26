@@ -18,6 +18,9 @@ import (
 // OwnerRoute lets ordinary owner requests reach Go even in Studio inference mode.
 // Unsupported actions still fall through to the authenticated Studio client.
 func OwnerRoute(path string) bool {
+	if nativeWorkspacePath(strings.TrimPrefix(path, "/api/")) || strings.HasPrefix(path, "/api/rag/") {
+		return true
+	}
 	switch path {
 	case "/api/settings/llama-cpp-path", "/api/settings/default-engine", "/api/settings/native-runtime":
 		return true

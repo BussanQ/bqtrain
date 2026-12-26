@@ -1,6 +1,6 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, reactive, ref, watch } from 'vue'
-import { api, confirmAction, notify, route } from '../api'
-import { humanError, newID, type Provider } from './protocol'
+import { api, confirmAction, nativeOwner, notify, route } from '../api'
+import { bytes, humanError, newID, type Provider } from './protocol'
 import {
   extraOptions,
   mediaPath,
@@ -74,6 +74,14 @@ const extras = {
 }
 
 export function useVisual(kind: 'image' | 'video') {
+  const native = nativeOwner()
+  const supported = native
+    ? {
+        load: ['text_encoder_file', 'text_encoder_type', 'vae_file', 'clip_l_file'],
+        image: ['prompts', 'seeds', 'clip_skip', 'cfg_rescale'],
+        video: ['flow_shift', 'audio_flow_shift'],
+      }
+    : extras
   const video = kind === 'video'
   const root = mediaPath(kind)
   const engine = ref<'auto' | 'sd_cpp' | 'diffusers'>('auto')
@@ -84,6 +92,9 @@ export function useVisual(kind: 'image' | 'video') {
   const task = ref<'' | 'plan' | 'load' | 'unload' | 'generate' | 'queue'>('')
   const loadId = ref('')
   const videoId = ref('')
+  const seconds = ref<number>()
+  const generationId = ref('')
+  let loadControl: AbortController | undefined
   const failed = ref('')
   const memory = ref('auto')
   const extraLoad = ref('')
@@ -91,6 +102,7 @@ export function useVisual(kind: 'image' | 'video') {
   const providers = ref<Provider[]>([])
   const providerId = ref('')
   const provider = computed(() => providers.value.find((p) => p.id === providerId.value))
+  const online = computed(() => native && !!providerId.value)
   const catalog = ref<CatalogItem[]>([])
   const prompt = ref('')
   const negative = ref('')
@@ -179,7 +191,7 @@ export function useVisual(kind: 'image' | 'video') {
     status.value = response
     if (!model.value && response.loaded && !providerId.value)
       model.value = response.display_repo_id || response.repo_id || ''
-    if (settings && response.loaded) {
+    if (settings && response.loaded && !online.value) {
       const d = response.defaults || response.generation_defaults
       steps.value = d?.steps
       guidance.value = d?.guidance
@@ -226,7 +238,7 @@ export function useVisual(kind: 'image' | 'video') {
     const id = job.id || job.video_id
     if (!id) return
     try {
-      if (video) await api(root + '/generate/cancel', { video_id: id })
+      if (video && !native) await api(root + '/generate/cancel', { video_id: id })
       else
         await api(
           root + '/queue/' + encodeURIComponent(id) + (index === undefined ? '/cancel' : '/move'),
@@ -256,13 +268,13 @@ export function useVisual(kind: 'image' | 'video') {
     try {
       const [list, sources] = await Promise.all([
         api<{ models: CatalogItem[] }>('/api/inference/media/catalog'),
-        api<Provider[]>('/api/providers/').catch(() => []),
+        api<Provider[]>(native ? '/api/inference/media/providers' : '/api/providers/').catch(() => []),
         sync(!working.value && !model.value),
         refreshQueue(),
       ])
       if (destroyed || ticket !== sequence) return
       catalog.value = list.models.filter((m) => m.kind === kind)
-      providers.value = sources.filter((p) => p.is_enabled)
+      providers.value = sources.filter((p) => p.is_enabled && (!native || p.native))
     } catch (e) {
       failed.value = humanError(e)
     }
@@ -304,6 +316,7 @@ export function useVisual(kind: 'image' | 'video') {
   onBeforeUnmount(() => {
     destroyed = true
     sequence++
+    loadControl?.abort()
     clearTimeout(pollTimer)
     clearTimeout(queueTimer)
   })
@@ -312,6 +325,22 @@ export function useVisual(kind: 'image' | 'video') {
     failed.value = ''
   })
 
+  function switchProvider() {
+    model.value = providerId.value ? '' : status.value.repo_id || ''
+    if (!native) return
+    file.value = ''
+    if (video) {
+      if (providerId.value) {
+        width.value = undefined
+        height.value = undefined
+      } else {
+        const defaults = status.value.defaults
+        if (defaults?.default_resolution) [width.value, height.value] = defaults.default_resolution
+        frames.value = defaults?.num_frames
+        fps.value = defaults?.fps
+      }
+    }
+  }
   function loadPayload() {
     const selected = file.value.trim()
     return {
@@ -321,7 +350,7 @@ export function useVisual(kind: 'image' | 'video') {
       gguf_filename: selected || undefined,
       model_kind: selected ? (/\.gguf$/i.test(selected) ? 'gguf' : 'single_file') : undefined,
       loras: video && loras.value.length ? loras.value : undefined,
-      ...extraOptions(extraLoad.value, extras.load),
+      ...extraOptions(extraLoad.value, supported.load),
     }
   }
   async function check() {
@@ -343,7 +372,50 @@ export function useVisual(kind: 'image' | 'video') {
     progress.value = {}
     const token = (loadId.value = newID())
     try {
-      const result = await api<RenderStatus>(root + '/load', { ...loadPayload(), load_token: token })
+      const params = loadPayload()
+      let download: { download?: boolean; revision?: string; hub_source?: string; download_files?: string[] } = {}
+      if (native) {
+        loadControl = new AbortController()
+        const current = (plan.value = await api<Plan>(
+          root + '/download-plan',
+          params,
+          'POST',
+          undefined,
+          loadControl.signal
+        ))
+        if (current.incompatible_reason || current.plan_failed)
+          throw new Error(current.incompatible_reason || '无法确定所需文件。')
+        if (current.total_bytes) {
+          const files = current.entries.flatMap((e) => e.files || [])
+          if (
+            !(await confirmAction(
+              '需要下载 ' + bytes(current.total_bytes) + ' 的模型文件。继续下载？\n' + files.join('、')
+            ))
+          )
+            return
+          download = {
+            download: true,
+            revision: current.revision,
+            hub_source: current.hub_source,
+            download_files: files,
+          }
+        }
+        if (destroyed || stopping.value) return
+        const poll = async () => {
+          const value = await api<Progress>(root + '/load-progress').catch(() => undefined)
+          if (destroyed || loadId.value !== token || stopping.value) return
+          if (value && value.phase !== 'ready') progress.value = value
+          pollTimer = setTimeout(poll, 800)
+        }
+        pollTimer = setTimeout(poll, 420)
+      }
+      const result = await api<RenderStatus>(
+        root + '/load',
+        { ...params, ...download, load_token: token },
+        'POST',
+        undefined,
+        loadControl?.signal
+      )
       if (destroyed) return
       status.value = result
       let empty = 0
@@ -363,11 +435,14 @@ export function useVisual(kind: 'image' | 'video') {
       await sync(true)
       if (status.value.loaded && !stopping.value) {
         model.value = status.value.display_repo_id || status.value.repo_id || model.value
-        notify('模型已加载')
+        if (native) plan.value = undefined
+        notify(native ? '已选用模型，生成时启动引擎' : '模型已加载')
       }
     } catch (e) {
       if (!stopping.value) failed.value = humanError(e)
     } finally {
+      clearTimeout(pollTimer)
+      loadControl = undefined
       task.value = ''
       loadId.value = ''
       stopping.value = false
@@ -378,7 +453,9 @@ export function useVisual(kind: 'image' | 'video') {
   async function unload() {
     if (
       working.value ||
-      !(await confirmAction('从内存卸载 ' + (status.value.display_repo_id || status.value.repo_id) + '？'))
+      !(await confirmAction(
+        (native ? '取消选用 ' : '从内存卸载 ') + (status.value.display_repo_id || status.value.repo_id) + '？'
+      ))
     )
       return
     task.value = 'unload'
@@ -399,7 +476,28 @@ export function useVisual(kind: 'image' | 'video') {
     if (!prompt.value.trim()) throw new Error('请输入提示词。')
     if ((width.value && !height.value) || (height.value && !width.value)) throw new Error('请同时设置宽度和高度。')
     const src = references
+    if (online.value) {
+      if (!provider.value) throw new Error('请重新选择可用的媒体提供商。')
+      if (video && (src.last || src.videos.length || src.audios.length || src.continuation || src.images.length))
+        throw new Error('在线视频仅支持首帧，请先移除其他参考素材。')
+      if (!video && src.last && !src.first) throw new Error('请选择蒙版对应的原图。')
+      if (src.control) throw new Error('在线图片不支持 ControlNet，请先移除控制图。')
+      return {
+        prompt: prompt.value.trim(),
+        provider_id: providerId.value,
+        model: model.value,
+        width: width.value || undefined,
+        height: height.value || undefined,
+        first_frame: (video && src.first) || undefined,
+        seconds: (video && seconds.value) || undefined,
+        batch_size: video ? undefined : batch.value,
+        init_image: (!video && src.first) || undefined,
+        mask_image: (!video && src.last) || undefined,
+        reference_images: !video && src.images.length ? src.images : undefined,
+      }
+    }
     const common = {
+      expected_load_id: native ? status.value.load_id : undefined,
       prompt: prompt.value.trim(),
       negative_prompt: negative.value.trim() || undefined,
       width: width.value || undefined,
@@ -409,7 +507,7 @@ export function useVisual(kind: 'image' | 'video') {
       seed: typeof seed.value === 'number' ? seed.value : -1,
       live_preview: preview.value,
       reference_images: src.images.length ? src.images : undefined,
-      ...extraOptions(extraGenerate.value, extras[kind]),
+      ...extraOptions(extraGenerate.value, supported[kind]),
     }
     if (video)
       return {
@@ -453,7 +551,8 @@ export function useVisual(kind: 'image' | 'video') {
     failed.value = ''
     task.value = enqueue ? 'queue' : 'generate'
     try {
-      const data = payload()
+      const id = (generationId.value = native ? newID() : '')
+      const data = { ...payload(), cancel_id: id || undefined }
       if (enqueue) {
         await api(root + '/queue', data)
         notify('已添加到生成队列')
@@ -501,12 +600,18 @@ export function useVisual(kind: 'image' | 'video') {
       } else {
         const progressCheck = async () => {
           try {
-            const p = await api<Progress>(root + '/generate-progress?preview=' + preview.value)
-            if (task.value === 'generate') progress.value = p
+            const p = await api<Progress>(
+              root +
+                '/generate-progress?preview=' +
+                preview.value +
+                (id ? '&cancel_id=' + encodeURIComponent(id) : '')
+            )
+            if (task.value === 'generate' && generationId.value === id) progress.value = p
           } catch {
             /* Direct response carries actual generation errors. */
           }
-          if (!destroyed && task.value === 'generate') pollTimer = setTimeout(progressCheck, 950)
+          if (!destroyed && task.value === 'generate' && generationId.value === id)
+            pollTimer = setTimeout(progressCheck, 950)
         }
         pollTimer = setTimeout(progressCheck, 650)
         const generated = await api<{ images: MediaRecord[]; grid?: MediaRecord }>(root + '/generate', data)
@@ -520,6 +625,8 @@ export function useVisual(kind: 'image' | 'video') {
       progress.value = {}
       task.value = ''
       videoId.value = ''
+      generationId.value = ''
+      if (native && !destroyed) void refreshQueue()
       stopping.value = false
       revision.value++
       if (!destroyed) void sync().catch((e) => (failed.value = humanError(e)))
@@ -529,15 +636,17 @@ export function useVisual(kind: 'image' | 'video') {
     if (stopping.value) return
     stopping.value = true
     try {
-      if (task.value === 'load' && loadId.value) await api(root + '/unload', { expected_load_id: loadId.value })
-      else if (task.value === 'generate') {
+      if (task.value === 'load' && loadId.value) {
+        if (native) loadControl?.abort()
+        else await api(root + '/unload', { expected_load_id: loadId.value })
+      } else if (task.value === 'generate') {
         if (video && !videoId.value) {
           stopping.value = false
           return
         }
         const result = await api(
           root + '/generate/cancel' + (providerId.value ? '?target=connection' : ''),
-          video ? { video_id: videoId.value } : {}
+          video ? { video_id: videoId.value } : native ? { cancel_id: generationId.value } : {}
         )
         if (!result.cancelled) stopping.value = false
       }
@@ -562,6 +671,10 @@ export function useVisual(kind: 'image' | 'video') {
     notify('已复用提示词和主要参数')
   }
   return reactive({
+    native,
+    online,
+    seconds,
+    switchProvider,
     engine,
     model,
     file,
@@ -623,6 +736,6 @@ export function useVisual(kind: 'image' | 'video') {
     generate,
     cancel,
     reuse,
-    advanced: { load: extras.load, generate: extras[kind] },
+    advanced: { load: supported.load, generate: supported[kind] },
   })
 }

@@ -1,9 +1,10 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { Boxes, Download, Film, Images, Loader2, RefreshCw, Square, WandSparkles } from 'lucide-vue-next'
-import { api, blob, blobURL, confirmAction, download, notify, route } from '../api'
+import { api, blob, blobURL, confirmAction, download, nativeOwner, notify, route } from '../api'
 import { bytes, duration, errorText, useAction, useLoad } from '../workspace/common'
-import { assetPath } from './media'
+import { assetPath, mediaLoopback } from './media'
+import type { Provider } from './protocol'
 
 type Job = {
   id?: string
@@ -39,6 +40,10 @@ type Preview = {
   frame_jpeg: string
   edges_jpeg: string
 }
+const native = nativeOwner()
+const providers = ref<Provider[]>([])
+const providerId = ref('')
+const generative = computed(() => !native || !!providerId.value)
 const path = '/api/inference/video/restyle'
 const phases: Record<string, string> = {
   engine: '安装引擎',
@@ -78,7 +83,12 @@ const videoPath = computed(
   () => path + '/' + encodeURIComponent(job.value?.id || '') + '/' + channel.value + '.mp4'
 )
 const { reload, loading, error } = useLoad(async () => {
-  const [state, task] = await Promise.all([api<Environment>(path + '/status'), api<Job>(path + '/progress')])
+  const [state, task, sources] = await Promise.all([
+    api<Environment>(path + '/status'),
+    api<Job>(path + '/progress'),
+    native && !job.value?.active ? api<Provider[]>('/api/inference/media/providers').catch(() => []) : null,
+  ])
+  if (sources) providers.value = sources.filter((p) => p.is_enabled && mediaLoopback(p))
   if (job.value?.active && !task.active && task.phase === 'done') {
     channel.value = 'output'
     notify(task.video ? '风格迁移完成，视频已加入生成记录' : '风格迁移完成，请及时保存视频')
@@ -158,16 +168,23 @@ function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unl
       status.value = await api(path + '/setup', { hf_token: token.value.trim() || undefined })
       token.value = ''
     } else if (action === 'generate') {
-      if (!(await confirmAction('风格迁移需要占用 GPU，服务可能会卸载其他模型。继续运行？'))) return
+      if (!native && !(await confirmAction('风格迁移需要占用 GPU，服务可能会卸载其他模型。继续运行？'))) return
       const data = payload()
-      data.set('prompt', prompt.value.trim())
-      if (seed.value !== '') data.set('seed', String(seed.value))
+      if (generative.value) {
+        if (native) data.set('provider_id', providerId.value)
+        data.set('prompt', prompt.value.trim())
+        if (seed.value !== '') data.set('seed', String(seed.value))
+      } else data.set('filter', 'ink')
       job.value = await api<Job>(path, data)
       channel.value = 'output'
     } else {
-      if (action === 'unload' && !(await confirmAction('卸载风格迁移模型并释放显存？'))) return
+      if (
+        action === 'unload' &&
+        !(await confirmAction(native ? '清除输入和边缘预览？保留视频记录。' : '卸载风格迁移模型并释放显存？'))
+      )
+        return
       await api(path + '/' + action, {})
-      notify(action === 'unload' ? '已卸载模型' : '已请求取消')
+      notify(action === 'unload' ? (native ? '已清除预览' : '已卸载模型') : '已请求取消')
     }
     await reload()
   })
@@ -215,7 +232,18 @@ function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unl
         <button @click="upload.abort()">取消</button>
       </div>
       <p class="danger" v-if="problem">{{ problem }}</p>
-      <label class="field">
+      <label v-if="native" class="field">
+        处理方式
+        <select v-model="providerId" :disabled="locked">
+          <option value="">本机线稿滤镜</option>
+          <option v-for="p of providers" :key="p.id" :value="p.id">Cosmos3 · {{ p.display_name }}</option>
+        </select>
+        <small v-if="!providerId">
+          提取边缘并导出黑白线稿。使用文字生成新画面，需先配置运行 Cosmos3 Nano 的本机 sd-server。
+        </small>
+        <small v-else>提示词与控制边缘会发送给选定的本机 sd-server。</small>
+      </label>
+      <label v-if="generative" class="field">
         新画面描述
         <textarea
           rows="5"
@@ -224,7 +252,7 @@ function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unl
           placeholder="描述目标风格、场景、光线与材质"
         ></textarea>
       </label>
-      <label class="field">
+      <label v-if="generative" class="field">
         随机种子
         <input
           type="number"
@@ -241,8 +269,8 @@ function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unl
           locked ||
           !preview ||
           !status?.available ||
-          !prompt.trim() ||
-          (seed !== '' && (!Number.isInteger(seed) || seed < 0 || seed > 2147483647))
+          (generative &&
+            (!prompt.trim() || (seed !== '' && (!Number.isInteger(seed) || seed < 0 || seed > 2147483647))))
         "
         @click="command('generate')"
       >
@@ -252,7 +280,7 @@ function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unl
       <div class="engine">
         <div class="row">
           <Boxes :size="16" />
-          <b>Cosmos3 Nano</b>
+          <b>{{ native ? '本机视频处理' : 'Cosmos3 Nano' }}</b>
           <span class="badge">{{ status?.available ? '已就绪' : status ? '缺少组件' : '检查中' }}</span>
         </div>
         <small v-if="status?.weights">{{ status.weights }} · 可用显存 {{ status.vram_gib }} GiB</small>
@@ -275,8 +303,13 @@ function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unl
             安装缺少的组件
           </button>
         </template>
-        <button v-else-if="status?.available" class="secondary" :disabled="locked" @click="command('unload')">
-          卸载模型
+        <button
+          v-else-if="status?.available && (!native || job?.id)"
+          class="secondary"
+          :disabled="locked"
+          @click="command('unload')"
+        >
+          {{ native ? '清除预览' : '卸载模型' }}
         </button>
         <p class="danger" v-if="setup?.error || error">{{ setup?.error || error }}</p>
       </div>
@@ -324,7 +357,10 @@ function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unl
             </button>
           </div>
           <video :src="blobURL(videoPath)" controls playsinline preload="metadata"></video>
-          <p>种子 {{ job.seed }} · {{ job.num_frames }} 帧</p>
+          <p>
+            <span v-if="job.seed != null">种子 {{ job.seed }} ·</span>
+            {{ job.num_frames }} 帧
+          </p>
           <button class="secondary" @click="download(videoPath, channel + '-' + job.id + '.mp4')">
             <Download :size="14" />
             保存{{ clips[channel] }}
@@ -334,7 +370,7 @@ function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unl
         <template v-else>
           <Film :size="31" />
           <h3>{{ job?.phase === 'cancelled' ? '已取消' : '风格迁移结果' }}</h3>
-          <p>可以先预览画面和控制边缘，再决定是否安装模型。</p>
+          <p>先预览画面和控制边缘，再开始处理。</p>
         </template>
       </div>
     </div>

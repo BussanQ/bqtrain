@@ -105,6 +105,35 @@ export interface Project {
   workingFolder?: string
   workingFolderDisplay?: string
   workingFolderBranch?: string
+  mcpServerIds?: string[] | null
+}
+
+export interface ProjectGrant {
+  token: string
+  projectId: string
+  threadId?: string
+  model: string
+  label: string
+  expiresAt: number
+}
+
+// The settings on the thread remain unchanged. Retrieval still uses the
+// explicit selection and injects its results before local generation.
+export function localProjectTurn(s: ChatSettings): ChatSettings {
+  return {
+    ...s, toolsEnabled: false, webFetchToolsEnabled: false, codeToolsEnabled: false,
+    mcpEnabledForChat: false, mcpChatServerIds: [],
+  }
+}
+
+export function restrictProjectMCP(settings: ChatSettings, allowed?: string[] | null) {
+  if (!Array.isArray(allowed)) return settings
+  const mcpChatServerIds = settings.mcpChatServerIds.filter((id) => allowed.includes(id))
+  return {
+    ...settings,
+    mcpChatServerIds,
+    mcpEnabledForChat: settings.mcpEnabledForChat && mcpChatServerIds.length > 0,
+  }
 }
 
 export interface Tool {

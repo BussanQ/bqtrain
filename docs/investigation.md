@@ -1,8 +1,31 @@
 # Unsloth Studio 参考行为与实现边界
 
-本次使用本机安装的 `/Applications/Unsloth.app` 及其已安装的 Studio 包作为参考。BQTrain 独立编写了 Go/Wails 桌面层与中文 Vue 界面。推理、训练、数据处理和持久化依赖 Studio 的 Python 服务。已有模型文件可按需选择，BQTrain 不迁移原应用的聊天、凭据、账户或数据库。
+以本机的 `/Applications/Unsloth.app` 及其已安装的 Studio 包作为行为参考。BQTrain 的 Go/Wails 桌面层和中文 Vue 界面独立实现。本机属主的项目、多媒体、资源库、数据集与数据配方由 Go 提供，训练、合并、模型导出等仍可手动启动 Studio。BQTrain 不迁移原应用的聊天、凭据、账户或数据库。
 
-## 调查清单
+## 0.1.942-beta 工作区复查
+
+本次取证覆盖 macOS 应用包、安装脚本和配套服务的前端资源与接口定义。E4–E6 为本地 reverse-engineer-anything 记录，S4 为静态接口对照，R3 为 BQTrain 本机实现的运行结果。已关闭二进制会话并在复位前保存证据包 `.tools/unsloth-0942-workspace-rea.json`，该文件不随发行包分发。
+
+| 问题 | 结论与依据 | 置信度与未覆盖部分 |
+| --- | --- | --- |
+| 这次读取的是哪个样本 | 已回答。应用 ID 为 `ai.unsloth.studio`，版本 `0.1.942-beta`。主程序为 37,791,504 字节的 arm64 Mach-O。E4、E5 | 高，包元数据与文件实测。与下方旧版样本分开记录 |
+| 项目与资源从哪里进入和保存 | 已回答。结合页面入口、项目文件、Git、检索与库接口确认数据关系。BQTrain 在工作区 SQLite 和受管目录中维护原件、收藏及复制件。E6、S4、R3 | 高，见[项目与资源库](workspace.md)。未对原程序的目录监听时序作保证。本机按访问同步，记忆由用户手动编辑 |
+| 多媒体怎样接入 | 已回答。入口覆盖图片、视频、音频，记录与资源库关联。BQTrain 用 Go 管理队列、媒体文件和引擎调用。E6、S4、R3 | 主要路由与文件流置信度高。真实大型模型、不同引擎的全部参数与生成质量未逐项验证，见[多媒体](chat.md) |
+| 数据集和配方能否独立运行 | 已回答。样本查看、种子、列依赖、任务、历史与下载由 Go 处理。E6、S4、R3 | 本机端到端流程置信度高。模型和外部服务使用替身，未验证所有 Python 插件、真实私有仓库与发布，见[数据模块](catalog.md) |
+| 是否还会请求 Studio | 已回答。本机属主访问这五个模块时由 Go 路由，包含兼容模式。远程、其他成员以及尚未通过验证的受保护工作区沿用原有身份边界。R3 | 高。验证覆盖五类页面与对应接口，训练、模型导出、Studio 网页窗口均在此次替换范围外 |
+| 原应用的全部交互是否等价 | 部分回答。对照范围是桌面工作流和本次读取的接口 | 没有运行原应用逐屏比对。工具执行策略、授权、缓存与引擎选择属于 BQTrain 的实现决策 |
+
+| 标记 | 操作与记录 | 输入 SHA-256 |
+| --- | --- | --- |
+| E4 | `inspect_plist` · `ev_94ab0095f6433013cad31a789c70a81d55b419f8359bbb4972362b18eb0c93d3` | `Contents/Info.plist` · `73e844be0e0fd829fb29561dc75872e74daa1ac4d5a0e590004d6da4d3b0b72c` |
+| E5 | `inspect_rust_binary` · `ev_8bda157f6722c621dcf827cc76228c89dd69ab07bbea39ca233dfab47db10e69` · 摘要 `ev_9e4135676e12d075eab82b5bafb784a7eb64dcddf91ab1e0fc0bc402b5ca33cc` | `Contents/MacOS/unsloth-studio` · `1a0a8c62c073d97f230551fed84486ea2f54edfe00d3ce28619d1cae451f56e1` |
+| E6 | `analyze_javascript_application` · `ev_20b6d6dd8b2a8f7c2247f6124987c5054e4849e50af92b6b3a35796b2afc4b32` · 摘要 `ev_57d725015d9e59e22440ad51313ac6b881ec53a83b82b1e1ed392b35f7c346fe` | Studio `frontend/dist` 目录，工具计算 · `07c5813f60c64c43a58f916287d33a1e9d9bcdf4118618b4491b73a8f90eae5a` |
+
+- E6 仅对 `assets/` 的九个文件做结构分析，另有 1,119 项未纳入。选取了 `projects-page-epOahBqr.js`、`project-files-panel-BeJMEhSB.js`、`library-page-DLHs-EGo.js`、`images-QTt7BlXW.js`、`video-CKr3xS6H.js`、`audio-CmH8nXNt.js`、`hub-page-BMxHkOzj.js`、`data-recipes-BHCE_E9J.js`、`recipes-db-wuxk5cyB.js`。
+- S4 对照本机已安装包的 `backend/routes`、`backend/hub/routes/datasets.py`、`backend/models/data_recipe.py`、`backend/storage/data_recipes_db.py` 及数据设计器的配置定义。各模块文档列出具体接口。既有的数据库和目录命名只用来兼容工作区数据。
+- R3 包括 `TestNativeOwnedWorkspace`、`TestNativeRecipePipeline`、`TestNativeWorkspaceBrowser`、`TestProviderMemberBoundary` 和 `internal/native` 下的 Workspace、Media、Dataset、Recipe 模块测试。隔离浏览器以构建后的 Vue 页面调用桌面 Go 网关，在临时目录验证文件编辑、收藏与复制、图片导入与预览、数据集上传、配方模板、分页及导出。没有向外部账户发送或发布数据。
+
+## 0.1.941-beta 早期调查清单
 
 | 问题 | 结论和依据 | 置信度与范围 |
 | --- | --- | --- |
@@ -13,7 +36,7 @@
 | 是否必须运行原应用 | 已回答。可以直接使用 Studio Python 包，也可独立安装到 BQTrain 目录。见 R2 | 高，独立安装后验证了加载、推理、训练、导出。外部推理二进制和某些插件仍可能需要单独安装 |
 | 是否实现了原应用的全部可观察行为 | 部分回答。主要页面和多条工作流已重建，细节见下表。额外提供隔离的 Studio 网页窗口 | 未做原应用逐屏运行记录、像素比对、所有硬件或第三方服务实测。原生更新通道、签名分发、原品牌 URL 协议及原生系统集成未逐项等价复现 |
 
-## 证据索引
+## 0.1.941-beta 证据索引
 
 以下标识来自本次 reverse-engineer-anything 调查。原生会话已关闭，调查结束时已保存本机证据包并复位。完整证据位于开发目录 `.tools/unsloth-rea.json`，未随应用分发。
 
@@ -58,7 +81,7 @@ E2 未找到可直接使用的 cargo-auditable 依赖清单。该检查不能确
 
 - 使用 BQTrain 名称、图标、中文交互和 `bqtrain://` 协议，避免覆盖已安装应用的身份和链接。菜单栏、关窗后台保留、训练进度、Dock 角标和任务通知按 BQTrain 的方式实现，见[工作区说明](workspace.md)。
 - Go 负责运行环境、会话、文件选择、下载与流式转发。Vue 直接实现上述工作区。macOS 的独立 WKWebView 可按需打开已安装 Studio 的网页前端，作为专门工作流的补充。网页窗口没有 Wails 绑定。
-- 本地程序通过公开服务入口启动 Python，用独立的数据、凭据和进程组。服务可发现其他应用使用的缓存及本机已有模型，也可复用已安装的解释器和 llama.cpp。删除共享模型或更新共享组件可能影响其他程序。
+- 需要 Studio 专属功能时，本地程序通过公开服务入口启动 Python，用独立的数据、凭据和进程组。服务可发现其他应用使用的缓存及本机已有模型，也可复用已安装的解释器和 llama.cpp。删除共享模型或更新共享组件可能影响其他程序。
 - 外部发布、真实 OAuth 授权、局域网共享和公网隧道均需用户按需启用。本次验收未对外发布或授权。功能与后端版本、已安装的扩展及硬件能力有关。
 
 ## 发布产物复核

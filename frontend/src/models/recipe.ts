@@ -166,10 +166,10 @@ export const templates = [
   { id: 'grade', name: '回答评分', desc: '生成科普问答，按自定义等级评估内容质量。', tag: '本地模型' },
   { id: 'sample', name: '分层抽样', desc: '生成带日期、类型和唯一编号的模拟工单。', tag: '离线可运行' },
 ]
-export function providerDefaults(name = 'studio'): Config {
+export function providerDefaults(name = 'local'): Config {
   return { name, provider_type: 'openai', is_local: true, endpoint: '' }
 }
-export function modelDefaults(provider = 'studio', alias = 'generator'): Config {
+export function modelDefaults(provider = 'local', alias = 'generator'): Config {
   return {
     alias,
     provider,
@@ -238,7 +238,7 @@ export function templatePayload(id = 'blank'): RecipePayload {
 export function seedPayload(params: Record<string, string>): RecipePayload {
   const payload = templatePayload()
   const hf = params.seed === 'hf'
-  const source = { seed_type: hf ? 'hf' : 'local', path: hf ? '' : seedPath(params.dataset) }
+  const source = { seed_type: hf ? 'hf' : 'local', path: hf ? params.seed_path || '' : seedPath(params.dataset) }
   payload.recipe.seed_config = { source, sampling_strategy: 'ordered' }
   payload.ui.seed_source_type = source.seed_type
   if (hf) {
@@ -259,7 +259,7 @@ export function seedPath(path: string) {
 }
 
 // Support Studio's payload, a saved record, and a bare Data Designer config.
-// Validation of recipe-specific fields is left to the versioned Python API.
+// The target workspace validates fields specific to the execution engine.
 export function normalizePayload(raw: unknown): RecipePayload {
   if (!isMap(raw)) throw new Error('配方需要一个 JSON 对象。')
   const value = raw.payload ?? raw
@@ -340,15 +340,23 @@ export function networkNotice(recipe: Recipe) {
   for (const provider of recipe.model_providers)
     if (provider.is_local !== true)
       notices.push(
-        '发送生成请求至 ' + provider.endpoint + (provider.api_key_env ? '（' + provider.api_key_env + '）' : '')
+        '发送生成请求至 ' +
+          provider.endpoint +
+          (provider.bq_provider_id
+            ? '（使用本机保存的连接与凭据）'
+            : provider.api_key_env
+              ? '（' + provider.api_key_env + '）'
+              : '')
       )
   for (const mcp of recipe.mcp_providers)
     notices.push(
       mcp.provider_type === 'stdio'
         ? '启动本机 MCP 进程 ' + [mcp.command, ...(Array.isArray(mcp.args) ? mcp.args : [])].join(' ')
-        : '连接 MCP 服务 ' + mcp.endpoint
+        : '连接 MCP 服务 ' + mcp.endpoint + (mcp.api_key_env ? '（' + mcp.api_key_env + '）' : '')
     )
-  for (const col of recipe.columns) if (col.validator_type === 'remote') notices.push('使用远程校验器 ' + col.name)
+  for (const col of recipe.columns)
+    if (col.validator_type === 'remote')
+      notices.push('使用远程校验器 ' + col.name + ' · ' + (col.validator_params?.endpoint_url || ''))
   return notices.join('\n')
 }
 

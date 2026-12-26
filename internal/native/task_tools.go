@@ -9,7 +9,7 @@ import (
 )
 
 func taskToolRequest(t M) M {
-	return M{"enabled_tools": t["tools"], "mcp_enabled": len(list(t["mcpServerIds"])) > 0, "mcp_server_ids": t["mcpServerIds"], "max_tool_calls_per_message": t["maxToolCalls"], "rag_scope": M{"kb_id": t["knowledgeId"]}}
+	return M{"thread_id": t["threadId"], "project_id": t["projectId"], "enabled_tools": t["tools"], "mcp_enabled": len(list(t["mcpServerIds"])) > 0, "mcp_server_ids": t["mcpServerIds"], "max_tool_calls_per_message": t["maxToolCalls"], "rag_scope": M{"kb_id": t["knowledgeId"]}}
 }
 func usesAgent(t M) bool {
 	if t["nativeTools"] == true || str(t, "knowledgeId") != "" {

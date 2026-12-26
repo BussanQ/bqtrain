@@ -85,6 +85,7 @@ const slots = video
       ['images', '参考图'],
       ['control', '控制图'],
     ] as const)
+const allowedSlots = computed(() => slots.filter(([k]) => !v.online || (video ? k === 'first' : k !== 'control')))
 function choose(name: typeof slot.value) {
   const el = chooser.value
   if (!el) return
@@ -120,8 +121,11 @@ async function addSource(e: Event) {
 }
 async function browse() {
   try {
-    const path = await pick('directory', '选择模型目录')
-    if (path) v.model = path
+    const path = v.native ? await pick('file', '选择模型权重') : await pick('directory', '选择模型目录')
+    if (path) {
+      v.model = path
+      v.file = ''
+    }
   } catch (e) {
     alertError(e)
   }
@@ -134,6 +138,7 @@ function addLora() {
 }
 async function useAsset(record: MediaRecord) {
   try {
+    if (video && v.online) throw new Error('在线视频只支持首帧，请先在视频工具中导出单帧。')
     const media = await blob(assetPath(kind, record.id))
     if (media.size > 96 * 1024 * 1024) throw new Error('输入素材超过 96 MB。')
     if (video) v.references.continuation = await dataURL(media)
@@ -172,10 +177,10 @@ function cancelAvailable() {
           <button type="button" class="icon" title="刷新状态" @click="refresh"><RefreshCw :size="14" /></button>
         </div>
         <select
-          v-if="!video && v.providers.length"
+          v-if="(!video || v.native) && v.providers.length"
           v-model="v.providerId"
           aria-label="服务来源"
-          @change="v.model = ''"
+          @change="v.switchProvider"
         >
           <option value="">本地推理</option>
           <option v-for="p in v.providers" :key="p.id" :value="p.id">{{ p.display_name }}</option>
@@ -189,7 +194,13 @@ function cancelAvailable() {
             :placeholder="v.provider ? '模型 ID' : '选择模型或输入仓库 ID'"
             autocomplete="off"
           />
-          <button v-if="!v.provider" type="button" class="icon secondary" title="本地模型目录" @click="browse">
+          <button
+            v-if="!v.provider"
+            type="button"
+            class="icon secondary"
+            :title="v.native ? '本地权重文件' : '本地模型目录'"
+            @click="browse"
+          >
             <Folder :size="15" />
           </button>
         </div>
@@ -232,7 +243,7 @@ function cancelAvailable() {
                 <option value="low_vram">低显存</option>
               </select>
             </label>
-            <label v-if="!video" class="field">
+            <label v-if="!video && !v.native" class="field">
               推理引擎
               <select v-model="v.engine">
                 <option value="auto">自动选择</option>
@@ -246,7 +257,7 @@ function cancelAvailable() {
                 v-model="v.extraLoad"
                 rows="2"
                 spellcheck="false"
-                placeholder='{"speed_mode":"eager"}'
+                :placeholder="v.native ? '{}' : '{&quot;speed_mode&quot;:&quot;eager&quot;}'"
               ></textarea>
               <small>{{ v.advanced.load.join('、') }}</small>
             </label>
@@ -259,14 +270,25 @@ function cancelAvailable() {
           </button>
           <button type="button" class="secondary" :disabled="!v.model" @click="v.load">
             <Power :size="15" />
-            {{ v.canGenerate ? '重新加载' : '加载模型' }}
+            {{ v.native ? (v.canGenerate ? '更新设置' : '选用模型') : v.canGenerate ? '重新加载' : '加载模型' }}
           </button>
-          <button v-if="v.status.loaded" type="button" class="icon" title="卸载模型" @click="v.unload">
+          <button
+            v-if="v.status.loaded"
+            type="button"
+            class="icon"
+            :title="v.native ? '取消选用' : '卸载模型'"
+            @click="v.unload"
+          >
             <PowerOff :size="15" />
           </button>
         </div>
         <small v-if="v.provider">
-          提示词与参考图将发往 {{ v.provider.display_name }}。请选择支持图片生成的连接。
+          提示词与参考图将发往 {{ v.provider.display_name }}。请选择支持{{ label }}生成的连接。
+          <span v-if="v.native && video">只支持首帧参考，停止本机任务后提供商仍可能继续生成。</span>
+          <span v-else-if="v.native">提供商需要返回 b64_json 格式的图片。</span>
+        </small>
+        <small v-else-if="v.native && !v.status.loaded">
+          选择本机权重、仓库或提供商。下载前会显示大小，使用 sd-cli 时按任务启动。
         </small>
         <small v-else-if="!v.status.loaded">缺少的模型文件会在加载时下载。可先检查依赖和大小。</small>
         <div v-else class="loaded">
@@ -294,7 +316,7 @@ function cancelAvailable() {
             "
           ></textarea>
         </label>
-        <label class="field">
+        <label v-if="!v.online" class="field">
           负面提示词
           <textarea v-model="v.negative" rows="2" placeholder="希望避免的内容（可选）"></textarea>
         </label>
@@ -303,7 +325,13 @@ function cancelAvailable() {
           <input ref="chooser" type="file" hidden @change="addSource" />
           <div class="stack">
             <div class="button-row">
-              <button v-for="opt in slots" :key="opt[0]" type="button" class="secondary" @click="choose(opt[0])">
+              <button
+                v-for="opt in allowedSlots"
+                :key="opt[0]"
+                type="button"
+                class="secondary"
+                @click="choose(opt[0])"
+              >
                 <Plus :size="13" />
                 {{ opt[1] }}
               </button>
@@ -321,7 +349,7 @@ function cancelAvailable() {
                 <X :size="13" />
               </button>
             </div>
-            <template v-if="!video">
+            <template v-if="!video && !v.online">
               <label v-if="v.references.first" class="field">
                 工作流
                 <select v-model="v.workflow">
@@ -330,6 +358,10 @@ function cancelAvailable() {
                   <option value="reference">参考</option>
                   <option value="outpaint">扩图</option>
                 </select>
+                <small v-if="v.native && v.workflow === 'outpaint'">
+                  宽高请设为大于原图的目标画布，自动保留居中的原图。
+                </small>
+                <small v-if="v.native && v.workflow === 'reference'">参考模式需要支持参考图的模型。</small>
               </label>
               <label v-if="v.references.first && !v.workflow" class="field">
                 重绘强度 {{ v.strength }}
@@ -338,7 +370,12 @@ function cancelAvailable() {
               <template v-if="v.references.control">
                 <label class="field">
                   ControlNet
-                  <input v-model="v.controlId" list="controlnets" required placeholder="控制模型 ID" />
+                  <input
+                    v-model="v.controlId"
+                    list="controlnets"
+                    required
+                    :placeholder="v.native ? '控制模型文件路径' : '控制模型 ID'"
+                  />
                 </label>
                 <datalist id="controlnets">
                   <option v-for="n in v.controlnets" :key="n.id" :value="n.id">{{ n.display_name }}</option>
@@ -361,14 +398,14 @@ function cancelAvailable() {
             <small>支持的素材类型与数量取决于当前模型。</small>
           </div>
         </details>
-        <details :open="v.loras.length > 0">
+        <details v-if="!v.online" :open="v.loras.length > 0">
           <summary>LoRA 适配器{{ v.loras.length ? ' · ' + v.loras.length : '' }}</summary>
           <div class="stack">
             <div class="row">
               <input
                 v-model="adapter"
                 :list="'adapters-' + kind"
-                placeholder="选择或输入 LoRA ID"
+                :placeholder="v.native ? '选择或输入 LoRA 文件路径' : '选择或输入 LoRA ID'"
                 @keydown.enter.prevent="addLora"
               />
               <button type="button" class="icon secondary" title="添加 LoRA" @click="addLora">
@@ -395,7 +432,7 @@ function cancelAvailable() {
               v-model.number="v.width"
               type="number"
               :min="video ? 32 : 256"
-              :step="video ? v.status.defaults?.resolution_multiple || 1 : 16"
+              :step="v.online ? 1 : video ? v.status.defaults?.resolution_multiple || 1 : 16"
               :max="video ? 2048 : 6272"
               placeholder="自动"
             />
@@ -406,7 +443,7 @@ function cancelAvailable() {
               v-model.number="v.height"
               type="number"
               :min="video ? 32 : 256"
-              :step="video ? v.status.defaults?.resolution_multiple || 1 : 16"
+              :step="v.online ? 1 : video ? v.status.defaults?.resolution_multiple || 1 : 16"
               :max="video ? 2048 : 6272"
               placeholder="自动"
             />
@@ -414,7 +451,7 @@ function cancelAvailable() {
         </div>
         <div class="button-row sizes">
           <button
-            v-for="size in v.status.defaults?.resolution_presets?.length
+            v-for="size in !v.online && v.status.defaults?.resolution_presets?.length
               ? v.status.defaults.resolution_presets
               : sizes"
             :key="size.join('x')"
@@ -431,7 +468,11 @@ function cancelAvailable() {
           </button>
         </div>
         <div class="columns">
-          <template v-if="video">
+          <label v-if="video && v.online" class="field">
+            时长（秒）
+            <input v-model.number="v.seconds" type="number" min="1" max="120" placeholder="自动" />
+          </label>
+          <template v-else-if="video">
             <label class="field">
               总帧数
               <input v-model.number="v.frames" type="number" min="1" max="1024" placeholder="自动" />
@@ -441,11 +482,11 @@ function cancelAvailable() {
               <input v-model.number="v.fps" type="number" min="1" max="120" placeholder="自动" />
             </label>
           </template>
-          <label class="field">
+          <label v-if="!v.online" class="field">
             采样步数
             <input v-model.number="v.steps" type="number" min="1" max="100" placeholder="自动" />
           </label>
-          <label class="field">
+          <label v-if="!v.online" class="field">
             引导强度 CFG
             <input v-model.number="v.guidance" type="number" min="0" max="20" step=".01" placeholder="自动" />
           </label>
@@ -453,17 +494,17 @@ function cancelAvailable() {
             批次数量
             <input v-model.number="v.batch" type="number" min="1" max="32" required />
           </label>
-          <label class="field">
+          <label v-if="!v.online" class="field">
             种子（-1 随机）
             <input v-model.number="v.seed" type="number" min="-1" max="9007199254740991" step="1" />
           </label>
         </div>
-        <details>
+        <details v-if="!v.online">
           <summary>高级生成参数</summary>
           <div class="stack">
-            <label class="row">
+            <label v-if="!v.native || !video" class="row">
               <input v-model="v.preview" type="checkbox" />
-              实时预览
+              {{ v.native ? '预览批量任务中的已完成图片' : '实时预览' }}
             </label>
             <template v-if="!video">
               <label class="field">
@@ -510,7 +551,7 @@ function cancelAvailable() {
             生成{{ label }}
           </button>
           <button
-            v-if="!video && !v.providerId"
+            v-if="v.native || (!video && !v.providerId)"
             type="button"
             class="secondary"
             :disabled="!v.prompt.trim() || !v.canGenerate"
@@ -565,9 +606,18 @@ function cancelAvailable() {
             {{
               v.canGenerate
                 ? '填写提示词并开始生成，结果将在这里显示。'
-                : '选择一个推荐模型或填写本地路径，加载后即可生成' + label + '。'
+                : v.native
+                  ? '选用本机权重或配置支持' + label + '生成的模型提供商。'
+                  : '选择一个推荐模型或填写本地路径，加载后即可生成' + label + '。'
             }}
           </p>
+          <button
+            v-if="v.native && !v.canGenerate"
+            class="secondary"
+            @click="navigate('settings', { tab: 'providers' })"
+          >
+            配置模型提供商
+          </button>
           <button v-if="!v.canGenerate" class="secondary" @click="navigate('models')">
             <Box :size="15" />
             浏览模型
@@ -583,7 +633,7 @@ function cancelAvailable() {
           <span class="truncate" :title="job.prompt">{{ job.prompt || job.video_id }}</span>
           <small class="muted" :title="job.error">{{ phaseLabels[job.status] || job.status }}</small>
           <button
-            v-if="!video && i && job.status === 'queued'"
+            v-if="(!video || v.native) && i && job.status === 'queued'"
             class="icon"
             title="移至队首"
             @click="v.queueAction(job, 0)"

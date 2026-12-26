@@ -97,7 +97,7 @@ func (a *App) beforeClose(ctx context.Context) bool {
 		message = shutdownWarning(ctx, c)
 	}
 	if l != nil && l.native.Busy() {
-		message += " 退出会中断当前本地推理、加载、下载或定时任务。"
+		message += " 退出会中断正在进行的本机任务，包括推理、媒体处理、配方生成、下载或定时任务。"
 	}
 	if message != "" {
 		ok, _ := a.Confirm(message, "退出 BQTrain？")

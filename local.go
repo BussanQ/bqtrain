@@ -46,7 +46,12 @@ func (a *App) startLocal(ctx context.Context, root string, cfg studio.Config) (*
 	n.OwnerActive = func() bool {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		return a.local == l && a.state.Phase == "running" && !l.stopping && ((!l.loginRequired && a.client == nil) || a.state.ManagedLogin && !a.state.StudioLogin)
+		// Starting, authenticating or stopping an optional Studio process
+		// does not revoke the original local desktop owner. An authenticated
+		// member never acquires owner access through this path.
+		desktop := !l.loginRequired && (a.client == nil || a.state.StudioLogin || a.state.ManagedLogin)
+		managed := a.state.ManagedLogin && !a.state.StudioLogin && !l.stopping
+		return a.local == l && a.state.Phase == "running" && (desktop || managed)
 	}
 	// Save only this field. Runtime connection drafts, credentials and active
 	// processes must survive a path change without a gateway restart.
@@ -112,7 +117,7 @@ func (l *localSession) route(w http.ResponseWriter, r *http.Request) *studio.Cli
 	c, p, phase, managed, needsLogin := a.client, a.proc, a.state.Phase, a.state.ManagedLogin, l.loginRequired
 	pendingLogin := a.state.StudioLogin
 	if l.stopping {
-		if c != nil && !managed {
+		if c != nil && !managed && !pendingLogin {
 			needsLogin = true
 		}
 		c = nil

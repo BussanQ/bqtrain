@@ -14,7 +14,8 @@
 | ModelLauncher、chat/models | settings/openai-auto-switch/overrides、validate、estimate-memory、load、load-progress、status、models、loaded-models、unload | load_request_id、cancel_load_request_id、expected_resident、alongside、量化、上下文、KV、批量、GPU、模板与附加参数见 launch.ts |
 | useChat、generation、events | chat/threads、messages、settings、inference/chat-runs、events?after、cancel、chat/completions | 可重放的 seq/chunk/payload 与终态 run，实时 OpenAI delta、usage、[DONE]，消息 parentId、附件和 metadata |
 | Monitor | system、system/live、system/hardware | CPU、统一内存、进程 PID/RSS、磁盘与吞吐 |
-| Train、Export、Data、Studio | 既有网关和 Studio 身份验证、REST、SSE、上传 | 保留 Python 训练、合并、转换、导出和数据集，远程始终使用原连接 |
+| Train、Export、Studio | 既有网关和 Studio 身份验证、REST、SSE、上传 | 保留 Python 训练、合并、转换和导出，远程始终使用原连接 |
+| 项目、多媒体、资源库、数据集、数据配方 | 本机属主请求由 Go 处理 | 兼容模式不改变这五个页面的数据来源，见[调查记录](investigation.md) |
 
 核对依据包括当前 Vue 源码、internal/gateway、scripts/smoke_gguf.py 及本机 Studio 的 storage/studio_db.py、storage/credential_secrets.py、utils/paths/storage_roots.py、routes/settings.py、hub 和推理路由。此表记录基线，不代表所有项目均已实测。
 
@@ -110,7 +111,7 @@ go test -race -count=1 -v . ./internal/native ./internal/studio ./internal/gatew
 
 ### 未证明的相同行为
 
-当前证据覆盖上述桌面主流程，无法保证所有旧版场景完全一致。完整工具代理、特殊媒体推理、管理 API 与部分复杂模型依赖 Studio。原生附加参数使用允许列表，缺少一部分 Studio 支持的参数。多 GPU、真实大模型、特殊量化与多模态组合、Windows 和 Linux 包未实机验证。混用两个推理后端时各自持有进程与内存，跨后端切换和极端资源压力尚未完整验证。升级保留原文件，未提供自动清理旧版本的入口。
+当前证据覆盖上述桌面主流程，无法保证所有旧版场景完全一致。部分工具、管理 API 与特殊模型引擎依赖 Studio。本机多媒体由 Go 对接独立引擎或兼容端点，支持范围见[多媒体说明](chat.md)。原生附加参数使用允许列表，缺少一部分 Studio 支持的参数。多 GPU、真实大模型、特殊量化与多模态组合、Windows 和 Linux 包未实机验证。混用两个推理后端时各自持有进程与内存，跨后端切换和极端资源压力尚未完整验证。升级保留原文件，未提供自动清理旧版本的入口。
 
 ### 9a04186 之后的本机服务与定时任务
 

@@ -1,12 +1,23 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
 import { AudioLines, Image, Video, Box, WandSparkles } from 'lucide-vue-next'
-import { navigate, route } from '../api'
+import { api, navigate, nativeOwner, route } from '../api'
 import { type Medium } from './media'
 import VisualStudio from './VisualStudio.vue'
 import AudioStudio from './AudioStudio.vue'
 import Restyle from './Restyle.vue'
 
+const tools = ref<Record<string, boolean>>({})
+const problem = ref('')
+async function inspect() {
+  if (!nativeOwner()) return
+  try {
+    tools.value = await api('/api/inference/media/engines')
+    problem.value = ''
+  } catch (e) {
+    problem.value = e instanceof Error ? e.message : String(e)
+  }
+}
 const kind = ref<Medium | 'restyle'>('image')
 const tabs = [
   { id: 'image', name: '图片', icon: Image },
@@ -33,6 +44,33 @@ watch(
         模型库
       </button>
     </div>
+    <details
+      v-if="nativeOwner()"
+      class="tools panel"
+      @toggle="($event.target as HTMLDetailsElement).open && inspect()"
+    >
+      <summary>本机引擎与连接</summary>
+      <div class="row">
+        <span v-for="(ok, tool) in tools" :key="tool" class="badge">
+          {{ tool }} · {{ ok ? '已找到' : '未找到' }}
+        </span>
+        <button @click="inspect">重新检查</button>
+      </div>
+      <p class="danger" v-if="problem">{{ problem }}</p>
+      <p>
+        图像和视频使用 stable-diffusion.cpp 的 sd-cli，转写使用 whisper.cpp 的 whisper-cli。
+        视频处理和通用音频解码需要 ffmpeg、ffprobe。macOS 可直接使用系统语音。
+      </p>
+      <p>
+        将所需程序放入系统 PATH、Homebrew 的 bin 目录或启动时用 BQTRAIN_MEDIA_BIN 指向的目录。
+        本机模型按任务启动，处理完成后释放内存。
+      </p>
+      <p>
+        可连接支持图片、视频、语音或转写的 OpenAI 兼容服务。 独立 audio.cpp 和风格迁移用的 sd-server
+        请添加自定义连接，地址用 http://127.0.0.1:端口/v1。
+      </p>
+      <button class="secondary" @click="navigate('settings', { tab: 'providers' })">配置模型提供商</button>
+    </details>
     <nav class="tabs" aria-label="媒体类型">
       <button
         v-for="t in tabs"
@@ -55,6 +93,26 @@ watch(
 <style scoped>
 .media {
   max-width: 1540px;
+}
+.tools {
+  font-size: 13px;
+  line-height: 1.6;
+  padding: 12px 16px;
+  margin-bottom: 12px;
+}
+.tools p,
+.tools .row,
+.tools .secondary {
+  margin-top: 10px;
+}
+.tools p {
+  color: var(--muted);
+}
+.tools .row {
+  flex-wrap: wrap;
+}
+.tools summary {
+  cursor: pointer;
 }
 .tabs {
   display: flex;

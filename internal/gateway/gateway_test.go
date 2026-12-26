@@ -146,3 +146,39 @@ func TestGatewayBoundaries(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayDownload(t *testing.T) {
+	const value = "测试文件\n"
+	remote := fixture(t, func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if r.Method != "POST" || r.URL.RequestURI() != "/api/download?entry=4" || r.Header.Get("Content-Type") != "application/json" || string(body) != "{}" {
+			t.Error("missing request metadata")
+		}
+		io.WriteString(w, value)
+	})
+	local, err := OpenLocal(func(w http.ResponseWriter, r *http.Request) *studio.Client {
+		if r.Method != "GET" || r.URL.RequestURI() != "/api/download?entry=4" {
+			t.Error("wrong local route")
+		}
+		io.WriteString(w, value)
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer local.Close()
+	for gate, body := range map[*Gateway]string{local: "", remote: "{}"} {
+		res, e := gate.Download(t.Context(), "/api/download?entry=4", body)
+		if e != nil {
+			t.Fatal(e)
+		}
+		b, e := io.ReadAll(res.Body)
+		res.Body.Close()
+		if e != nil || string(b) != value || res.StatusCode != 200 {
+			t.Fatalf("download %d %q %v", res.StatusCode, b, e)
+		}
+		if _, err := gate.Download(t.Context(), "https://outside.invalid/data", ""); err == nil {
+			t.Fatal("accepted external download URL")
+		}
+	}
+}

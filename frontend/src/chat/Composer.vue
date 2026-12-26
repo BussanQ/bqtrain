@@ -25,7 +25,8 @@ import {
   LoaderCircle,
   MessagesSquare,
 } from 'lucide-vue-next'
-import { navigate, notify } from '../api'
+import { nativeOwner, navigate, notify } from '../api'
+import ProjectContext from './ProjectContext.vue'
 import { attachmentDescription, attachmentURL } from './attachments'
 import { useRecorder } from './recorder'
 import { useDictation } from './dictation'
@@ -35,6 +36,7 @@ const { chat } = defineProps<{ chat: Chat }>()
 const field = ref<HTMLTextAreaElement>()
 const files = ref<HTMLInputElement>()
 const open = ref(false)
+const projectContext = ref(false)
 const sceneCount = ref(1)
 const multiple = computed(
   () => chat.cast && chat.cast.members.length > 1 && chat.cast.scene.settings?.replyOrder !== 'manual'
@@ -121,6 +123,11 @@ function maybeClose(e: FocusEvent) {
 
 <template>
   <div class="composer">
+    <ProjectContext
+      v-if="projectContext && nativeOwner() && chat.projectId"
+      :chat="chat"
+      @close="projectContext = false"
+    />
     <div
       v-if="chat.cast?.speaker && !chat.cast.speaker.assistant && !chat.compare && !chat.editing && !chat.research"
       class="autoplay"
@@ -222,6 +229,7 @@ function maybeClose(e: FocusEvent) {
       />
       <div
         v-if="
+          chat.projectGrant ||
           chat.settings.ragEnabled ||
           (chat.settings.mcpEnabledForChat && chat.settings.toolsEnabled) ||
           chat.research ||
@@ -229,13 +237,23 @@ function maybeClose(e: FocusEvent) {
         "
         class="modes"
       >
+        <button
+          v-if="chat.projectGrant"
+          :disabled="chat.busy"
+          title="移除本轮项目资料"
+          @click="chat.clearProjectGrant"
+        >
+          <BookOpen :size="13" />
+          本轮资料 · {{ chat.projectGrant.label }} · 工具暂停
+          <X :size="12" />
+        </button>
         <button v-if="chat.settings.ragEnabled" @click="chat.settings.ragEnabled = false">
           <Database :size="13" />
           {{ scopeName }}
           <X :size="12" />
         </button>
         <button
-          v-if="chat.settings.mcpEnabledForChat && chat.settings.toolsEnabled"
+          v-if="!chat.projectGrant && chat.settings.mcpEnabledForChat && chat.settings.toolsEnabled"
           @click="chat.settings.mcpEnabledForChat = false"
         >
           MCP · {{ chat.settings.mcpChatServerIds.length }}
@@ -268,6 +286,10 @@ function maybeClose(e: FocusEvent) {
             <button @click="chooseFiles">
               <Paperclip :size="16" />
               添加图片和文件
+            </button>
+            <button v-if="nativeOwner() && chat.projectId" :disabled="!chat.idle" @click="projectContext = true">
+              <BookOpen :size="16" />
+              本轮项目资料
             </button>
             <button @click="chat.show('settings', 'tools')">
               <Library :size="16" />

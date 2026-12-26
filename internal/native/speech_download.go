@@ -12,7 +12,7 @@ import (
 )
 
 // Dictation has a separate start/cancel API. Only its file transfer belongs
-// here. Transcription and engine availability still belong to Studio.
+// here. The media module handles local transcription and engine detection.
 const sttRoute = "inference/audio/stt/download"
 
 func (s *Service) speechTransfer(r *http.Request, p string, m M) (M, error) {

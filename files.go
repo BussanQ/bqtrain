@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -25,6 +24,17 @@ func (a *App) Pick(kind, title string) (string, error) {
 	switch kind {
 	case "file":
 		return wails.OpenFileDialog(a.ctx, opts)
+	case "dataset":
+		// Grant by picker purpose and exact file identity, independent of UI copy.
+		opts.Title = "选择数据集"
+		a.mu.Lock()
+		local := a.local
+		a.mu.Unlock()
+		path, err := wails.OpenFileDialog(a.ctx, opts)
+		if err == nil && path != "" && local != nil && local.native.OwnerActive() {
+			local.native.AllowDatasetFile(path)
+		}
+		return path, err
 	case "directory":
 		return wails.OpenDirectoryDialog(a.ctx, opts)
 	case "save":
@@ -68,29 +78,26 @@ func (a *App) SaveText(name, text string) (bool, error) {
 	return err == nil, err
 }
 func (a *App) Download(path, name, body string) (bool, error) {
-	c, err := a.connected()
-	if err != nil {
-		return false, err
-	}
 	if !studio.ValidPath(path) {
 		return false, errors.New("无效的下载路径")
+	}
+	a.mu.Lock()
+	gate, client, running := a.gate, a.client, a.state.Phase == "running"
+	a.mu.Unlock()
+	if gate == nil || !running {
+		return false, errors.New("工作区未连接")
 	}
 	dest, err := a.saveAs(name)
 	if err != nil || dest == "" {
 		return false, err
 	}
-	method := "GET"
-	if body != "" {
-		method = "POST"
+	a.mu.Lock()
+	changed := a.gate != gate || a.client != client || a.state.Phase != "running"
+	a.mu.Unlock()
+	if changed {
+		return false, errors.New("工作区已切换，请重新下载")
 	}
-	req, err := http.NewRequestWithContext(a.ctx, method, path, strings.NewReader(body))
-	if err != nil {
-		return false, err
-	}
-	if body != "" {
-		req.Header.Set("Content-Type", "application/json")
-	}
-	res, err := c.Do(req)
+	res, err := gate.Download(a.ctx, path, body)
 	if err != nil {
 		return false, err
 	}
@@ -115,22 +122,29 @@ func (a *App) Download(path, name, body string) (bool, error) {
 	return err == nil, err
 }
 
+// Authorize the exact folder chosen for this desktop session. An HTTP request
+// alone must not be able to bind a project to an arbitrary path on the host.
+func (a *App) PickWorkspaceFolder() (string, error) {
+	a.mu.Lock()
+	l := a.local
+	a.mu.Unlock()
+	if l == nil || !l.native.OwnerActive() {
+		return "", errLogin
+	}
+	path, err := wails.OpenDirectoryDialog(a.ctx, wails.OpenDialogOptions{Title: "允许 BQTrain 关联此文件夹中的文件"})
+	if err != nil || path == "" {
+		return "", err
+	}
+	return l.native.GrantFolder(path)
+}
+
 // PickFolderGrant never accepts a renderer-provided path. The native picker
 // must be displayed for each folder linked to this instance.
 func (a *App) PickFolderGrant() (string, error) {
 	a.mu.Lock()
 	p := a.proc
-	local := a.local
 	running := a.state.Phase == "running"
 	a.mu.Unlock()
-	if running && p == nil && local != nil {
-		if _, err := local.ensure(a.ctx); err != nil {
-			return "", err
-		}
-		a.mu.Lock()
-		p = a.proc
-		a.mu.Unlock()
-	}
 	if !running || p == nil {
 		return "", errors.New("仅可关联本地服务上的目录")
 	}

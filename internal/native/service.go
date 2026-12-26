@@ -64,6 +64,10 @@ var pass = errors.New("Studio route")
 var sent = errors.New("stream handled")
 
 type Service struct {
+	workspace                    workspaceState
+	media                        mediaState
+	datasets                     datasetState
+	recipes                      recipeState
 	agent                        agentHub
 	public                       *http.Server
 	idle                         time.Duration
@@ -174,6 +178,12 @@ func New(parent context.Context, root string, cfg studio.Config, log func(string
 	for i := range s.fileLocks {
 		s.fileLocks[i] = make(chan struct{}, 1)
 	}
+	for _, init := range []func() error{s.initWorkspace, s.initDatasets, s.initRecipes, s.initMedia} {
+		if err := init(); err != nil {
+			s.Close()
+			return nil, err
+		}
+	}
 	s.startIdle()
 	return s, nil
 }
@@ -185,6 +195,9 @@ func (s *Service) ModelState() (int, bool) {
 }
 
 func (s *Service) Busy() bool {
+	if s.mediaBusy() || s.datasetsBusy() || s.recipesBusy() {
+		return true
+	}
 	if s.scheduler != nil && s.scheduler.busy.Load() {
 		return true
 	}
@@ -258,8 +271,13 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 		return s.tasksHTTP(w, r, strings.TrimPrefix(p, "scheduled-tasks"), c)
 	}
 	m := M{}
+	workspace := nativeWorkspacePath(p)
+	if workspace && !s.owner() {
+		fail(w, http.StatusForbidden, noAccess)
+		return true
+	}
 	// Preserve the original body when a shared endpoint belongs to Studio.
-	if r.Body != nil && r.Body != http.NoBody && r.Method != "GET" && (strings.HasPrefix(p, "rag/") || strings.HasPrefix(p, "mcp/") || strings.HasPrefix(p, "providers/") || strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") || strings.HasPrefix(p, "hub/") || strings.HasPrefix(p, "chat/") || strings.HasPrefix(p, "settings/") || strings.HasPrefix(p, "llama/") || strings.HasPrefix(p, "picker/") || strings.HasPrefix(p, "models/")) && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") && !strings.HasPrefix(p, "hub/datasets/") {
+	if r.Body != nil && r.Body != http.NoBody && r.Method != "GET" && (workspace || sharedJSONRoute(p)) && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 		b, e := io.ReadAll(io.LimitReader(r.Body, (128<<20)+1))
 		if e != nil || len(b) > 128<<20 {
 			http.Error(w, "请求过大或已中断", 413)
@@ -267,7 +285,7 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 		}
 		r.Body = io.NopCloser(bytes.NewReader(b))
 		if len(b) > 0 && (json.Unmarshal(b, &m) != nil || m == nil) {
-			if strings.HasPrefix(p, "rag/") || strings.HasPrefix(p, "mcp/") || strings.HasPrefix(p, "providers/") || ModelTransfer(p) || strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") {
+			if workspace || strings.HasPrefix(p, "rag/") || strings.HasPrefix(p, "mcp/") || strings.HasPrefix(p, "providers/") || ModelTransfer(p) || strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") {
 				http.Error(w, "无效 JSON 请求", 400)
 				return true
 			}
@@ -277,6 +295,10 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 	v, e := s.route(w, r, p, m, c, pid)
 	switch e {
 	case pass:
+		if workspace {
+			http.NotFound(w, r)
+			return true
+		}
 		return false
 	case sent:
 		return true
@@ -288,14 +310,39 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 	return true
 }
 
+func sharedJSONRoute(p string) bool {
+	for _, prefix := range []string{"rag/", "mcp/", "providers/", "inference/", "/v1/", "hub/", "chat/", "settings/", "llama/", "picker/", "models/"} {
+		if strings.HasPrefix(p, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func projectLibraryRoute(p string) bool {
+	return p == "chat/projects" || strings.HasPrefix(p, "chat/projects/") || p == "library" || strings.HasPrefix(p, "library/")
+}
+
+func nativeWorkspacePath(p string) bool {
+	return projectLibraryRoute(p) || mediaRoute(p) || strings.HasPrefix(p, "hub/datasets/") || strings.HasPrefix(p, "data-recipe/")
+}
+
 func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c *studio.Client, pid int) (any, error) {
+	switch {
+	case projectLibraryRoute(p):
+		return s.workspaceHTTP(w, r, p, m)
+	case mediaRoute(p):
+		return s.mediaHTTP(w, r, p, m)
+	case strings.HasPrefix(p, "hub/datasets/"):
+		return s.datasetHTTP(w, r, p, m)
+	case strings.HasPrefix(p, "data-recipe/"):
+		return s.recipeHTTP(w, r, strings.TrimPrefix(p, "data-recipe/"), m)
+	}
 	switch p {
 	case "settings/default-engine":
 		return s.defaultEngineSettings(r, m)
 	case "settings/native-runtime":
 		return s.runtimeSettings(r, m)
-	case sttRoute, sttRoute + "/cancel", sttRoute + "-status":
-		return s.speechTransfer(r, p, m)
 	case "system", "system/live", "system/hardware":
 		if c != nil && r.Header.Get("X-BQ-Studio") == "1" && p == "system/hardware" {
 			return nil, pass
@@ -312,7 +359,7 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c
 		return M{"status": "ok", "hub_source": source, "hub_proxy": "/api/hub/proxy/native", "native": true, "mirror": s.endpoint() != "https://huggingface.co"}, nil
 	}
 	if strings.HasPrefix(p, "rag/") || strings.HasPrefix(p, "mcp/servers/") || p == "settings/web-search" {
-		if c != nil || r.Header.Get("X-BQ-Studio") != "" {
+		if (c != nil || r.Header.Get("X-BQ-Studio") != "") && !s.workspaceKnowledgeRoute(r, p, m) {
 			return nil, pass
 		}
 		if !s.owner() {
@@ -339,9 +386,6 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c
 	case strings.HasPrefix(p, "providers/"):
 		return s.providers(r, strings.TrimPrefix(p, "providers/"), m, c)
 	case strings.HasPrefix(p, "chat/"):
-		if c != nil && p == "chat/projects" {
-			return nil, pass
-		}
 		return s.history(r, p, m)
 	case strings.HasPrefix(p, "hub/"), strings.HasPrefix(p, "models/"):
 		return s.hub(w, r, p, m, c)

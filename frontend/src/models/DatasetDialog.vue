@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ArrowDownToLine,
   ArrowUpRight,
@@ -12,7 +12,7 @@ import {
   WandSparkles,
   Wrench,
 } from 'lucide-vue-next'
-import { api, confirmAction, copy, navigate, notify } from '../api'
+import { api, confirmAction, copy, nativeOwner, navigate, notify } from '../api'
 import {
   datasetTrainParams,
   errorText,
@@ -50,6 +50,8 @@ const busy = ref('')
 const error = ref('')
 const optionError = ref('')
 const request = ref(false)
+const controller = new AbortController()
+onBeforeUnmount(() => controller.abort())
 const subsets = computed(() => [...new Set(splitOptions.value.map((o) => o.config).filter(Boolean))])
 const splits = computed(() => [
   ...new Set(splitOptions.value.filter((o) => !subset.value || o.config === subset.value).map((o) => o.split)),
@@ -70,7 +72,10 @@ async function read() {
   try {
     const response = await api<{ splits: Split[] }>(
       '/api/hub/datasets/' + (cached ? 'local-options' : 'hub-options'),
-      { dataset_name: id, local_path: cachePath }
+      { dataset_name: id, local_path: cachePath },
+      'POST',
+      undefined,
+      controller.signal
     )
     splitOptions.value = response.splits
     subset.value = subsets.value.includes('default') ? 'default' : subsets.value[0] || ''
@@ -87,14 +92,20 @@ async function preview() {
   error.value = ''
   info.value = undefined
   try {
-    info.value = await api<Format>('/api/hub/datasets/check-format', {
-      dataset_name: id,
-      local_path: cachePath,
-      prefer_local_cache: cached,
-      subset: subset.value || undefined,
-      train_split: split.value || 'train',
-      is_vlm: vision.value,
-    })
+    info.value = await api<Format>(
+      '/api/hub/datasets/check-format',
+      {
+        dataset_name: id,
+        local_path: cachePath,
+        prefer_local_cache: cached,
+        subset: subset.value || undefined,
+        train_split: split.value || 'train',
+        is_vlm: vision.value,
+      },
+      'POST',
+      undefined,
+      controller.signal
+    )
   } catch (e) {
     error.value = errorText(e)
   } finally {
@@ -107,7 +118,11 @@ function train() {
   if (vision.value) params.mode = 'vision'
   navigate('train', params)
 }
-function recipe() {
+async function recipe() {
+  if (hub && nativeOwner() && !info.value?.resolved_path) {
+    await preview()
+    if (controller.signal.aborted || !info.value?.resolved_path) return
+  }
   const params: Record<string, string> = {
     dataset: id,
     subset: subset.value,
@@ -115,6 +130,7 @@ function recipe() {
     seed: hub ? 'hf' : 'local',
     title: name,
   }
+  if (hub && info.value?.resolved_path) params.seed_path = info.value.resolved_path
   if (columns.value.length) params.columns = JSON.stringify(columns.value)
   navigate('recipes', params)
 }
@@ -146,8 +162,8 @@ async function remove() {
   }
 }
 onMounted(async () => {
-  if (hub) await read()
-  if (local && !local.partial) await preview()
+  if (hub && !local?.partial) await read()
+  if (!controller.signal.aborted && local && !local.partial) await preview()
 })
 </script>
 <template>
@@ -239,7 +255,7 @@ onMounted(async () => {
         {{ error }}
       </div>
       <p v-else-if="!info && !busy && !local" class="note">
-        检查格式时，Studio 会读取仓库中的数据，部分数据集可能需要下载文件。
+        检查格式时会读取仓库中的数据，部分数据集可能需要先下载文件。
       </p>
       <p v-if="local?.partial" class="note">该缓存尚未下载完成，预览可能只包含部分样本。</p>
       <p v-if="info?.warning" class="note">{{ info.warning }}</p>

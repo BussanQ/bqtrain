@@ -15,9 +15,10 @@ import {
   Upload,
   WandSparkles,
 } from 'lucide-vue-next'
-import { api, navigate, notify, route } from '../api'
+import { api, nativeOwner, navigate, notify, route } from '../api'
 import {
   datasetTrainParams,
+  datasetTypeLabel,
   errorText,
   size,
   sources,
@@ -229,7 +230,7 @@ onActivated(() => {
         <div class="empty upload">
           <div class="empty-mark"><Upload :size="22" /></div>
           <h3>将数据文件拖到这里</h3>
-          <p>支持 JSON、JSONL、CSV 和 Parquet。上传后可以查看样本和字段，再选择训练格式。</p>
+          <p>支持 {{ datasetTypeLabel(nativeOwner()) }}。上传后可以查看样本和字段，再选择训练格式。</p>
           <button class="primary" @click="choose()">选择文件</button>
         </div>
         <div class="options">
@@ -277,6 +278,7 @@ onActivated(() => {
             <button class="title" :title="row.path" @click="selected = detail(row)">{{ row.label }}</button>
             <div class="meta">
               <span class="pill">{{ sources[row.source] }}</span>
+              <span v-if="row.processed_cache" class="pill">Arrow 缓存</span>
               <span v-if="row.partial" class="pill pending">未完成</span>
               <span v-if="row.rows != null">{{ row.rows.toLocaleString() }} 行</span>
               <span v-if="row.metadata?.columns">{{ row.metadata.columns.length }} 列</span>

@@ -119,16 +119,17 @@ type file struct {
 type manifest struct {
 	SHA      string
 	Siblings []file
+	CardData json.RawMessage
 }
 
-func metadata(ctx context.Context, endpoint, repo, token string) (manifest, error) {
+func (o modelOrigin) hfManifest(ctx context.Context) (manifest, error) {
 	var x manifest
-	if !validRepo(repo) {
+	if !validRepo(o.repo) {
 		return x, errors.New("无效仓库 ID")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
-	res, e := hfGet(ctx, endpoint, "/api/models/"+repo+"?blobs=true", token, 0)
+	res, e := hfGet(ctx, o.endpoint, "/api/"+o.kind()+"/"+o.repo+"?blobs=true", o.token, 0)
 	if e != nil {
 		return x, e
 	}
@@ -151,7 +152,7 @@ func safeFile(path string) bool {
 		return false
 	}
 	for _, n := range strings.Split(path, "/") {
-		if strings.HasSuffix(n, ".") || strings.HasSuffix(n, " ") || strings.HasPrefix(n, ".") && n != ".gitattributes" && n != ".gitignore" && n != ".huggingface.yml" && n != ".modelscope" {
+		if strings.HasSuffix(n, ".") || strings.HasSuffix(n, " ") || strings.HasPrefix(n, ".") && n != ".gitattributes" && n != ".gitignore" && n != ".huggingface.yml" && n != ".huggingface.yaml" && n != ".modelscope" {
 			return false
 		}
 	}
@@ -339,14 +340,32 @@ type download struct {
 
 	repo, q, base, state, problem, path, owner, engram string
 	generation, bytes, total                           int64
+	completed                                          int64
+	fileCount                                          int
 	cancel                                             context.CancelFunc
 	done                                               chan struct{}
 }
 
 func (d *download) working() bool { return d.state == "running" || d.state == "cancelling" }
 
+// A dataset and a model may have exactly the same upstream repository ID.
+// Keep their status, cancellation generations and persisted histories separate.
+func (s *Service) downloadQueue(dataset bool) (map[string]*download, string) {
+	if dataset {
+		return s.datasets.jobs, "bq_dataset_download_history"
+	}
+	return s.jobs, "bq_download_history"
+}
+
+func downloadKey(repo, q string, dataset bool) string {
+	if dataset {
+		repo = strings.ToLower(repo)
+	}
+	return repo + ":" + q
+}
+
 func (d *download) status() M {
-	return M{
+	status := M{
 		"retry_count": d.retries, "mirror_switched": d.switched,
 		"engram_precision": d.engram,
 		"files":            d.files, "hub_source": d.source, "revision": d.revision,
@@ -363,6 +382,14 @@ func (d *download) status() M {
 		"owner":            d.owner,
 		"load_attached":    d.owner == "load" || d.owner == "splash",
 	}
+	if d.owner == "dataset" {
+		status["file_count"] = d.fileCount
+		status["attempt"] = d.retries + 1
+		status["completed_bytes"] = d.completed
+		status["progress"] = datasetProgress(d.bytes, d.total, d.state == "complete")
+		status["cache_measured"] = true
+	}
+	return status
 }
 
 func (s *Service) startDownload(o modelOrigin, repo, q, dir, update, owner, engram, rev string, files []string) (*download, bool, error) {
@@ -370,6 +397,7 @@ func (s *Service) startDownload(o modelOrigin, repo, q, dir, update, owner, engr
 		return nil, false, errors.New("仓库或量化名称无效")
 	}
 	base := s.cache()
+	jobs, history := s.downloadQueue(o.dataset)
 	if dir != "" {
 		info, e := os.Stat(dir)
 		if !filepath.IsAbs(dir) || e != nil || !info.IsDir() {
@@ -394,6 +422,9 @@ func (s *Service) startDownload(o modelOrigin, repo, q, dir, update, owner, engr
 		}
 	}
 	folder := "models--" + strings.ReplaceAll(repo, "/", "--")
+	if o.dataset {
+		folder = datasetFolder(repo)
+	}
 	if update != "" {
 		ok := false
 		for _, d := range s.caches() {
@@ -408,9 +439,10 @@ func (s *Service) startDownload(o modelOrigin, repo, q, dir, update, owner, engr
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if old := s.jobs[repo+":"+q]; old != nil && old.working() {
+	key := downloadKey(repo, q, o.dataset)
+	if old := jobs[key]; old != nil && old.working() {
 		if old.base != base || old.engram != engram || old.source != o.source || old.endpoint != o.endpoint || old.mirror != o.mirror || rev != "" && rev != old.revision || (old.owner == "stt") != (owner == "stt") || !slices.Equal(old.files, files) && owner != "stt" {
-			return nil, false, errors.New("同一模型正以其他来源、版本、文件范围或位置下载")
+			return nil, false, errors.New("同一仓库正以其他来源、版本、文件范围或位置下载")
 		}
 		return old, true, nil
 	}
@@ -427,13 +459,15 @@ func (s *Service) startDownload(o modelOrigin, repo, q, dir, update, owner, engr
 		owner:      owner,
 		engram:     engram,
 	}
-	s.jobs[repo+":"+q] = d
+	jobs[key] = d
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
 		defer cancel()
 		path, e := s.fetch(ctx, d, o, folder)
-		s.invalidate()
+		if !o.dataset {
+			s.invalidate()
+		}
 		// Serialize publication with reads and clearing history, without
 		// holding the general service lock while waiting for SQLite.
 		s.historyMu.Lock()
@@ -449,22 +483,30 @@ func (s *Service) startDownload(o modelOrigin, repo, q, dir, update, owner, engr
 		} else {
 			d.state = "error"
 			d.problem = downloadError(e)
+			if o.dataset {
+				d.problem = strings.ReplaceAll(d.problem, "模型", "数据集")
+			}
 		}
 		record := encode(d.status())
 		close(d.done)
 		s.mu.Unlock()
 		// Persist only public job fields in this owner's workspace. Authentication,
 		// upstream URLs and signed file links never enter the history.
-		if _, err := s.db.Exec(`INSERT INTO bq_download_history(job,generation,details) VALUES(?,?,?)
+		if _, err := s.db.Exec(`INSERT INTO `+history+`(job,generation,details) VALUES(?,?,?)
    ON CONFLICT(job) DO UPDATE SET generation=excluded.generation, details=excluded.details
-   WHERE excluded.generation>=bq_download_history.generation`, d.repo+":"+d.q, d.generation, record); err != nil {
-			s.log("无法保存模型下载记录")
+   WHERE excluded.generation>=`+history+`.generation`, key, d.generation, record); err != nil {
+			s.log("无法保存下载记录")
 		}
 	}()
 	return d, false, nil
 }
 
 func (s *Service) transfer(r *http.Request, p string, m M) (any, error) {
+	dataset := strings.HasPrefix(p, "hub/datasets/")
+	jobs, history := s.downloadQueue(dataset)
+	if dataset {
+		p = "hub/" + strings.TrimPrefix(p, "hub/datasets/")
+	}
 	v := r.URL.Query()
 	repo, q := v.Get("repo_id"), v.Get("gguf_variant")
 	if q == "" {
@@ -482,23 +524,23 @@ func (s *Service) transfer(r *http.Request, p string, m M) (any, error) {
 		}
 		s.historyMu.Lock()
 		defer s.historyMu.Unlock()
-		_, err := s.db.Exec("DELETE FROM bq_download_history")
+		_, err := s.db.Exec("DELETE FROM " + history)
 		return M{"cleared": err == nil}, err
 	}
 	if p == "hub/active-downloads" {
 		s.mu.Lock()
 		out := []M{}
-		for _, d := range s.jobs {
-			if d.working() {
+		for _, d := range jobs {
+			if d.working() && (!dataset || repo == "" || strings.EqualFold(repo, d.repo)) {
 				out = append(out, d.status())
 			}
 		}
 		s.mu.Unlock()
-		response := M{"downloads": out, "native_models": true}
+		response := M{"downloads": out, "native_models": !dataset, "native_datasets": dataset}
 		if v.Get("history") == "true" {
 			s.historyMu.Lock()
 			defer s.historyMu.Unlock()
-			rows, e := s.db.Query("SELECT details FROM bq_download_history ORDER BY generation DESC LIMIT 100")
+			rows, e := s.db.Query("SELECT details FROM " + history + " ORDER BY generation DESC LIMIT 100")
 			if e != nil {
 				return nil, e
 			}
@@ -543,12 +585,17 @@ func (s *Service) transfer(r *http.Request, p string, m M) (any, error) {
 		if e != nil {
 			return nil, e
 		}
-		o, e := s.modelOrigin(r, repo, str(m, "hub_source"))
+		if dataset && (q != "" || str(m, "download_dir") != "" || str(m, "update_cache_path") != "") {
+			return nil, errors.New("数据集只支持下载到当前缓存的完整仓库")
+		}
+		o, e := s.hubOrigin(r, repo, str(m, "hub_source"), dataset)
 		if e != nil {
 			return nil, e
 		}
 		owner := "hub"
-		if q == draftScope {
+		if dataset {
+			owner = "dataset"
+		} else if q == draftScope {
 			family, ok := familyForDraft(repo)
 			if !s.owner() || !ok || !slices.Equal(files, family.draftFiles()) || str(m, "hub_source") == "" {
 				return nil, noAccess
@@ -568,16 +615,16 @@ func (s *Service) transfer(r *http.Request, p string, m M) (any, error) {
 		return out, nil
 	}
 	if p == "hub/transport-status" || p == "hub/checkpoint-update" {
-		return s.preflight(r, repo, q, p == "hub/checkpoint-update")
+		return s.preflight(r, repo, q, p == "hub/checkpoint-update", dataset)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	d := s.jobs[repo+":"+q]
+	d := jobs[downloadKey(repo, q, dataset)]
 	if d == nil {
 		if p == "hub/download/cancel" {
 			return nil, errors.New("未找到下载任务")
 		}
-		return M{"generation": 0, "state": "idle", "downloaded_bytes": 0, "expected_bytes": 0}, nil
+		return M{"generation": 0, "state": "idle", "attempt": 1, "downloaded_bytes": 0, "expected_bytes": 0}, nil
 	}
 	if p == "hub/download/cancel" && r.Method == "POST" {
 		if m["generation"] != float64(d.generation) {
@@ -588,7 +635,12 @@ func (s *Service) transfer(r *http.Request, p string, m M) (any, error) {
 			d.cancel()
 		}
 	}
-	return d.status(), nil
+	result := d.status()
+	if dataset && p == "hub/download-progress" {
+		result["cache_path"] = join(d.base, datasetFolder(d.repo))
+		result["target_present"] = d.bytes > 0 || d.state == "complete"
+	}
+	return result, nil
 }
 
 func (s *Service) fetch(ctx context.Context, d *download, o modelOrigin, folder string) (string, error) {
@@ -616,12 +668,13 @@ func (s *Service) fetch(ctx context.Context, d *download, o modelOrigin, folder 
 		d.files = names
 		s.mu.Unlock()
 	}
-	files, e := x.plan(d.q, d.engram, d.files)
+	files, e := o.plan(x, d.q, d.engram, d.files)
 	if e != nil {
 		return "", e
 	}
 	s.mu.Lock()
 	d.total = planSize(files)
+	d.fileCount = len(files)
 	d.revision = x.SHA
 	s.mu.Unlock()
 	if stat, err := os.Lstat(d.base); err == nil && !stat.IsDir() {
@@ -696,8 +749,10 @@ func (s *Service) fetch(ctx context.Context, d *download, o modelOrigin, folder 
 	if len(required) != 0 {
 		return "", incompleteDraft
 	}
-	if e = validateIndices(root, folder, x.SHA, files, d.staged); e != nil {
-		return "", e
+	if !o.dataset {
+		if e = validateIndices(root, folder, x.SHA, files, d.staged); e != nil {
+			return "", e
+		}
 	}
 	if e = ctx.Err(); e != nil {
 		return "", e
@@ -827,6 +882,11 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 	var counted int64
 	progress := func(n int64) { s.mu.Lock(); d.bytes += n; counted += n; s.mu.Unlock() }
 	defer func() {
+		if result == nil && d.owner == "dataset" {
+			s.mu.Lock()
+			d.completed += meta.Size
+			s.mu.Unlock()
+		}
 		if result != nil && ctx.Err() == nil && retryable(result) {
 			progress(-counted)
 		}
@@ -876,9 +936,9 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 		return errors.New("临时文件过大，请重试")
 	}
 	if off < meta.Size {
-		o := modelOrigin{source: d.source, endpoint: endpoint, token: token, repo: d.repo}
+		o := modelOrigin{source: d.source, endpoint: endpoint, token: token, repo: d.repo, dataset: d.owner == "dataset"}
 		if d.source == "modelscope" {
-			o.repo = msUpstream("models", d.repo)
+			o.repo = msUpstream(o.kind(), d.repo)
 		}
 		transferCtx, stop := context.WithCancel(ctx)
 		defer stop()

@@ -14,7 +14,7 @@ function add(value: string) {
 }
 async function choose() {
   try {
-    const path = await pick('file', '选择数据集')
+    const path = await pick('dataset')
     if (path) add(path)
   } catch (e) {
     alertError(e)

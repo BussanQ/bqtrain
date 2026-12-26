@@ -17,8 +17,9 @@ import {
   RefreshCw,
   RotateCcw,
   Trash2,
+  Upload,
 } from 'lucide-vue-next'
-import { alertError, api, blobURL, confirmAction, copy, download, notify } from '../api'
+import { alertError, api, blobURL, confirmAction, copy, download, nativeOwner, notify } from '../api'
 import type { Project } from './protocol'
 import { assetPath, extension, galleryPath, mediaPath, mediumLabel, type Medium, type MediaRecord } from './media'
 import Dialog from './Dialog.vue'
@@ -41,6 +42,28 @@ const root = computed(() => mediaPath(props.kind) + '/gallery')
 const label = computed(() => mediumLabel[props.kind])
 const icon = computed(() => (props.kind === 'image' ? FileImage : props.kind === 'audio' ? Music2 : FileVideo))
 const selected = computed(() => items.value.findIndex((r) => r.id === focus.value?.id))
+const imported = ref<HTMLInputElement>()
+const importing = ref(false)
+async function importFile() {
+  const input = imported.value
+  const source = input?.files?.[0]
+  if (!source || !input || importing.value) return
+  input.value = ''
+  importing.value = true
+  try {
+    const max = { image: 96, video: 512, audio: 256 }[props.kind]
+    if (source.size > max * 1024 * 1024) throw new Error(label.value + '不能超过 ' + max + ' MiB。')
+    await api(root.value + '/import?name=' + encodeURIComponent(source.name), source)
+    archived.value = false
+    page.value = 0
+    await refresh()
+    notify(label.value + '已导入')
+  } catch (e) {
+    alertError(e)
+  } finally {
+    importing.value = false
+  }
+}
 let sequence = 0
 
 function file(id: string) {
@@ -110,7 +133,14 @@ async function patch(record: MediaRecord, flags: Partial<MediaRecord>) {
   }
 }
 async function remove(record: MediaRecord) {
-  if (!(await confirmAction('将从运行环境中移除该' + label.value + '及其生成记录。', '删除' + label.value + '？')))
+  if (
+    !(await confirmAction(
+      nativeOwner()
+        ? '这会同时删除本机' + label.value + '文件、图库记录和资源库条目。已复制到项目的文件将保留。'
+        : '将从运行环境中移除该' + label.value + '及其生成记录。',
+      '删除' + label.value + '？'
+    ))
+  )
     return
   try {
     await api(galleryPath(props.kind, record.id), undefined, 'DELETE')
@@ -154,7 +184,7 @@ function use(record: MediaRecord, reuse = false) {
 <template>
   <section class="gallery">
     <div class="between head">
-      <h3>生成记录</h3>
+      <h3>{{ nativeOwner() ? label + '记录' : '生成记录' }}</h3>
       <div class="row">
         <button
           :class="{ enabled: !archived }"
@@ -178,6 +208,19 @@ function use(record: MediaRecord, reuse = false) {
         >
           已归档
         </button>
+        <template v-if="nativeOwner()">
+          <input
+            hidden
+            type="file"
+            ref="imported"
+            :accept="kind === 'image' ? 'image/png,image/jpeg,image/gif,image/webp' : kind + '/*'"
+            @change="importFile"
+          />
+          <button :disabled="importing" @click="imported?.click()" :title="'导入本机' + label">
+            <Upload :size="13" />
+            {{ importing ? '导入中' : '导入' }}
+          </button>
+        </template>
         <button class="icon" title="刷新生成记录" :disabled="loading" @click="refresh">
           <RefreshCw :size="14" :class="{ spin: loading }" />
         </button>
@@ -266,7 +309,7 @@ function use(record: MediaRecord, reuse = false) {
         </div>
       </div>
       <template #footer>
-        <button @click="use(focus, true)">
+        <button v-if="focus.workflow !== 'import' && focus.workflow !== 'restyle'" @click="use(focus, true)">
           <RotateCcw :size="15" />
           复用参数
         </button>

@@ -163,6 +163,12 @@ export interface LocalDataset {
   partial_resumable?: boolean
   processed_cache?: boolean
 }
+export function datasetExtensions(native: boolean) {
+  const standard = ['.csv', '.json', '.jsonl', '.parquet']
+  return native ? [...standard, '.tsv', '.txt', '.arrow'] : standard
+}
+export const datasetTypeLabel = (native: boolean) =>
+  native ? 'JSON、JSONL、CSV、TSV、TXT、Parquet 和 Arrow' : 'JSON、JSONL、CSV 和 Parquet'
 export interface DatasetInfo {
   name: string
   id: string
@@ -171,6 +177,7 @@ export interface DatasetInfo {
 }
 export interface Format {
   detected_format: string
+  resolved_path?: string
   total_rows?: number
   requires_manual_mapping: boolean
   is_image?: boolean

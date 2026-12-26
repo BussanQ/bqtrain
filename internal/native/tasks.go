@@ -134,7 +134,7 @@ func taskSchema(db *sql.DB) error {
 const taskStudioContext = `EXISTS(SELECT 1 FROM app_settings WHERE key='learned_memory_enabled' AND value_json='true') OR
  EXISTS(SELECT 1 FROM chat_projects p WHERE p.id IN (scheduled_tasks.project_id,
  (SELECT project_id FROM chat_threads WHERE id=scheduled_tasks.thread_id AND pair_id IS NULL))
- AND coalesce(p.root_path,'')<>'')`
+ AND coalesce(p.root_path,'')<>'' AND NOT (` + managedProjectCondition + `))`
 
 func taskRows(tx *sql.Tx, where string, args ...any) ([]M, error) {
 	sel := `SELECT id,next_run_at nextRunAt,created_at createdAt,updated_at updatedAt, ` + taskStudioContext + ` AS studioContext`

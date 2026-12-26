@@ -1,6 +1,7 @@
 export interface Reference {
   chunkId: string
   documentId?: string
+  downloadable?: boolean
   url?: string
   filename: string
   page?: number

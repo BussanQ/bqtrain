@@ -93,6 +93,8 @@ export interface QueueJob {
   error?: string
 }
 export interface Plan {
+  revision?: string
+  hub_source?: string
   entries: { repo_id: string; bytes: number; files?: string[] }[]
   total_bytes: number
   required_bytes: number
@@ -155,4 +157,10 @@ export function serializeSrt(segments: { start: number; end: number; text: strin
       )
       .join('\n\n') + '\n'
   )
+}
+
+// The Go service resolves saved addresses, then checks each connection again
+// before a task is allowed to use a private temporary file.
+export function mediaLoopback(p: { id: string; native?: boolean; loopback?: boolean }) {
+  return !!p.native && !!p.loopback
 }

@@ -54,6 +54,7 @@ interface Desktop {
   ChangePassword(current: string, next: string): Promise<void>
   Logs(): Promise<string[]>
   PickFolderGrant(): Promise<string>
+  PickWorkspaceFolder(): Promise<string>
   Pick(kind: string, title: string): Promise<string>
   External(url: string): Promise<void>
   OpenStudio(path: string): Promise<void>
@@ -89,6 +90,15 @@ let stateRequest = 0
 export const connected = () => engine.value?.phase === 'running'
 export const studioConnected = () =>
   connected() && !!(engine.value?.config.remote || (engine.value?.pid && !engine.value.studioLogin && !engine.value.studioStopping))
+export const nativeOwner = () =>
+  connected() && !engine.value?.config.remote && !engine.value?.ownerLocked &&
+  (!studioConnected() || !!engine.value?.managedLogin)
+export const workspacePages = new Set(['projects', 'media', 'library', 'data', 'recipes'])
+// Only explicit Studio pages should opt into its inference and model catalog.
+export const nativePages = new Set([
+  ...workspacePages, 'chat', 'models',
+  'monitor', 'settings', 'runtime', 'more', 'tasks', 'knowledge', 'connectors',
+])
 export const route = reactive({ page: 'chat', params: {} as Record<string, string>, key: 0 })
 export function navigate(page: string, params: Record<string, string> = {}) {
   Object.assign(route, { page, params, key: route.key + 1 })
@@ -121,7 +131,7 @@ export function alertError(e: unknown) {
 export async function confirmAction(message: string, title = '请确认') {
   return window.go ? desktop().Confirm(message, title) : window.confirm(message)
 }
-export async function pick(kind: 'file' | 'directory' | 'save', title = '') {
+export async function pick(kind: 'file' | 'dataset' | 'directory' | 'save', title = '') {
   return desktop().Pick(kind, title)
 }
 export async function external(url: string) {
@@ -200,7 +210,7 @@ export async function request(
   const h = new Headers(headers)
   // Routing hint only for a ready, explicitly selected Studio service.
   if (studioConnected() && !engine.value?.config.remote &&
-      !['chat', 'models', 'monitor', 'runtime', 'more', 'tasks', 'settings', 'knowledge', 'connectors'].includes(route.page) &&
+      !nativePages.has(route.page) &&
       !path.startsWith('/api/scheduled-tasks')) {
     h.set('X-BQ-Studio', '1')
   }

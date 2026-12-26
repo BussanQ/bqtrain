@@ -116,13 +116,14 @@ async function verify() {
     }
   }, state)
   try {
-    if (['modelscope', 'snapshot', 'model-studio', 'providers', 'runtime', 'agent', 'splash', 'engines'].includes(process.argv[2]))
+    if (['modelscope', 'snapshot', 'model-studio', 'providers', 'runtime', 'agent', 'splash', 'engines', 'workspace'].includes(process.argv[2]))
       await page.route('**/*', (route) => {
         const url = route.request().url()
         if (url.startsWith(state.base + '/') || url.startsWith('http://localhost:34115/')) return route.continue()
         errors.push('unexpected external request')
         return route.abort()
       })
+    if (process.argv[2] === 'workspace') return await require('./smoke_workspace.cjs')(page, state, requests, errors)
     await page.goto('http://localhost:34115/')
     await page.locator('button.choose').waitFor()
     if (process.argv[2] === 'engines') return await require('./smoke_engines.cjs')(page, state, requests, errors)

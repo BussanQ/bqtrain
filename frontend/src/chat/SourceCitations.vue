@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ArrowDownToLine, FileText } from 'lucide-vue-next'
-import { alertError, api, download, external } from '../api'
+import { alertError, api, download, external, nativeOwner } from '../api'
 import type { Reference } from './retrieval'
 
 defineProps<{ references: Reference[] }>()
@@ -9,7 +9,10 @@ async function save(r: Reference) {
   const path = '/api/rag/documents/' + encodeURIComponent(r.documentId)
   try {
     const value = await api<{ url: string }>(path + '/file-url')
-    if (!value.url.startsWith(path + '/file-signed?token=')) throw new Error('文档下载地址不可用。')
+    const nativeDocument = r.downloadable && nativeOwner() &&
+      /^\/api\/chat\/projects\/[a-z0-9_.:-]+\/documents\/bqd-[a-z0-9_-]+$/i.test(value.url) &&
+      value.url.endsWith('/' + r.documentId)
+    if (!nativeDocument && !value.url.startsWith(path + '/file-signed?token=')) throw new Error('文档下载地址不可用。')
     await download(value.url, r.filename.replace(/[\\/:*?"<>|]/g, '-'))
   } catch (e) {
     alertError(e)
@@ -28,7 +31,7 @@ async function save(r: Reference) {
       </summary>
       <p>{{ r.text }}</p>
       <button v-if="r.url && /^https?:[/][/]/i.test(r.url)" type="button" @click="external(r.url)">{{ r.url }}</button>
-      <button v-if="typeof r.documentId === 'string' && !r.documentId.startsWith('bqd-')" type="button" @click="save(r)">
+      <button v-if="typeof r.documentId === 'string' && (!r.documentId.startsWith('bqd-') || (r.downloadable && nativeOwner()))" type="button" @click="save(r)">
         <ArrowDownToLine :size="14" />
         保存原文档
       </button>

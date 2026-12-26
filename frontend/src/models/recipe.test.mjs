@@ -43,12 +43,28 @@ test('graph persists user geometry and model-provider relationships without over
   const b = recipeGraph(p).find((x) => x.id === 'instruction')
   placeNode(p, b, { x: 18, y: 42 })
   const wire = serializeGraph(p)
-  assert.ok(wire.ui.edges.some((e) => e.from === 'studio' && e.to === 'generator'))
+  assert.ok(wire.ui.edges.some((e) => e.from === 'local' && e.to === 'generator'))
   assert.ok(wire.ui.edges.some((e) => e.from === 'generator' && e.to === 'instruction'))
   assert.ok(wire.ui.edges.some((e) => e.from === 'instruction' && e.to === 'output'))
   assert.equal(wire.ui.nodes.find((n) => n.id === 'note').text, 'A note')
   assert.equal(recipeGraph(wire).find((x) => x.id === b.id).x, 18)
   assert.deepEqual(serializeGraph(wire), wire)
+})
+
+test('older local aliases stay intact and saved connections are disclosed before use', () => {
+  const p = templatePayload('dialog')
+  p.recipe.model_configs[0].provider = 'studio'
+  p.recipe.model_providers[0].name = 'studio'
+  const wire = serializeGraph(normalizePayload(p))
+  assert.ok(wire.ui.edges.some((e) => e.from === 'studio' && e.to === 'generator'))
+  assert.equal(networkNotice(wire.recipe), '')
+  wire.recipe.model_providers[0] = {
+    name: 'remote',
+    endpoint: 'https://example.invalid/v1',
+    bq_provider_id: 'mock-provider',
+    is_local: false,
+  }
+  assert.match(networkNotice(wire.recipe), /example\.invalid\/v1.*本机保存的连接/)
 })
 
 test('cycle in an unfinished draft does not break layout', () => {

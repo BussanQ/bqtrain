@@ -1,9 +1,9 @@
-import { studioConnected, confirmAction, startStudio, api, stream, notify, request as sendRequest } from '../api'
+import { studioConnected, nativeOwner, confirmAction, startStudio, api, stream, notify, request as sendRequest } from '../api'
 import { acceptEvent, appendReport, settleMessage, turnMetrics, type Cursor } from './events'
 import type { ChatMetrics } from './metrics'
 import { searchBody, asContext, retrievalBudget, type Reference } from './retrieval'
 import { isMediaTurn, humanError, isTerminal, newID, completionRequest, requestMessages, researchRequest, textOf } from './protocol'
-import type { ChatSettings, Generation, Message, Model, ResearchRun, Thread } from './protocol'
+import type { ChatSettings, Generation, Message, Model, ProjectGrant, ResearchRun, Thread } from './protocol'
 
 export interface Job {
   id: string
@@ -281,7 +281,8 @@ export async function runTurn(
   s: ChatSettings,
   instructions: string,
   research: boolean,
-  role?: { speakerId: string; speakerName: string }
+  role?: { speakerId: string; speakerName: string },
+  grant?: ProjectGrant
 ) {
   const { thread, model } = lane
   const user = turns.at(-1)
@@ -307,15 +308,19 @@ export async function runTurn(
     }
     // Models that cannot call tools still receive the explicitly selected retrieval scope.
     let settings = s
+    const localProject = !!thread.projectId && nativeOwner() && s.ragEnabled && s.ragSource.type === 'thread'
+    if (localProject && s.codeToolsEnabled && s.toolsEnabled && !studioConnected())
+      throw new Error('项目资料在本机检索。请关闭代码工具后重试。')
     if (
       s.ragEnabled &&
-      (!s.toolsEnabled || model.capabilities?.tools === false || model.provider?.remote_tools_only)
+      (!s.toolsEnabled || model.capabilities?.tools === false || model.provider?.remote_tools_only ||
+        (localProject && studioConnected()))
     ) {
       job.kind = 'retrieving'
       job.phase = '检索文档'
       const query = textOf(user).trim()
       if (!query) throw new Error('检索文档需要文字问题。')
-      const budget = studioConnected() ? undefined : retrievalBudget(
+      const budget = studioConnected() && !localProject ? undefined : retrievalBudget(
         model.context, s.maxTokens, requestMessages(turns, s, model, instructions)
       )
       const response = await sendRequest(
@@ -334,6 +339,12 @@ export async function runTurn(
       job.phase = '准备生成'
     }
     const request = completionRequest(thread, turns, model, settings, job.id, instructions)
+    if (grant) {
+      if (!nativeOwner() || model.provider || request.enable_tools || request.model !== grant.model ||
+        grant.projectId !== thread.projectId || grant.expiresAt <= Date.now())
+        throw new Error('本轮项目授权已失效，请重新确认本机模型和资料。')
+      Object.assign(request, { native_project_context: grant.token })
+    }
     if (!studioConnected() && model.provider && (request.enable_tools || answer.metadata?.bq?.citations))
       Object.assign(request, { provider_version: model.provider.updated_at })
     if (!studioConnected() && answer.metadata?.bq?.citations)
@@ -362,9 +373,10 @@ export async function runTurn(
         })
       } catch (err) {
         // Only a known pre-admission refusal is safe to resubmit. Other errors may follow admission.
-        if (!/legacy streaming path/i.test(humanError(err))) throw err
+        if (grant || !/legacy streaming path/i.test(humanError(err))) throw err
       }
       if (run) return await followGeneration(job, answer, run, model, thread.projectId)
+      if (grant) throw new Error('本机模型未接受本次项目授权。')
     }
     await liveTurn(job, answer, request, model)
   } catch (err) {

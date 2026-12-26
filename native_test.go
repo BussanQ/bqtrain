@@ -95,6 +95,12 @@ func TestNativeCold(t *testing.T) {
 		"chat/settings",
 		"chat/threads",
 		"chat/projects",
+		"library",
+		"hub/datasets/local",
+		"hub/datasets/cached",
+		"hub/datasets/active-downloads",
+		"data-recipe/recipes",
+		"inference/media/catalog",
 		"hub/local",
 		"hub/active-downloads",
 		"hub/cached-gguf",
@@ -226,7 +232,7 @@ func TestNativeLazyStudio(t *testing.T) {
 	call(t, a, "/api/settings/hugging-face-token", "PUT", data{"token": "hf_synthetic_test_only"})
 	base := a.State().Base
 	var wg sync.WaitGroup
-	for _, p := range []string{"train/status", "export/status", "hub/datasets/local"} {
+	for _, p := range []string{"train/status", "export/status", "hub/datasets/local", "train/diffusion/status"} {
 		wg.Go(func() {
 			if err := a.StartStudio(); err != nil {
 				t.Error(err)

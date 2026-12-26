@@ -24,7 +24,20 @@ import {
   Trash2,
   UploadCloud,
 } from 'lucide-vue-next'
-import { api, blob, blobURL, confirmAction, download, engine, navigate, notify, pick, upload } from '../api'
+import {
+  api,
+  blob,
+  blobURL,
+  confirmAction,
+  desktop,
+  download,
+  engine,
+  nativeOwner,
+  navigate,
+  notify,
+  pick,
+  upload,
+} from '../api'
 import { esc, date, bytes, useLoad, useAction, errorText } from './common'
 import Blank from './Blank.vue'
 import Sheet from './Sheet.vue'
@@ -50,6 +63,7 @@ type Group = { name: string; id: string; parentId: string | null }
 const base = '/api/library'
 const items = ref<Item[]>([]),
   folders = ref<Group[]>([]),
+  unavailable = ref<string[]>([]),
   disk = ref<any>()
 const scope = ref('all'),
   dir = ref<string | null>(null),
@@ -58,8 +72,10 @@ const scope = ref('all'),
 const popup = ref(''),
   chosen = ref<Item>(),
   content = ref(''),
+  encoding = ref('utf-8'),
   saved = ref(''),
   media = ref(''),
+  previewLoading = ref(false),
   previewError = ref('')
 const name = ref(''),
   target = ref<string | null>(null),
@@ -74,6 +90,7 @@ const { loading, reload, error } = useLoad(async () => {
   const data = await api(base)
   items.value = data.items || []
   folders.value = data.folders || []
+  unavailable.value = data.unavailable || []
   disk.value = data.disk
   if (dir.value && !folders.value.some((f) => f.id === dir.value)) dir.value = null
 })
@@ -88,6 +105,8 @@ const tabs: Record<string, string> = {
 }
 const source: Record<string, string> = {
   uploaded: '上传文件',
+  upload: '上传文件',
+  dataset: '数据集',
   attachment: '对话附件',
   image: '图片',
   video: '视频',
@@ -96,6 +115,14 @@ const source: Record<string, string> = {
   sandbox: '工作文件',
   training: '训练产物',
   exported: '导出文件',
+}
+const locationNames: Record<string, string> = {
+  uploads: '上传文件',
+  images: '图片',
+  videos: '视频',
+  audio: '音频',
+  fineTunes: '训练产物',
+  exports: '导出模型',
 }
 function kind(item: Item) {
   const type = item.contentType?.split('/')[0]
@@ -144,14 +171,14 @@ const visible = computed(() =>
     )
 )
 function enter(id: string | null) {
+  scope.value = 'all'
   dir.value = id
   filter.value = ''
-  scope.value = 'all'
 }
 function editFolder(f?: Group) {
   folder.value = f
   name.value = f?.name || ''
-  target.value = f?.parentId ?? dir.value
+  target.value = f ? f.parentId : dir.value
   popup.value = 'folder'
 }
 function submitFolder() {
@@ -168,7 +195,13 @@ function submitFolder() {
 }
 async function removeFolder() {
   const f = folder.value
-  if (!f || !(await confirmAction('删除资源文件夹「' + f.name + '」？'))) return
+  if (
+    !f ||
+    !(await confirmAction(
+      '删除资源文件夹「' + f.name + '」？' + (nativeOwner() ? '其中的资源和子文件夹会移到上级目录。' : '')
+    ))
+  )
+    return
   await api(base + '/folders/' + esc(f.id), undefined, 'DELETE')
   popup.value = ''
   await reload()
@@ -214,47 +247,95 @@ function saveItem() {
   })
 }
 async function remove(it: Item) {
-  if (!(await confirmAction('将删除「' + it.name + '」对应的资源及文件。此操作不可撤销。', '删除资源？'))) return
+  const message =
+    nativeOwner() && it.source === 'attachment'
+      ? '将从原对话移除附件「' + it.name + '」。'
+      : '将删除「' + it.name + '」对应的资源及文件。'
+  if (!(await confirmAction(message + '此操作不可撤销。', '删除资源？'))) return
   await api(base + '/items/delete', { id: it.id, fingerprint: it.fingerprint })
   popup.value = ''
   await reload()
 }
 async function toProject() {
   if (!project.value || !chosen.value) return
-  await api(base + '/items/project', { id: chosen.value.id, projectId: project.value })
-  notify('已复制到项目')
+  const p = projects.value.find((entry) => entry.id === project.value)
+  if (
+    nativeOwner() &&
+    p?.workingFolder &&
+    !(await confirmAction('文件将写入项目「' + p.name + '」关联的目录 ' + p.workingFolder + '。继续复制？'))
+  )
+    return
+  const result = await api(base + '/items/project', { id: chosen.value.id, projectId: project.value })
+  notify(result?.already ? '项目中已存在该副本' : '已复制到项目')
   popup.value = ''
+  await reload()
 }
+let previewId = 0
 async function preview(it: Item) {
+  const token = ++previewId
   chosen.value = it
   content.value = ''
   saved.value = ''
   media.value = ''
   previewError.value = ''
+  previewLoading.value = true
   popup.value = 'preview'
   api(base + '/items/opened', { id: it.id }).catch(() => {})
   try {
     if (isText(it) && it.sizeBytes <= 5000000) {
-      const value = await (await blob(it.fileUrl || path(it))).text()
-      if (chosen.value?.id === it.id) content.value = saved.value = value
+      const data = await (await blob(it.fileUrl || path(it))).arrayBuffer()
+      if (token !== previewId) return
+      if (data.byteLength > 5000000) throw new Error('文件较大，请下载后查看。')
+      try {
+        const prefix = new Uint8Array(data, 0, Math.min(data.byteLength, 2))
+        encoding.value =
+          prefix[0] === 0xff && prefix[1] === 0xfe
+            ? 'utf-16le'
+            : prefix[0] === 0xfe && prefix[1] === 0xff
+              ? 'utf-16be'
+              : 'utf-8'
+        const value = new TextDecoder(encoding.value, {
+          fatal: true,
+          ignoreBOM: encoding.value === 'utf-8',
+        }).decode(data)
+        if (value.includes('\0')) throw new Error()
+        content.value = saved.value = value
+      } catch {
+        throw new Error('二进制或无法识别编码的文件，请下载后查看。')
+      }
     } else if (['audio', 'video', 'image'].includes(kind(it)))
       media.value = blobURL(base + '/items/stream?id=' + esc(it.id))
     else previewError.value = '此文件请下载后在本地打开。'
   } catch (e) {
-    previewError.value = errorText(e)
+    if (token === previewId) previewError.value = errorText(e)
+  } finally {
+    if (token === previewId) previewLoading.value = false
   }
 }
 async function closePreview() {
   if (saved.value !== content.value && !(await confirmAction('放弃对文件的未保存修改？'))) return
+  previewId++
   popup.value = ''
   media.value = ''
 }
 function saveContent() {
-  if (!chosen.value) return
-  const file = chosen.value.id.split(':')[1]
+  const item = chosen.value
+  if (!item?.id.startsWith('upload:') || previewLoading.value || previewError.value) return
+  const file = item.id.split(':')[1]
   perform(async () => {
-    await api(base + '/uploads/' + esc(file) + '/text', { text: content.value }, 'PUT')
-    saved.value = content.value
+    const text = saved.value.includes('\r\n') ? content.value.replace(/\r?\n/g, '\r\n') : content.value
+    const result = await api(
+      base + '/uploads/' + esc(file) + '/text',
+      {
+        text,
+        ...(encoding.value !== 'utf-8' ? { encoding: encoding.value } : {}),
+        ...(nativeOwner() ? { fingerprint: item.fingerprint } : {}),
+      },
+      'PUT'
+    )
+    saved.value = content.value = text
+    if (result?.fingerprint) item.fingerprint = result.fingerprint
+    if (result?.sizeBytes != null) item.sizeBytes = result.sizeBytes
     notify('已保存文件')
     await reload()
   })
@@ -265,12 +346,28 @@ async function locations() {
 }
 function moveLocation(place: any, reset = false) {
   perform(async () => {
-    const path = reset ? null : await pick('directory', '选择存储目录')
-    if (!reset && !path) return
-    if (!(await confirmAction('该类型的现有文件也会随迁到' + (path || '默认目录') + '。继续移动？'))) return
-    await api(base + '/locations/move', { key: place.key, path })
+    let params
+    if (nativeOwner() && !reset) {
+      if (
+        !(await confirmAction(
+          '将把现有的' + (locationNames[place.key] || '资源') + '移到所选目录下的专用子目录。继续选择？'
+        ))
+      )
+        return
+      const lease = await desktop().PickWorkspaceFolder()
+      if (!lease) return
+      params = { nativePathLease: lease }
+    } else {
+      const path = reset ? null : await pick('directory', '选择存储目录')
+      if (!reset && !path) return
+      if (!(await confirmAction('该类型的现有文件也会随迁到' + (path || '默认目录') + '。继续移动？'))) return
+      params = { path }
+    }
+    const result = await api(base + '/locations/move', { key: place.key, ...params })
     await locations()
-    notify('位置已更新')
+    await reload()
+    if (result?.leftBehind) notify('新位置已启用。部分原文件仍保留在 ' + result.leftBehind, 'error')
+    else notify('位置已更新')
   })
 }
 watch(scope, () => (dir.value = null), { flush: 'sync' })
@@ -283,7 +380,7 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
         <p>{{ items.length }} 项资源 · 磁盘可用 {{ bytes(disk?.freeBytes) }}</p>
       </div>
       <div class="tools">
-        <button class="icon" @click="locations" title="存储位置"><HardDrive :size="17" /></button>
+        <button class="icon" @click="perform(locations)" title="存储位置"><HardDrive :size="17" /></button>
         <button class="secondary" @click="navigate('knowledge')">
           <BookOpenText :size="15" />
           知识库
@@ -323,6 +420,9 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
       </button>
     </div>
     <div v-if="error" class="failure">{{ error }}</div>
+    <p v-if="unavailable.length" class="failure">
+      暂时无法读取{{ unavailable.map((key) => source[key] || key).join('、') }}。请检查存储位置。
+    </p>
     <div class="grid3 spaced" v-if="subfolders.length">
       <div class="folder between" v-for="f in subfolders" :key="f.id">
         <button class="fill" @click="enter(f.id)">
@@ -368,7 +468,8 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
                   class="icon"
                   :class="{ warning: it.favorite }"
                   title="收藏"
-                  @click="patch(it, { favorite: !it.favorite })"
+                  :disabled="busy"
+                  @click="perform(() => patch(it, { favorite: !it.favorite }))"
                 >
                   <Star :size="15" :fill="it.favorite ? 'currentColor' : 'none'" />
                 </button>
@@ -416,7 +517,7 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
         </label>
       </div>
       <template #footer>
-        <button v-if="folder" class="danger" @click="removeFolder">删除文件夹</button>
+        <button v-if="folder" class="danger" :disabled="busy" @click="perform(removeFolder)">删除文件夹</button>
         <button class="primary" :disabled="busy || !name.trim()" @click="submitFolder">保存</button>
       </template>
     </Sheet>
@@ -438,7 +539,7 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
             <option value="">选择项目</option>
             <option v-for="p in projects" :key="p.id" :value="p.id">{{ p.name }}</option>
           </select>
-          <button class="secondary" :disabled="!project" @click="toProject">
+          <button class="secondary" :disabled="busy || !project" @click="perform(toProject)">
             <Copy :size="14" />
             复制到项目
           </button>
@@ -446,14 +547,29 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
         <div class="tools">
           <button v-if="chosen.threadId" @click="navigate('chat', { thread: chosen.threadId })">转到对话</button>
           <button v-if="chosen.runId" @click="navigate('runs', { run: chosen.runId })">训练记录</button>
-          <button v-if="!engine?.config.remote" @click="api(base + '/items/reveal', { id: chosen.id })">
+          <button v-if="chosen.projectId" @click="navigate('projects', { project: chosen.projectId })">
+            转到项目
+          </button>
+          <button v-if="nativeOwner() && chosen.source === 'dataset'" @click="navigate('data')">管理数据集</button>
+          <button v-if="nativeOwner() && chosen.id.startsWith('model:')" @click="navigate('models')">
+            管理模型
+          </button>
+          <button
+            v-if="!engine?.config.remote && (!nativeOwner() || chosen.source !== 'attachment')"
+            @click="perform(() => api(base + '/items/reveal', { id: chosen!.id }))"
+          >
             <FolderOpen :size="15" />
             在文件管理器中显示
           </button>
         </div>
       </div>
       <template #footer>
-        <button class="danger" @click="remove(chosen)">
+        <button
+          v-if="!nativeOwner() || (!chosen.id.startsWith('model:') && chosen.source !== 'dataset')"
+          class="danger"
+          :disabled="busy"
+          @click="perform(() => remove(chosen!))"
+        >
           <Trash2 :size="15" />
           删除资源
         </button>
@@ -461,10 +577,17 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
         <button class="primary" :disabled="busy || !name.trim()" @click="saveItem">保存</button>
       </template>
     </Sheet>
-    <Sheet v-if="popup === 'preview' && chosen" :title="chosen.name" :width="780" @close="closePreview">
+    <Sheet
+      v-if="popup === 'preview' && chosen"
+      :title="chosen.name"
+      :width="780"
+      :busy="busy"
+      @close="closePreview"
+    >
       <div class="stack">
         <div class="hint">{{ chosen.contentType }} · {{ bytes(chosen.sizeBytes) }}</div>
-        <div v-if="previewError" class="callout">{{ previewError }}</div>
+        <p v-if="previewLoading" class="hint">正在读取文件…</p>
+        <div v-else-if="previewError" class="callout">{{ previewError }}</div>
         <template v-else-if="media">
           <img class="preview" v-if="kind(chosen) === 'image'" :src="media" alt="资源预览" />
           <video v-else-if="kind(chosen) === 'video'" controls :src="media" class="preview" />
@@ -475,7 +598,7 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
           v-model="content"
           class="mono"
           rows="16"
-          :readonly="!chosen.id.startsWith('upload:')"
+          :readonly="busy || !chosen.id.startsWith('upload:')"
         ></textarea>
       </div>
       <template #footer>
@@ -483,24 +606,25 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
           <Download :size="15" />
           下载文件
         </button>
-        <button v-if="content !== saved" class="primary" @click="saveContent">
+        <button v-if="content !== saved" class="primary" :disabled="busy" @click="saveContent">
           <Check :size="15" />
           保存修改
         </button>
       </template>
     </Sheet>
-    <Sheet v-if="popup === 'places'" title="存储位置" :width="720" @close="popup = ''">
+    <Sheet v-if="popup === 'places'" title="存储位置" :width="720" :busy="busy" @close="popup = ''">
       <div class="list">
         <div class="between" v-for="p in places" :key="p.key">
           <div class="fill">
-            <b>{{ p.key }}</b>
+            <b>{{ locationNames[p.key] || p.key }}</b>
             <p class="hint">{{ p.path }}</p>
+            <p class="failure" v-if="p.available === false">请确保原存储卷已连接。</p>
           </div>
           <button
             class="icon"
             title="打开目录"
             v-if="!engine?.config.remote"
-            @click="api(base + '/locations/reveal', { key: p.key })"
+            @click="perform(() => api(base + '/locations/reveal', { key: p.key }))"
           >
             <FolderOpen :size="16" />
           </button>

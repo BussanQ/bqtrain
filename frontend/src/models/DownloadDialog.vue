@@ -56,7 +56,7 @@ async function prepare() {
   partial.value = undefined
   const { repo_id, gguf_variant, update_cache_path, engram_precision, hub_source, revision } = props.input
   const base = isModel.value ? '/api/hub' : '/api/hub/datasets'
-  const native = !!(isModel.value && current.value?.native_models && !engine.value?.config.remote)
+  const native = !!(current.value?.native_models && !engine.value?.config.remote)
   planning.value = native
   const params = query({
     repo_id, gguf_variant, update_cache_path,
@@ -143,7 +143,7 @@ async function start() {
           <option value="xet" :disabled="!current?.xet_available">Xet</option>
         </select>
       </label>
-      <p v-if="isModel && current?.native_models" class="hint">
+      <p v-if="current?.native_models" class="hint">
         {{ current.xet_unavailable_reason }}
       </p>
       <div v-if="isModel" class="field">

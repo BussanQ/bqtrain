@@ -21,21 +21,33 @@ import (
 // select a different provider or carry Hub credentials to ModelScope.
 type modelOrigin struct {
 	source, endpoint, repo, token, mirror string
+	dataset                               bool
+}
+
+func (o modelOrigin) kind() string {
+	if o.dataset {
+		return "datasets"
+	}
+	return "models"
 }
 
 func (s *Service) modelOrigin(r *http.Request, repo, expected string) (modelOrigin, error) {
+	return s.hubOrigin(r, repo, expected, false)
+}
+
+func (s *Service) hubOrigin(r *http.Request, repo, expected string, dataset bool) (modelOrigin, error) {
 	if !validRepo(repo) {
 		return modelOrigin{}, errors.New("无效仓库 ID")
 	}
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	o := modelOrigin{repo: repo, source: s.source()}
+	o := modelOrigin{repo: repo, source: s.source(), dataset: dataset}
 	if expected != "" && expected != o.source {
 		return o, errors.New("模型源已更改，请重新打开仓库或切回原来源")
 	}
 	if o.source == "modelscope" {
-		o.repo = msUpstream("models", repo)
-		o.endpoint = msOrigin + "/models"
+		o.repo = msUpstream(o.kind(), repo)
+		o.endpoint = msOrigin + "/" + o.kind()
 		return o, nil
 	}
 	o.endpoint = s.endpoint()
@@ -64,11 +76,11 @@ func (o modelOrigin) manifest(ctx context.Context) (manifest, error) {
 }
 func (o modelOrigin) listing(ctx context.Context) (manifest, error) {
 	if o.source != "modelscope" {
-		return metadata(ctx, o.endpoint, o.repo, o.token)
+		return o.hfManifest(ctx)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
-	x, e := msListing(ctx, "models", o.repo)
+	x, e := msListing(ctx, o.kind(), o.repo)
 	if ctx.Err() != nil {
 		return manifest{}, ctx.Err()
 	}
@@ -89,6 +101,9 @@ var msFilesClient = &http.Client{CheckRedirect: func(r *http.Request, via []*htt
 func (o modelOrigin) open(ctx context.Context, rev, name string, offset int64) (*http.Response, error) {
 	u := url.URL{Path: "/" + o.repo + "/resolve/" + rev + "/" + name}
 	if o.source != "modelscope" {
+		if o.dataset {
+			u.Path = "/datasets" + u.Path
+		}
 		return hfGet(ctx, o.endpoint, u.EscapedPath(), o.token, offset)
 	}
 	req, e := http.NewRequestWithContext(ctx, "GET", o.endpoint+u.EscapedPath(), nil)
@@ -204,19 +219,23 @@ func (x manifest) plan(q, engram string, wanted []string) ([]file, error) {
 			}
 		}
 	}
+	return verifyManifestFiles(files, false)
+}
+
+func verifyManifestFiles(files []file, dataset bool) ([]file, error) {
 	for i := range files {
 		f := &files[i]
 		if f.Size == 0 {
 			f.Size = f.LFS.Size
 		}
 		if !hashRE.MatchString(f.LFS.SHA256) && !hashRE.MatchString(f.BlobID) && !gitBlob.MatchString(f.BlobID) {
-			return nil, errors.New("文件清单缺少可验证的摘要，请检查模型源或镜像")
+			return nil, errors.New("文件清单缺少可验证的摘要，请检查仓库源或镜像")
 		}
 		if f.LFS.Size != 0 && f.LFS.Size != f.Size {
 			return nil, errors.New("清单中的文件大小不一致")
 		}
 	}
-	if e := validatePlan(files); e != nil {
+	if e := validateSnapshot(files, dataset); e != nil {
 		return nil, e
 	}
 	return files, nil
@@ -262,6 +281,10 @@ func validateIndices(root *os.Root, folder, rev string, files []file, staged map
 }
 
 func validatePlan(files []file) error {
+	return validateSnapshot(files, false)
+}
+
+func validateSnapshot(files []file, dataset bool) error {
 	if len(files) == 0 {
 		return errors.New("此仓库没有可下载的文件")
 	}
@@ -269,7 +292,8 @@ func validatePlan(files []file) error {
 	var size int64
 	for _, f := range files {
 		name := strings.ToLower(f.Name)
-		if !safeFile(f.Name) || seen[name] || gguf(f.Name) && f.Size < 24 || f.Size < 0 || f.Size == 0 && modelWeightExt(f.Name) != "" || f.Size > 1<<42 || f.LFS.SHA256 != "" && !hashRE.MatchString(f.LFS.SHA256) {
+		badWeights := !dataset && (gguf(f.Name) && f.Size < 24 || f.Size == 0 && modelWeightExt(f.Name) != "")
+		if !safeFile(f.Name) || seen[name] || badWeights || f.Size < 0 || f.Size > 1<<42 || f.LFS.SHA256 != "" && !hashRE.MatchString(f.LFS.SHA256) {
 			return errors.New("仓库文件名、大小或校验信息异常")
 		}
 		seen[name] = true
@@ -285,6 +309,9 @@ func validatePlan(files []file) error {
 			if seen[dir] {
 				return errors.New("清单包含冲突路径")
 			}
+		}
+		if dataset {
+			continue
 		}
 		if a := weightShard.FindStringSubmatch(n); a != nil {
 			count, _ := strconv.Atoi(a[3])
@@ -344,8 +371,7 @@ func scopeInput(m M) (string, []string, error) {
 	return q, files, nil
 }
 
-// Only the model transfer API is owned by the desktop. Dataset transfers,
-// non-owner sessions and remote Studio sessions retain their own routes.
+// Dataset transfers are handled with the other native workspace routes.
 func ModelTransfer(p string) bool {
 	switch strings.TrimPrefix(p, "/api/") {
 	case "settings/hub", "settings/hub/source", "settings/hugging-face-token", "health", sttRoute, sttRoute + "/cancel", sttRoute + "-status", "hub/download-history", "hub/download", "hub/download/cancel", "hub/active-downloads", "hub/download-status", "hub/transport-status", "hub/download-progress", "hub/gguf-download-progress", "hub/gguf-variants", "hub/models-folder", "hub/checkpoint-update", "models/download-progress", "models/browse-folders", "settings/download-transport", "settings/download-speed-limit", "hub/cached-models", "hub/cached-gguf":
@@ -373,17 +399,19 @@ func downloadError(err error) string {
 	return err.Error()
 }
 
-func (s *Service) preflight(r *http.Request, repo, q string, update bool) (M, error) {
+func (s *Service) preflight(r *http.Request, repo, q string, update, dataset bool) (M, error) {
 	v := r.URL.Query()
 	if !validRepo(repo) {
 		return nil, errors.New("无效仓库 ID")
 	}
 	cache := s.cache()
 	folder := "models--" + strings.ReplaceAll(repo, "/", "--")
-	if dir := v.Get("download_dir"); dir != "" && filepath.IsAbs(dir) {
+	if dataset {
+		folder = datasetFolder(repo)
+	} else if dir := v.Get("download_dir"); dir != "" && filepath.IsAbs(dir) {
 		cache = join(dir, "hub")
 	}
-	if target := v.Get("update_cache_path"); target != "" {
+	if target := v.Get("update_cache_path"); !dataset && target != "" {
 		for _, base := range s.caches() {
 			if join(base, folder) == target {
 				cache = base
@@ -394,7 +422,7 @@ func (s *Service) preflight(r *http.Request, repo, q string, update bool) (M, er
 	base := join(cache, folder)
 	result := M{"hub_source": s.source(), "last_transport": "http", "has_partial": false, "resumable": false}
 	if update || v.Get("plan") == "true" {
-		o, e := s.modelOrigin(r, repo, v.Get("hub_source"))
+		o, e := s.hubOrigin(r, repo, v.Get("hub_source"), dataset)
 		if e != nil {
 			return nil, e
 		}
@@ -415,7 +443,7 @@ func (s *Service) preflight(r *http.Request, repo, q string, update bool) (M, er
 		if rev := v.Get("revision"); rev != "" && rev != x.SHA {
 			return nil, errors.New("仓库版本已变更，请重新打开模型详情")
 		}
-		files, e := x.plan(q, v.Get("engram_precision"), v["files"])
+		files, e := o.plan(x, q, v.Get("engram_precision"), v["files"])
 		if e != nil {
 			return nil, e
 		}

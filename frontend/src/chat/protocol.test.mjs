@@ -6,10 +6,12 @@ import {
   defaults,
   keyOf,
   lastDescendant,
+  localProjectTurn,
   modelRequestID,
   parseModelKey,
   requestMessages,
   restoreSettings,
+  restrictProjectMCP,
   threadSettings,
   visibleMessage,
 } from './protocol.ts'
@@ -135,6 +137,34 @@ test('媒体附件和工具轨迹按顺序重放，工具授权、知识库范�
   assert.equal(requestMessages([user], settings, remote)[0].content[2].studio_replay, undefined)
   assert.equal(restoreSettings(defaults(), { permissionMode: 'full' }).permissionMode, 'ask')
   assert.ok(!Object.hasOwn(threadSettings(settings), 'maxTokens'))
+})
+
+test('项目 MCP 允许列表只能缩小本轮选择，禁用和空列表不会自动授予工具', () => {
+  const original = { ...defaults(), toolsEnabled: true, mcpEnabledForChat: true, mcpChatServerIds: ['a', 'b'] }
+  const settings = restrictProjectMCP(original, ['b', 'c'])
+  assert.deepEqual(settings.mcpChatServerIds, ['b'])
+  assert.deepEqual(original.mcpChatServerIds, ['a', 'b'])
+  assert.deepEqual(restrictProjectMCP(original, null), original)
+  assert.equal(restrictProjectMCP(original, []).mcpEnabledForChat, false)
+  assert.equal(restrictProjectMCP({ ...original, mcpEnabledForChat: false }, ['a']).mcpEnabledForChat, false)
+  assert.equal(restrictProjectMCP({ ...original, mcpChatServerIds: [] }, ['a']).mcpEnabledForChat, false)
+  const req = completionRequest({ id: 'thread', projectId: 'project' }, [message('q')], local, settings, 'run', '')
+  assert.deepEqual(req.mcp_server_ids, ['b'])
+  assert.equal(req.thread_id, 'thread')
+  assert.equal(req.session_id, 'project')
+})
+
+test('项目资料仅暂停本轮可执行工具，保留原始检索和设置', () => {
+  const original = { ...defaults(), toolsEnabled: true, mcpEnabledForChat: true, mcpChatServerIds: ['a'],
+    codeToolsEnabled: true, webFetchToolsEnabled: true, ragEnabled: true }
+  const turn = localProjectTurn(original)
+  const req = completionRequest({ id: 'thread', projectId: 'p' }, [message('q')], local, turn, 'run', '')
+  assert.equal(turn.ragEnabled, true)
+  assert.equal(req.enable_tools, false)
+  assert.equal(req.mcp_enabled, false)
+  assert.equal(req.mcp_server_ids, undefined)
+  assert.equal(original.toolsEnabled, true)
+  assert.deepEqual(original.mcpChatServerIds, ['a'])
 })
 
 test('持久化事件断线重放不重复追加，保留推理、文本、工具确认、取消和服务端时间戳', () => {

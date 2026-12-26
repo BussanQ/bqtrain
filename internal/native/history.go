@@ -102,6 +102,16 @@ func (s *Service) history(r *http.Request, p string, m M) (any, error) {
 		}
 	}
 	switch p {
+	case "chat/project-folder-access":
+		if method != "GET" || !s.owner() {
+			return nil, pass
+		}
+		return M{"serverPath": false}, nil
+	case "chat/agents-md":
+		if method != "GET" || !s.owner() || r.URL.Query().Get("project_id") == "" {
+			return nil, pass
+		}
+		return s.projectInstructions(r.URL.Query().Get("project_id"))
 	case "chat/settings":
 		if method != "GET" && method != "PUT" {
 			return nil, pass
@@ -127,12 +137,6 @@ func (s *Service) history(r *http.Request, p string, m M) (any, error) {
 			out[str(entry, "key")] = entry["value"]
 		}
 		return M{"settings": out}, e
-	case "chat/projects":
-		if method != "GET" {
-			return nil, pass
-		}
-		projects, e := rows(s.db, "SELECT id,name,instructions,archived,root_path rootPath,created_at createdAt,updated_at updatedAt FROM chat_projects")
-		return M{"projects": projects}, e
 	case "chat/messages:batch":
 		out := M{}
 		for _, id := range list(m["threadIds"]) {
@@ -162,7 +166,15 @@ func (s *Service) history(r *http.Request, p string, m M) (any, error) {
 					return nil, e
 				}
 			}
-			return M{"deleted": len(list(m["ids"]))}, tx.Commit()
+			if e = tx.Commit(); e != nil {
+				return nil, e
+			}
+			for _, value := range list(m["ids"]) {
+				if id, ok := value.(string); ok {
+					s.revoke("threads/" + id)
+				}
+			}
+			return M{"deleted": len(list(m["ids"]))}, nil
 		case "POST":
 			if str(m, "id") == "" {
 				return nil, errors.New("缺少对话 ID")
@@ -190,6 +202,7 @@ func (s *Service) history(r *http.Request, p string, m M) (any, error) {
 			if e != nil {
 				return nil, e
 			}
+			previousProject := str(old, "projectId")
 			for k, v := range m {
 				if k == "settingsPatch" {
 					settings := obj(old["settings"])
@@ -207,6 +220,9 @@ func (s *Service) history(r *http.Request, p string, m M) (any, error) {
 			}
 			if e = tx.Commit(); e != nil {
 				return nil, e
+			}
+			if previousProject != str(old, "projectId") {
+				s.revoke("threads/" + id)
 			}
 		}
 		return one(s.db, threads+" WHERE id=?", id)

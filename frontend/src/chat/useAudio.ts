@@ -1,5 +1,5 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, reactive, ref, watch } from 'vue'
-import { alertError, api, confirmAction, notify, request, route } from '../api'
+import { alertError, api, confirmAction, nativeOwner, notify, request, route } from '../api'
 import { humanError, newID, type Provider } from './protocol'
 import {
   audioPath as root,
@@ -11,7 +11,7 @@ import {
   type Transcript,
   type Voice,
 } from './audio'
-import { extraOptions, phaseLabels, type CatalogItem, type MediaRecord, type Plan } from './media'
+import { extraOptions, mediaLoopback, phaseLabels, type CatalogItem, type MediaRecord, type Plan } from './media'
 
 interface SttEngine {
   loaded_model?: string
@@ -52,20 +52,33 @@ const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const optionalNumber = (n: number | undefined) => (typeof n === 'number' && Number.isFinite(n) ? n : undefined)
 
 export function useAudio() {
+  const native = nativeOwner()
+  const speechRoot = native ? root : '/api/inference'
   const workflow = ref<Workflow>('transcribe')
   const stt = computed(() => workflow.value === 'transcribe')
   const music = computed(() => workflow.value === 'music')
   const tts = computed(() => ['clone', 'speak'].includes(workflow.value))
   const requiresText = computed(() => !['transcribe', 'separate', 'convert'].includes(workflow.value))
   const engines = ref<Partial<Record<SttEngineName, SttEngine>>>({})
-  const engine = ref<SttEngineName>('transformers')
+  const engine = ref<SttEngineName>(native ? 'gguf' : 'transformers')
   const current = computed(() => engines.value[engine.value])
   const status = ref<SpeechStatus>({})
   const catalog = ref<CatalogItem[]>([])
   const voices = ref<Voice[]>([])
-  const providers = ref<Provider[]>([])
+  const sources = ref<Provider[]>([])
+  const needsServer = computed(() => native && !stt.value && workflow.value !== 'speak')
+  const providers = computed(() => (needsServer.value ? sources.value.filter(mediaLoopback) : sources.value))
   const providerId = ref('')
   const provider = computed(() => providers.value.find((p) => p.id === providerId.value))
+  const systemVoices = ref<{ id: string; name: string }[]>([])
+  const systemVoice = ref('')
+  const useTaskAudio = ref(false)
+  const systemSpeech = computed(() => native && !providerId.value && workflow.value === 'speak')
+  const offersTaskAudio = computed(
+    () => native && workflow.value === 'speak' && !!provider.value && mediaLoopback(provider.value)
+  )
+  const audioCpp = computed(() => needsServer.value || (offersTaskAudio.value && useTaskAudio.value))
+  const advanced = computed(() => (native ? audioCpp.value : !providerId.value))
   const remoteModels = ref<string[]>([])
   const remoteVoices = ref<{ id: string; name: string }[]>([])
   const remoteVoice = ref('')
@@ -180,6 +193,10 @@ export function useAudio() {
       !working.value &&
       !!selected.value.trim() &&
       (!providerId.value || !!provider.value) &&
+      (!needsServer.value || !!provider.value) &&
+      (!native ||
+        !!providerId.value ||
+        (stt.value ? current.value?.loaded_model === selected.value : models.value.includes(selected.value))) &&
       (!requiresText.value || !!text.value.trim()) &&
       (!needsSource.value || !!source.value) &&
       (workflow.value !== 'clone' || !!reference.value) &&
@@ -195,7 +212,7 @@ export function useAudio() {
   async function updateStatus() {
     const [recognition, main] = await Promise.allSettled([
       api<Partial<Record<SttEngineName, SttEngine>>>(root + '/stt/status'),
-      api<SpeechStatus>('/api/inference/status'),
+      api<SpeechStatus>(speechRoot + '/status'),
     ])
     if (disposed) return
     if (main.status === 'fulfilled') {
@@ -222,15 +239,19 @@ export function useAudio() {
     const seq = ++ticket
     const params = route.params
     try {
-      const [sources, data] = await Promise.all([
-        api<Provider[]>('/api/providers/').catch(() => []),
+      const [available, data, system] = await Promise.all([
+        api<Provider[]>(native ? '/api/inference/media/providers' : '/api/providers/').catch(() => []),
         api<{ models: CatalogItem[] }>(root + '/catalog').catch(() => ({ models: [] })),
+        native ? api<{ id: string; name: string }[]>(root + '/system-voices').catch(() => []) : [],
         updateStatus(),
         refreshVoices(),
       ])
       if (seq !== ticket || disposed) return
-      providers.value = sources.filter((p) => p.is_enabled)
+      sources.value = available.filter((p) => p.is_enabled && (!native || p.native))
       catalog.value = data.models
+      systemVoices.value = system
+      if (native && !selectedSpeech.value)
+        selectedSpeech.value = data.models.find((v) => v.family === 'say')?.id || ''
       if (!working.value && params.type === 'audio' && (params.model || params.workflow || params.provider)) {
         const item = catalog.value.find((m) => m.id === params.model)
         const task = item?.task
@@ -243,7 +264,7 @@ export function useAudio() {
               : task === 'sep'
                 ? 'separate'
                 : 'speak'
-        if (task === 'asr' && item) engine.value = 'audiocpp'
+        if (task === 'asr' && item) engine.value = native ? 'gguf' : 'audiocpp'
         providerId.value = params.provider || ''
         if (params.model) selected.value = params.model
         variant.value = params.gguf_variant || ''
@@ -285,6 +306,7 @@ export function useAudio() {
   watch(
     providerId,
     () => {
+      useTaskAudio.value = false
       remoteModel.value = ''
       remoteVoice.value = ''
       remoteModels.value = []
@@ -313,6 +335,7 @@ export function useAudio() {
     return {
       model: selected.value.trim(),
       engine: engine.value,
+      load_token: native ? operationId : undefined,
       device: device.value,
       gguf_variant: variant.value.trim() || undefined,
       context_length: contextLength.value || 0,
@@ -324,6 +347,7 @@ export function useAudio() {
       gguf_variant: variant.value.trim() || undefined,
       audio_device: device.value,
       load_request_id: operationId,
+      load_token: native ? operationId : undefined,
       use_saved_settings: true,
     }
   }
@@ -387,7 +411,8 @@ export function useAudio() {
           if (nativeProgress.value?.error) throw new Error(nativeProgress.value.error)
           if (!disposed && !stopping.value && !nativeProgress.value?.cancelled) {
             const target = engines.value[payload.engine]
-            if (target) target.downloaded_models = Array.from(new Set([...(target.downloaded_models || []), payload.model]))
+            if (target)
+              target.downloaded_models = Array.from(new Set([...(target.downloaded_models || []), payload.model]))
             notify('转写模型已下载')
           }
         } finally {
@@ -415,7 +440,7 @@ export function useAudio() {
         const id = operationId
         async function poll() {
           try {
-            const p = await api('/api/inference/load-progress')
+            const p = await api(speechRoot + '/load-progress')
             if (id !== operationId || disposed) return
             stage.value = phaseLabels[p.phase] || p.phase || ''
             percentage.value = p.fraction || 0
@@ -425,19 +450,19 @@ export function useAudio() {
           if (id === operationId && !disposed) timer = setTimeout(poll, 950)
         }
         timer = setTimeout(poll, 700)
-        const loaded = await api('/api/inference/load', loadPayload())
+        const loaded = await api(speechRoot + '/load', loadPayload())
         if (loaded?.status === 'error') throw new Error(loaded.message || '加载失败')
       }
-      if (!stopping.value) notify('模型已加载')
+      if (!stopping.value) notify(native ? '已选用模型' : '模型已加载')
     })
   }
   async function unload() {
     const id = active.value
-    if (!id || !(await confirmAction('从内存中卸载 ' + id + '？'))) return
+    if (!id || !(await confirmAction((native ? '取消选用 ' : '从内存中卸载 ') + id + '？'))) return
     return perform('unload', async () => {
       if (stt.value)
         await api(root + '/stt/unload?engine=' + enc(engine.value) + '&model=' + enc(id), undefined, 'POST')
-      else await api('/api/inference/unload', { model_path: id })
+      else await api(speechRoot + '/unload', { model_path: id })
     })
   }
   async function stop() {
@@ -446,7 +471,7 @@ export function useAudio() {
     try {
       if (controller) controller.abort()
       else if (working.value === 'load')
-        await api('/api/inference/unload', { model_path: selected.value, cancel_load_request_id: operationId })
+        await api(speechRoot + '/unload', { model_path: selected.value, cancel_load_request_id: operationId })
       else if (working.value === 'download' && operationId)
         await api(root + '/stt/download/cancel', { ...sttPayload(), download_id: operationId || undefined })
       else if (working.value === 'run') await api(root + '/cancel', { cancel_id: operationId })
@@ -466,7 +491,7 @@ export function useAudio() {
       language: language.value.trim() || undefined,
       title: title.value.trim() || undefined,
       timestamps: timestamps.value,
-      speakers: speakers.value,
+      speakers: (!native || !!providerId.value) && speakers.value,
       speaker_accent: accent.value.trim() || undefined,
       ...(providerId.value
         ? { provider_id: providerId.value }
@@ -505,12 +530,19 @@ export function useAudio() {
       text: requiresText.value ? text.value.trim() : undefined,
     }
     const speech = { instructions: instructions.value.trim() || undefined, speed: optionalNumber(speed.value) }
-    if (providerId.value)
+    if (systemSpeech.value)
+      return { ...common, speed: optionalNumber(speed.value), voice: systemVoice.value || undefined }
+    if (providerId.value && !audioCpp.value)
       return { ...common, ...speech, voice: remoteVoice.value.trim() || undefined, provider_id: providerId.value }
     const hints = options.value.trim() ? extraOptions(options.value) : undefined
     if (hints && Object.values(hints).some((v) => v !== null && typeof v === 'object'))
       throw new Error('每个音频参数须为数字、文本或布尔值。')
-    const local = { ...common, seed: optionalNumber(seed.value), options: hints }
+    const local = {
+      ...common,
+      ...(audioCpp.value ? { provider_id: providerId.value, audio_cpp: true } : {}),
+      seed: optionalNumber(seed.value),
+      options: hints,
+    }
     const from = sourceRef(source.value)
     const ref = sourceRef(reference.value)
     const reference_text = referenceText.value.trim() || undefined
@@ -572,6 +604,7 @@ export function useAudio() {
     return {
       ...local,
       ...speech,
+      voice: audioCpp.value && flow === 'speak' ? remoteVoice.value.trim() || undefined : undefined,
       language: language.value.trim() || undefined,
       max_tokens: optionalNumber(maxTokens.value),
       inputs: {
@@ -601,6 +634,7 @@ export function useAudio() {
   function useClip(item: MediaRecord) {
     if (working.value) return
     const s: Source = { id: item.id, kind: 'clip', name: item.prompt || item.id, duration_s: item.duration_s }
+    if (native && workflow.value === 'speak' && !audioCpp.value) workflow.value = 'clone'
     if (tts.value || (workflow.value === 'convert' && source.value)) reference.value = s
     else {
       if (music.value) song.mode = 'edit'
@@ -612,7 +646,9 @@ export function useAudio() {
     if (working.value) return
     if (item.workflow && Object.hasOwn(workflows, item.workflow)) workflow.value = item.workflow as Workflow
     text.value = item.prompt || ''
-    if (item.model && !providerId.value) selectedSpeech.value = item.model
+    if (item.model && !providerId.value && (!native || models.value.includes(item.model)))
+      selectedSpeech.value = item.model
+    if (systemSpeech.value && typeof item.settings?.voice === 'string') systemVoice.value = item.settings.voice
     if (item.settings?.instructions) instructions.value = String(item.settings.instructions)
     if (typeof item.settings?.speed === 'number') speed.value = item.settings.speed
     seed.value = item.seed
@@ -620,6 +656,15 @@ export function useAudio() {
   }
 
   return reactive({
+    native,
+    needsServer,
+    systemVoice,
+    systemVoices,
+    systemSpeech,
+    offersTaskAudio,
+    useTaskAudio,
+    audioCpp,
+    advanced,
     workflow,
     stt,
     music,

@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
 import { Check, CircleAlert, FileText, LoaderCircle, UploadCloud, X } from 'lucide-vue-next'
-import { upload } from '../api'
-import { errorText, size } from './catalog'
+import { nativeOwner, upload } from '../api'
+import { datasetExtensions, datasetTypeLabel, errorText, size } from './catalog'
 import CatalogDialog from './CatalogDialog.vue'
 
 type Entry = { file: File; status: 'ready' | 'sending' | 'done' | 'failed'; reason?: string; path?: string }
 const props = defineProps<{ initial?: File[] }>()
 const emit = defineEmits<{ close: []; done: [path?: string] }>()
 const input = ref<HTMLInputElement>()
+const extensions = computed(() => datasetExtensions(nativeOwner()))
 const files = ref<Entry[]>([])
 const invalid = ref<string[]>([])
 const hovering = ref(false)
@@ -25,7 +26,7 @@ function add(values: FileList | File[] | null) {
   if (!values || busy.value) return
   invalid.value = []
   for (const file of values) {
-    if (!/\.(json|jsonl|csv|parquet)$/i.test(file.name) || !file.size) {
+    if (!extensions.value.some((ext) => file.name.toLowerCase().endsWith(ext)) || !file.size) {
       invalid.value.push(file.name)
       continue
     }
@@ -80,7 +81,7 @@ add(props.initial || [])
         ref="input"
         type="file"
         multiple
-        accept=".csv,.json,.jsonl,.parquet"
+        :accept="extensions.join(',')"
         @change="add(input?.files || null)"
       />
       <button
@@ -94,7 +95,7 @@ add(props.initial || [])
       >
         <UploadCloud :size="25" class="ok" />
         <b>选择文件或拖放到这里</b>
-        <span class="hint">支持 JSON、JSONL、CSV 和 Parquet，可多选</span>
+        <span class="hint">支持 {{ datasetTypeLabel(nativeOwner()) }}，可多选</span>
       </button>
       <div v-if="invalid.length" class="error-box">跳过空文件或不支持的格式。{{ invalid.join('、') }}</div>
       <div v-if="hasJSON || hasCSV" class="wrap-row">
@@ -145,7 +146,7 @@ add(props.initial || [])
           </button>
         </div>
       </div>
-      <p class="hint">文件将复制到当前连接的 Studio 工作区，源文件不会被修改。</p>
+      <p class="hint">文件将复制到当前工作区，源文件不会被修改。</p>
     </div>
     <template #footer>
       <span v-if="files.length" class="hint push">{{ success.length }} / {{ files.length }} 个文件已上传</span>

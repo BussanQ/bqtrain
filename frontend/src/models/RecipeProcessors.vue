@@ -64,8 +64,7 @@ function save() {
         </button>
       </div>
       <p class="hint">
-        用 Jinja 模板把字段映射成新结构，例如训练所需的 messages 对话数组。结构转换结果由 Data Designer
-        另存，原始列可单独保留。
+        用 Jinja 模板把字段映射成新结构，例如训练所需的 messages 对话数组。每个结构转换结果单独保存，原始列可保留。
       </p>
       <div v-if="columns.length" class="wrap-row">
         <span class="pill" v-for="c in columns" :key="c">{{ c }}</span>

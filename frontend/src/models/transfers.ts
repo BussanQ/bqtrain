@@ -123,13 +123,13 @@ export function useTransfers(kind: Kind, completed: () => void) {
     polling = true
     const turn = generation
     try {
-      const history = kind === 'models' && !engine.value?.config.remote && !historyLoaded
-      const data = await api<{ downloads: TransferRef[]; history?: TransferRef[]; native_models?: boolean }>(
+      const history = !engine.value?.config.remote && !historyLoaded
+      const data = await api<{ downloads: TransferRef[]; history?: TransferRef[]; native_models?: boolean; native_datasets?: boolean }>(
         base + '/active-downloads' + (history ? '?history=true' : '')
       )
       if (turn !== generation) return
       error.value = ''
-      nativeHistory = !!data.native_models && !engine.value?.config.remote
+      nativeHistory = !!(kind === 'models' ? data.native_models : data.native_datasets) && !engine.value?.config.remote
       if (nativeHistory && history) historyLoaded = true
       for (const row of [...(nativeHistory && history ? data.history || [] : []).reverse(), ...data.downloads]) {
         if (!row.repo_id) continue
