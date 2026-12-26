@@ -30,7 +30,14 @@ func (s *Service) mediaProviders() ([]M, error) {
 			continue
 		}
 		c := connection{config: p}
-		out = append(out, M{"id": p["id"], "display_name": p["display_name"], "models": p["models"], "provider_type": p["provider_type"], "api_type": p["api_type"], "native": true, "is_enabled": true, "loopback": c.mediaLoopback()})
+		out = append(out, M{
+			"id": p["id"], "display_name": p["display_name"], "provider_type": p["provider_type"], "api_type": p["api_type"],
+			"native": true, "is_enabled": true, "loopback": c.mediaLoopback(),
+			"models":       p["models"],
+			"image_models": p["image_models"], "video_models": p["video_models"],
+			"has_image_catalog": len(list(p["available_image_models"])) > 0,
+			"has_video_catalog": len(list(p["available_video_models"])) > 0,
+		})
 	}
 	return out, nil
 }
@@ -58,6 +65,41 @@ func (c *connection) mediaLoopback() bool {
 }
 
 var mediaLocalClient = &http.Client{Transport: &http.Transport{Proxy: nil, IdleConnTimeout: time.Minute}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+
+type mediaProviderError struct {
+	status int
+	reason string
+}
+
+func (e *mediaProviderError) Error() string {
+	return fmt.Sprintf("%s (HTTP %d)", e.reason, e.status)
+}
+
+// Provider errors can contain prompts, signed URLs and keys. Return only
+// known diagnostics and never echo the body into the gallery or queue.
+func mediaFailure(res *http.Response) error {
+	defer res.Body.Close()
+	status := res.StatusCode
+	reason := "媒体提供商拒绝了请求，请检查模型和参数"
+	switch {
+	case status == 401 || status == 403:
+		reason = "媒体提供商拒绝访问，请检查密钥与模型权限"
+	case status == 429:
+		reason = "媒体提供商限流或可用额度不足"
+	case status == 404:
+		reason = "媒体提供商未找到接口或模型"
+	case status >= 500 || status < 400:
+		if status < 400 || status > 599 {
+			status = http.StatusBadGateway
+		}
+		reason = "媒体提供商处理失败，请先查看服务端记录，避免重复计费"
+		b, _ := io.ReadAll(io.LimitReader(res.Body, 16<<10))
+		if bytes.Contains(b, []byte("unsupported protocol scheme")) {
+			reason = "媒体提供商的上游地址缺少协议或协议无效，请检查提供商网关配置"
+		}
+	}
+	return &mediaProviderError{status, reason}
+}
 
 func (c *connection) mediaDo(ctx context.Context, path, contentType string, body io.Reader) (*http.Response, error) {
 	method := "GET"
@@ -89,8 +131,7 @@ func (c *connection) mediaDo(ctx context.Context, path, contentType string, body
 		return nil, errors.New("连接媒体提供商失败，请检查网络和地址")
 	}
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		res.Body.Close()
-		return nil, fmt.Errorf("媒体提供商返回 HTTP %d，请检查接口、模型和参数", res.StatusCode)
+		return nil, mediaFailure(res)
 	}
 	return res, nil
 }
@@ -241,6 +282,11 @@ func (c *connection) generateImages(ctx context.Context, m M) ([][]byte, error) 
 	}
 	if len(list(m["loras"])) != 0 || m["controlnet"] != nil || m["hires"] != nil {
 		return nil, errors.New("在线图像接口不支持本机 LoRA、ControlNet 或高分辨率修复")
+	}
+	if model == "bailian/qwen-image-3.0-pro" {
+		if path := c.magpieBailianPath(ctx); path != "" {
+			return c.bailianImages(ctx, path, m, refs)
+		}
 	}
 	var res *http.Response
 	var err error

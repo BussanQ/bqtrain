@@ -88,7 +88,7 @@ func TestMediaProviderPicturesQueueAndRecipe(t *testing.T) {
 		t.Fatal("edit lost")
 	}
 	mediaCall(t, s, "POST", imageAPI+"generate", prompt("redirect"), 400)
-	mediaCall(t, s, "POST", imageAPI+"generate", prompt("reject"), 400)
+	mediaCall(t, s, "POST", imageAPI+"generate", prompt("reject"), http.StatusUnprocessableEntity)
 	mediaResponse(t, s, "POST", imageAPI+"queue", prompt("block"))
 	select {
 	case <-started:

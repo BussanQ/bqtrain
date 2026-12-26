@@ -152,6 +152,7 @@ function save(record: MediaRecord) {
   void download(assetPath(kind, record.id), record.id + extension[kind]).catch(alertError)
 }
 function refresh() {
+  if (v.online) void v.readLocalModels()
   void v.sync().catch(alertError)
   void v.refreshQueue()
   v.revision++
@@ -185,7 +186,19 @@ function cancelAvailable() {
           <option value="">本地推理</option>
           <option v-for="p in v.providers" :key="p.id" :value="p.id">{{ p.display_name }}</option>
         </select>
-        <div class="row">
+        <select
+          v-if="v.online && v.provider"
+          :aria-label="video ? '视频模型' : '生图模型'"
+          :value="v.providerModels.includes(v.model) ? v.model : ''"
+          @change="v.model = ($event.target as HTMLSelectElement).value"
+        >
+          <option v-for="id in v.providerModels" :key="id" :value="id">{{ id }}</option>
+          <option value="">{{ v.readingModels ? '正在读取模型…' : '手动输入模型 ID' }}</option>
+        </select>
+        <small v-if="v.online && v.provider && !v.readingModels && !v.providerModels.length">
+          暂无可选的{{ video ? '视频' : '生图' }}模型，请在提供商中读取并勾选，或手动输入模型 ID。
+        </small>
+        <div v-if="!v.online || !v.providerModels.includes(v.model)" class="row">
           <input
             v-model.trim="v.model"
             :list="modelList"
@@ -630,8 +643,11 @@ function cancelAvailable() {
           <button class="icon" title="刷新队列" @click="v.refreshQueue"><RefreshCw :size="14" /></button>
         </div>
         <div v-for="(job, i) in v.queue" :key="job.video_id || job.id" class="job row">
-          <span class="truncate" :title="job.prompt">{{ job.prompt || job.video_id }}</span>
-          <small class="muted" :title="job.error">{{ phaseLabels[job.status] || job.status }}</small>
+          <div class="fill col">
+            <span class="truncate" :title="job.prompt">{{ job.prompt || job.video_id }}</span>
+            <small v-if="job.error && job.status === 'failed'" class="danger">{{ job.error }}</small>
+          </div>
+          <small class="muted">{{ phaseLabels[job.status] || job.status }}</small>
           <button
             v-if="(!video || v.native) && i && job.status === 'queued'"
             class="icon"

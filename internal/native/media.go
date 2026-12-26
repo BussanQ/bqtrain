@@ -53,6 +53,12 @@ var errMediaRoute = errors.New("无效的媒体请求")
 
 func (s *Service) mediaHTTP(w http.ResponseWriter, r *http.Request, p string, m M) (any, error) {
 	v, err := s.handleMedia(w, r, p, m)
+	var upstream *mediaProviderError
+	if errors.As(err, &upstream) {
+		// ApiError adds the HTTP status. Queue snapshots include it via Error().
+		fail(w, upstream.status, errors.New(upstream.reason))
+		return nil, sent
+	}
 	if errors.Is(err, errMediaRoute) || errors.Is(err, errMediaMissing) {
 		fail(w, http.StatusNotFound, err)
 		return nil, sent

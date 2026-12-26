@@ -60,6 +60,8 @@ func ownerSchema(db *sql.DB) error {
 		"chat_threads": {"sleep_until INTEGER", "modified_at INTEGER", "settings_json TEXT", "forked_from_thread_id TEXT", "model_gguf_variant TEXT", "scheduled_task_id TEXT"},
 		"llm_providers": {
 			"models_json TEXT NOT NULL DEFAULT '[]'", "manual_models_json TEXT NOT NULL DEFAULT '[]'",
+			"image_models_json TEXT NOT NULL DEFAULT '[]'", "available_image_models_json TEXT NOT NULL DEFAULT '[]'",
+			"video_models_json TEXT NOT NULL DEFAULT '[]'", "available_video_models_json TEXT NOT NULL DEFAULT '[]'",
 			"available_models_json TEXT NOT NULL DEFAULT '[]'", "api_type TEXT NOT NULL DEFAULT 'chat_completions'",
 			"max_output_tokens INTEGER", "auto_compact_tokens INTEGER",
 			"first_token_timeout_minutes INTEGER", "auto_compact_percent INTEGER",
@@ -91,7 +93,9 @@ func ownerSchema(db *sql.DB) error {
 	return tx.Commit()
 }
 
-const providerSelect = `SELECT id,provider_type,display_name,base_url,is_enabled,created_at,updated_at,models_json,manual_models_json,available_models_json,api_type,max_output_tokens,first_token_timeout_minutes,auto_compact_percent,compaction_mode,reasoning_config_json,extra_headers_json,shared,request_usage,remote_tools_only,EXISTS(SELECT 1 FROM credential_secrets WHERE credential_kind='provider_api_key' AND scope_id=llm_providers.id) has_api_key FROM llm_providers`
+const providerSelect = `SELECT id,provider_type,display_name,base_url,is_enabled,created_at,updated_at,models_json,manual_models_json,available_models_json,image_models_json,available_image_models_json,video_models_json,available_video_models_json,api_type,max_output_tokens,first_token_timeout_minutes,auto_compact_percent,compaction_mode,reasoning_config_json,extra_headers_json,shared,request_usage,remote_tools_only,EXISTS(SELECT 1 FROM credential_secrets WHERE credential_kind='provider_api_key' AND scope_id=llm_providers.id) has_api_key FROM llm_providers`
+
+var providerModelFields = []string{"models", "manual_models", "available_models", "image_models", "available_image_models", "video_models", "available_video_models"}
 
 func providerRows(db reader, suffix string, args ...any) ([]M, error) {
 	ps, e := rows(db, providerSelect+suffix, args...)
@@ -101,7 +105,7 @@ func providerRows(db reader, suffix string, args ...any) ([]M, error) {
 		p["auth_kind"] = "api_key"
 		p["native"] = nativeProvider(str(p, "provider_type"), str(p, "api_type"))
 		p["extra_headers"] = obj(p["extra_headers"])
-		for _, k := range []string{"models", "manual_models", "available_models"} {
+		for _, k := range providerModelFields {
 			if p[k] == nil {
 				p[k] = []any{}
 			}
@@ -175,7 +179,10 @@ func (s *Service) providers(r *http.Request, path string, m M, c *studio.Client)
 		return nil, e
 	}
 	defer tx.Rollback()
-	p := M{"api_type": "chat_completions", "provider_type": m["provider_type"], "models": []any{}, "manual_models": []any{}, "available_models": []any{}, "is_enabled": true, "compaction_mode": "summary"}
+	p := M{"api_type": "chat_completions", "provider_type": m["provider_type"], "is_enabled": true, "compaction_mode": "summary"}
+	for _, k := range providerModelFields {
+		p[k] = []any{}
+	}
 	if id != "" {
 		p, e = providerByID(tx, id)
 		if e != nil {
@@ -216,7 +223,7 @@ func (s *Service) providers(r *http.Request, path string, m M, c *studio.Client)
 		return nil, errors.New("提供商已停用")
 	}
 	oldURL := str(p, "base_url")
-	for _, k := range []string{"display_name", "base_url", "api_type", "is_enabled", "models", "available_models", "manual_models", "extra_headers", "reasoning_config", "max_output_tokens", "first_token_timeout_minutes", "auto_compact_percent", "compaction_mode", "request_usage", "remote_tools_only", "shared"} {
+	for _, k := range append([]string{"display_name", "base_url", "api_type", "is_enabled", "extra_headers", "reasoning_config", "max_output_tokens", "first_token_timeout_minutes", "auto_compact_percent", "compaction_mode", "request_usage", "remote_tools_only", "shared"}, providerModelFields...) {
 		if v, ok := m[k]; ok {
 			p[k] = v
 		}
@@ -268,6 +275,9 @@ func (s *Service) providers(r *http.Request, path string, m M, c *studio.Client)
 		defer cancel()
 		con := connection{p, key}
 		if path == "models" {
+			if m["include_media_models"] == true {
+				return con.providerCatalog(ctx)
+			}
 			return con.models(ctx)
 		}
 		if model := strings.TrimSpace(str(m, "model_id")); model != "" {
@@ -301,19 +311,24 @@ func (s *Service) providers(r *http.Request, path string, m M, c *studio.Client)
 	timestamp := time.Now().UTC().Format(time.RFC3339Nano)
 	_, e = tx.Exec(`INSERT INTO llm_providers(
  id, provider_type, display_name, base_url, api_type, is_enabled, models_json, manual_models_json,
- available_models_json, extra_headers_json, reasoning_config_json, max_output_tokens,
+ available_models_json, image_models_json, available_image_models_json, video_models_json, available_video_models_json,
+ extra_headers_json, reasoning_config_json, max_output_tokens,
  first_token_timeout_minutes, auto_compact_percent, compaction_mode, request_usage,
  remote_tools_only, shared, created_at, updated_at)
- VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+ VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
  ON CONFLICT(id) DO UPDATE SET
  display_name=excluded.display_name,base_url=excluded.base_url,api_type=excluded.api_type,is_enabled=excluded.is_enabled,
  models_json=excluded.models_json,manual_models_json=excluded.manual_models_json,available_models_json=excluded.available_models_json,
+ image_models_json=excluded.image_models_json,available_image_models_json=excluded.available_image_models_json,
+ video_models_json=excluded.video_models_json,available_video_models_json=excluded.available_video_models_json,
  extra_headers_json=excluded.extra_headers_json,reasoning_config_json=excluded.reasoning_config_json,
  max_output_tokens=excluded.max_output_tokens,first_token_timeout_minutes=excluded.first_token_timeout_minutes,
  auto_compact_percent=excluded.auto_compact_percent,compaction_mode=excluded.compaction_mode,
  request_usage=excluded.request_usage,remote_tools_only=excluded.remote_tools_only,shared=excluded.shared,updated_at=excluded.updated_at`,
 		id, p["provider_type"], p["display_name"], p["base_url"], p["api_type"], p["is_enabled"] == true,
-		encode(p["models"]), encode(p["manual_models"]), encode(p["available_models"]), encode(p["extra_headers"]),
+		encode(p["models"]), encode(p["manual_models"]), encode(p["available_models"]),
+		encode(p["image_models"]), encode(p["available_image_models"]), encode(p["video_models"]), encode(p["available_video_models"]),
+		encode(p["extra_headers"]),
 		encode(p["reasoning_config"]), p["max_output_tokens"], p["first_token_timeout_minutes"], p["auto_compact_percent"],
 		p["compaction_mode"], p["request_usage"] == true, p["remote_tools_only"] == true, p["shared"] == true, timestamp, timestamp)
 	if e != nil {
@@ -352,7 +367,7 @@ func validateProvider(p M) error {
 			return errors.New("提供商数值设置无效")
 		}
 	}
-	for _, k := range []string{"models", "available_models", "manual_models"} {
+	for _, k := range providerModelFields {
 		ids, ok := p[k].([]any)
 		if !ok {
 			return errors.New("模型列表格式错误")

@@ -116,7 +116,7 @@ async function verify() {
     }
   }, state)
   try {
-    if (['modelscope', 'snapshot', 'model-studio', 'providers', 'runtime', 'agent', 'splash', 'engines', 'workspace'].includes(process.argv[2]))
+    if (['modelscope', 'snapshot', 'model-studio', 'providers', 'media-provider', 'runtime', 'agent', 'splash', 'engines', 'workspace'].includes(process.argv[2]))
       await page.route('**/*', (route) => {
         const url = route.request().url()
         if (url.startsWith(state.base + '/') || url.startsWith('http://localhost:34115/')) return route.continue()
@@ -204,6 +204,44 @@ async function verify() {
       assert.ok(requests.has('/api/inference/tool-confirm'))
       assert.deepEqual(errors, [])
       console.log('Native connectors, search, dense knowledge import, external tools, allow, deny, cancel, history and scheduled search passed')
+      return
+    }
+    if (process.argv[2] === 'media-provider') {
+      const button = name => page.getByRole('button', { name, exact: true })
+      const source = page.getByLabel('服务来源', { exact: true })
+      const images = page.getByLabel('生图模型', { exact: true })
+      await page.locator('button.nav-btn[title="多媒体"]').click()
+      await source.selectOption({ label: 'magpie' })
+      await images.selectOption('demo/draw')
+      assert.deepEqual(await images.locator('option').allTextContents(), ['demo/paint', 'demo/draw', '手动输入模型 ID'])
+      await page.getByPlaceholder('描述主体、构图、光线与风格').fill('fixture')
+      await button('生成图片').click()
+      await page.locator('img.render').waitFor()
+      await button('视频').click()
+      await source.selectOption({ label: 'magpie' })
+      await page.getByLabel('视频模型', { exact: true }).selectOption('demo/movie')
+      await page.locator('.media > details > summary').click()
+      await page.locator('.media > details').getByText('配置模型提供商').click()
+      const edit = page.locator('.settings .panel button[title="编辑"]')
+      await edit.click()
+      await button('读取模型').click()
+      await button('生图模型 · 2').click()
+      await page.getByText('demo/paint', { exact: true }).click()
+      await page.locator('#provider-form textarea').first().fill('custom/artist')
+      await page.locator('button[form=provider-form]').click()
+      await page.locator('.settings').getByText('生成图片', { exact: true }).waitFor()
+      await edit.click()
+      assert.equal(await page.locator('#provider-form select').first().inputValue(), 'responses')
+      assert.ok(await page.getByLabel('chat', { exact: true }).isChecked())
+      await button('生图模型 · 3').click()
+      assert.ok(!(await page.getByLabel('demo/paint').isChecked()))
+      assert.ok(await page.getByLabel('demo/draw').isChecked())
+      await page.getByRole('dialog').getByRole('button', { name: '取消', exact: true }).click()
+      await page.locator('.settings').getByText('生成图片', { exact: true }).click()
+      await images.selectOption('custom/artist')
+      assert.deepEqual(await images.locator('option').allTextContents(), ['demo/draw', 'custom/artist', '手动输入模型 ID'])
+      assert.deepEqual(errors, [])
+      console.log('Legacy provider discovery, media dropdowns, image request, saved selections and Responses passed')
       return
     }
     if (process.argv[2] === 'providers') {

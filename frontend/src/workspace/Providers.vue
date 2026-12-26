@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onDeactivated, ref } from 'vue'
+import { computed, onBeforeUnmount, onDeactivated, reactive, ref } from 'vue'
 import {
   Boxes,
   Copy,
@@ -32,6 +32,41 @@ const title = ref(''),
   query = ref('')
 const selected = ref<string[]>([]),
   available = ref<string[]>([])
+const mediaKinds = ['image', 'video'] as const
+type MediaKind = typeof mediaKinds[number]
+const mediaLabels = { image: '生图模型', video: '视频模型' }
+const modelKind = ref<'chat' | MediaKind>('chat')
+const media = reactive({
+  image: { selected: [] as string[], available: [] as string[], manual: '' },
+  video: { selected: [] as string[], available: [] as string[], manual: '' },
+})
+const mediaEnabled = computed(() => catalog.value?.native && apiType.value !== 'systemone')
+const activeMedia = computed(() =>
+  mediaEnabled.value && modelKind.value !== 'chat' ? media[modelKind.value] : null
+)
+const choices = computed(() => activeMedia.value?.available ?? available.value)
+const checked = computed({
+  get: () => activeMedia.value?.selected ?? selected.value,
+  set: (ids: string[]) => {
+    if (activeMedia.value) activeMedia.value.selected = ids
+    else selected.value = ids
+  },
+})
+function selectKind(group: typeof modelKind.value) {
+  modelKind.value = group
+  filter.value = ''
+}
+function mediaFields() {
+  if (!mediaEnabled.value) return {}
+  const fields: Record<string, string[]> = {}
+  for (const group of mediaKinds) {
+    const state = media[group]
+    const ids = [...new Set([...state.selected, ...lines(state.manual)])]
+    fields[group + '_models'] = ids
+    fields['available_' + group + '_models'] = [...new Set([...state.available, ...ids])]
+  }
+  return fields
+}
 const clearKey = ref(false),
   usage = ref(false),
   serverTools = ref(false),
@@ -64,7 +99,7 @@ const filtered = computed(() =>
     .sort((a, b) => Number(b.provider_type === 'custom') - Number(a.provider_type === 'custom'))
 )
 const models = computed(() =>
-  available.value.filter((id) => id.toLowerCase().includes(filter.value.toLowerCase()))
+  choices.value.filter((id) => id.toLowerCase().includes(filter.value.toLowerCase()))
 )
 const labels: Record<string, string> = { custom: '自定义兼容接口', unsloth_studio: '远程 Studio' }
 const path = (p: any) => root + esc(p.id)
@@ -98,6 +133,15 @@ function start(p: any, existing?: any) {
     ...new Set<string>([...(existing?.available_models || []), ...p.default_models, ...selected.value]),
   ]
   manual.value = (existing?.manual_models || []).join('\n')
+  selectKind('chat')
+  for (const group of mediaKinds) {
+    const state = media[group]
+    state.selected = [...(existing?.[group + '_models'] || [])]
+    state.available = [
+      ...new Set<string>([...(existing?.['available_' + group + '_models'] || []), ...state.selected]),
+    ]
+    state.manual = ''
+  }
   headers.value =
     existing && Object.keys(existing.extra_headers || {}).length
       ? JSON.stringify(existing.extra_headers, null, 2)
@@ -156,9 +200,26 @@ function checkConnection(fetchModels = false) {
       })
       return
     }
-    const r = await api(root + 'models', config)
+    const withMedia = mediaEnabled.value
+    const data = await api(root + 'models', withMedia ? { ...config, include_media_models: true } : config)
+    filter.value = ''
+    const r = Array.isArray(data) ? data : data.models
     available.value = [...new Set<string>([...r.map((x: any) => x.id), ...selected.value])]
-    result.value = { success: true, message: '发现 ' + r.length + ' 个模型，请勾选要在桌面端使用的模型。' }
+    if (!withMedia || Array.isArray(data)) {
+      result.value = { success: true, message: '发现 ' + r.length + ' 个模型，请勾选要在桌面端使用的模型。' }
+      return
+    }
+    for (const group of mediaKinds) {
+      const state = media[group]
+      const ids = data[group + '_models'] as string[]
+      if (!state.available.length) state.selected = [...ids]
+      if (!data.media_warning) state.available = [...new Set([...ids, ...state.selected])]
+    }
+    result.value = {
+      success: !data.media_warning,
+      message: data.media_warning ||
+        `已读取 ${r.length} 个通用模型、${data.image_models.length} 个生图模型、${data.video_models.length} 个视频模型。`,
+    }
   })
 }
 function save() {
@@ -180,6 +241,7 @@ function save() {
       models: selected.value,
       available_models: available.value,
       manual_models: lines(manual.value),
+      ...mediaFields(),
       ...(prev
         ? { ...(withAPIKey.value ? { clear_api_key: clearKey.value } : {}) }
         : { provider_type: kind.value }),
@@ -249,9 +311,9 @@ function login(mode: string) {
     timer = window.setTimeout(updateFlow, Math.max(1, flow.value.interval || 2) * 1000)
   })
 }
-function setAll(checked: boolean) {
+function setAll(all: boolean) {
   const ids = new Set(models.value)
-  selected.value = checked ? [...new Set([...selected.value, ...ids])] : selected.value.filter((x) => !ids.has(x))
+  checked.value = all ? [...new Set([...checked.value, ...ids])] : checked.value.filter((x) => !ids.has(x))
 }
 </script>
 <template>
@@ -276,7 +338,7 @@ function setAll(checked: boolean) {
         </button>
       </div>
     </div>
-    <p class="hint">接入云端模型、本地 Ollama 或兼容 OpenAI 的服务，在对话、任务与翻译中使用。</p>
+    <p class="hint">接入云端模型、本地 Ollama 或兼容 OpenAI 的服务，在对话、多媒体、任务与翻译中使用。</p>
     <p v-if="!studioConnected()" class="hint">
       本机可直接使用以下兼容接口。其他提供商与账户登录需要
       <button @click="navigate('runtime')">启动 Studio</button>
@@ -289,6 +351,8 @@ function setAll(checked: boolean) {
             <h3 class="truncate">{{ p.display_name }}</h3>
             <span class="hint">
               {{ p.provider_type }} · {{ p.models?.length || 0 }} 个模型
+              <template v-if="p.native && p.image_models?.length"> · {{ p.image_models.length }} 个生图模型</template>
+              <template v-if="p.native && p.video_models?.length"> · {{ p.video_models.length }} 个视频模型</template>
               {{ p.shared_by_owner ? '· 共享连接' : '' }}
             </span>
           </div>
@@ -332,6 +396,15 @@ function setAll(checked: boolean) {
             </button>
           </template>
           <div class="fill" />
+          <template v-for="group in mediaKinds" :key="group">
+            <button
+              v-if="p.native && p.is_enabled && p[group + '_models']?.length"
+              class="secondary"
+              @click="navigate('media', { type: group, provider: p.id, model: p[group + '_models'][0] })"
+            >
+              {{ group === 'image' ? '生成图片' : '生成视频' }}
+            </button>
+          </template>
           <button
             v-if="p.is_enabled && (p.models[0] || p.manual_models?.[0])"
             class="secondary"
@@ -445,24 +518,54 @@ function setAll(checked: boolean) {
         <p v-else-if="isSubscription" class="callout">
           保存后使用供应商的登录页面完成授权。该连接由当前 Studio 运行时管理。
         </p>
-        <p v-if="catalog.native" class="hint">选择模型后，测试连接会发送一条简短请求，可能产生费用。附加请求头仅用于非敏感信息。</p>
+        <p v-if="catalog.native" class="hint">测试连接仅使用通用模型，可能产生费用。附加请求头仅用于非敏感信息。</p>
         <div v-if="result" :class="result.success ? 'callout' : 'failure'">{{ result.message }}</div>
-        <div v-if="available.length" class="stack">
+        <div v-if="mediaEnabled" class="tools" aria-label="模型用途">
+          <button
+            type="button"
+            :aria-pressed="modelKind === 'chat'"
+            :class="{ primary: modelKind === 'chat' }"
+            @click="selectKind('chat')"
+          >
+            通用模型 · {{ available.length }}
+          </button>
+          <button
+            v-for="group in mediaKinds"
+            :key="group"
+            type="button"
+            :aria-pressed="modelKind === group"
+            :class="{ primary: modelKind === group }"
+            @click="selectKind(group)"
+          >
+            {{ mediaLabels[group] }} · {{ media[group].available.length }}
+          </button>
+        </div>
+        <div v-if="choices.length" class="stack">
           <div class="tools">
-            <h3>选择模型 · {{ selected.length }}</h3>
+            <h3>选择模型 · {{ checked.length }}</h3>
             <div class="fill" />
-            <input v-if="available.length > 6" type="search" placeholder="筛选模型" v-model="filter" />
+            <input v-if="choices.length > 6" type="search" placeholder="筛选模型" v-model="filter" />
             <button type="button" @click="setAll(true)">全选</button>
             <button type="button" @click="setAll(false)">取消选择</button>
           </div>
           <div class="modelset">
             <label class="check" v-for="m in models" :key="m">
-              <input type="checkbox" v-model="selected" :value="m" />
+              <input type="checkbox" v-model="checked" :value="m" />
               <span>{{ m }}</span>
             </label>
           </div>
         </div>
-        <label v-if="catalog.model_ids_editable && !isSubscription">
+        <template v-if="activeMedia">
+          <p class="hint">
+            {{ choices.length ? '勾选并保存后，可在多媒体中下拉选择。' : '暂无可选模型，请读取模型或手动添加。' }}
+            {{ modelKind === 'image' ? '生图默认使用 /images/generations，本机 Magpie 的千问图像 3.0 Pro 优先使用百炼原生接口。' : '视频使用 /videos 接口。' }}
+          </p>
+          <label>
+            手动添加{{ modelKind === 'image' ? '生图' : '视频' }}模型 ID
+            <textarea v-model="activeMedia.manual" placeholder="每行一个" rows="2"></textarea>
+          </label>
+        </template>
+        <label v-else-if="catalog.model_ids_editable && !isSubscription">
           手动添加模型 ID
           <textarea v-model="manual" placeholder="每行一个" rows="2"></textarea>
         </label>
@@ -591,7 +694,7 @@ function setAll(checked: boolean) {
 .modelset {
   display: grid;
   gap: 8px;
-  max-height: 185px;
+  max-height: min(225px, 36vh);
   overflow: auto;
   background: var(--soft);
   border-radius: 10px;

@@ -119,7 +119,7 @@ func (c connection) json(body io.Reader) (M, error) {
 	return data, nil
 }
 
-func (c connection) models(ctx context.Context) ([]M, error) {
+func (c connection) modelEntries(ctx context.Context) ([]any, error) {
 	res, e := c.request(ctx, "/models", nil)
 	if e != nil {
 		return nil, e
@@ -133,6 +133,18 @@ func (c connection) models(ctx context.Context) ([]M, error) {
 	if !ok {
 		return nil, badReply
 	}
+	return items, nil
+}
+
+func (c connection) models(ctx context.Context) ([]M, error) {
+	items, err := c.modelEntries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return modelIDs(items), nil
+}
+
+func modelIDs(items []any) []M {
 	out := []M{}
 	seen := map[string]bool{}
 	for _, v := range items {
@@ -142,7 +154,7 @@ func (c connection) models(ctx context.Context) ([]M, error) {
 			seen[id] = true
 		}
 	}
-	return out, nil
+	return out
 }
 
 func (c connection) payload(m M) (M, error) {

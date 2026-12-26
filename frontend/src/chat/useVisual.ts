@@ -14,6 +14,13 @@ import {
 } from './media'
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+interface MediaProvider extends Provider {
+  image_models?: string[]
+  video_models?: string[]
+  has_image_catalog?: boolean
+  has_video_catalog?: boolean
+  loopback?: boolean
+}
 interface Adapter {
   id: string
   display_name: string
@@ -99,10 +106,14 @@ export function useVisual(kind: 'image' | 'video') {
   const memory = ref('auto')
   const extraLoad = ref('')
   const extraGenerate = ref('')
-  const providers = ref<Provider[]>([])
+  const providers = ref<MediaProvider[]>([])
   const providerId = ref('')
   const provider = computed(() => providers.value.find((p) => p.id === providerId.value))
   const online = computed(() => native && !!providerId.value)
+  const mediaKey = video ? 'video_models' : 'image_models'
+  const providerModels = computed(() => provider.value?.[mediaKey] || [])
+  const hasCatalog = computed(() => video ? provider.value?.has_video_catalog : provider.value?.has_image_catalog)
+  const readingModels = ref(false)
   const catalog = ref<CatalogItem[]>([])
   const prompt = ref('')
   const negative = ref('')
@@ -268,13 +279,20 @@ export function useVisual(kind: 'image' | 'video') {
     try {
       const [list, sources] = await Promise.all([
         api<{ models: CatalogItem[] }>('/api/inference/media/catalog'),
-        api<Provider[]>(native ? '/api/inference/media/providers' : '/api/providers/').catch(() => []),
+        api<MediaProvider[]>(native ? '/api/inference/media/providers' : '/api/providers/').catch(() => []),
         sync(!working.value && !model.value),
         refreshQueue(),
       ])
       if (destroyed || ticket !== sequence) return
       catalog.value = list.models.filter((m) => m.kind === kind)
+      const previous = providerModels.value
       providers.value = sources.filter((p) => p.is_enabled && (!native || p.native))
+      if (online.value && !working.value && provider.value && (params.type || 'image') === kind) {
+        const removed = previous.includes(model.value) && !providerModels.value.includes(model.value)
+        if (!model.value || (hasCatalog.value && removed && !params.model))
+          model.value = providerModels.value[0] || ''
+        void readLocalModels()
+      }
     } catch (e) {
       failed.value = humanError(e)
     }
@@ -325,9 +343,32 @@ export function useVisual(kind: 'image' | 'video') {
     failed.value = ''
   })
 
+  // Older local providers may only have chat models saved. Discover media
+  // on selection without writing settings or overriding an explicit deselection.
+  let modelRequest = 0
+  async function readLocalModels() {
+    const ticket = ++modelRequest
+    readingModels.value = false
+    const source = provider.value
+    if (!source?.loopback || providerModels.value.length || hasCatalog.value) return
+    readingModels.value = true
+    try {
+      const data = await api('/api/providers/models', { provider_id: source.id, include_media_models: true })
+      if (destroyed || ticket !== modelRequest || source !== provider.value) return
+      source[mediaKey] = data[mediaKey] || []
+      if (!model.value && !working.value) model.value = providerModels.value[0] || ''
+      if (data.media_warning) failed.value = data.media_warning
+    } catch (error) {
+      if (ticket === modelRequest && source === provider.value) failed.value = humanError(error)
+    } finally {
+      if (ticket === modelRequest) readingModels.value = false
+    }
+  }
+
   function switchProvider() {
-    model.value = providerId.value ? '' : status.value.repo_id || ''
+    model.value = providerId.value ? providerModels.value[0] || '' : status.value.repo_id || ''
     if (!native) return
+    void readLocalModels()
     file.value = ''
     if (video) {
       if (providerId.value) {
@@ -690,6 +731,9 @@ export function useVisual(kind: 'image' | 'video') {
     providers,
     providerId,
     provider,
+    providerModels,
+    readingModels,
+    readLocalModels,
     catalog,
     prompt,
     negative,

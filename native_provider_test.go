@@ -7,6 +7,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	"image/png"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -85,6 +87,42 @@ func TestProviderBrowser(t *testing.T) {
 	if e != nil || a.State().PID != 0 {
 		t.Fatal(e)
 	}
+}
+
+func TestMediaProviderBrowser(t *testing.T) {
+	if os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
+		t.Skip("requires isolated Chromium")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("BQTRAIN_PYTHON", "")
+	var pic bytes.Buffer
+	if err := png.Encode(&pic, image.NewRGBA(image.Rect(0, 0, 32, 32))); err != nil {
+		t.Fatal(err)
+	}
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			fmt.Fprint(w, `{"data":[{"id":"chat","magpie_label":"Chat","modalities":{"input":["image","video"],"output":["text"]}}]}`)
+		case "/mcp/magpie/image":
+			fmt.Fprint(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[
+				{"name":"generate_image","inputSchema":{"properties":{"model":{"enum":["demo/paint","demo/draw"]}}}},
+				{"name":"generate_video","inputSchema":{"properties":{"model":{"enum":["demo/movie"]}}}}
+			]}}`)
+		case "/v1/images/generations":
+			var m data
+			if json.NewDecoder(r.Body).Decode(&m) != nil || m["model"] != "demo/draw" || m["prompt"] != "fixture" {
+				t.Error("wrong image selection", m)
+			}
+			json.NewEncoder(w).Encode(data{"data": []data{{"b64_json": pic.Bytes()}}})
+		default:
+			t.Error("unexpected provider request", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer endpoint.Close()
+	a := localApp(t, t.TempDir(), studio.Config{StudioInference: true})
+	call(t, a, "/api/providers/", "POST", data{"provider_type": "custom", "api_type": "responses", "base_url": endpoint.URL + "/v1", "display_name": "magpie", "models": []string{"chat"}})
+	browserFixture(t, a, "media-provider")
 }
 
 func TestNativeProviderLifecycle(t *testing.T) {
