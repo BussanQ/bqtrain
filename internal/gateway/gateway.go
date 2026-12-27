@@ -3,19 +3,15 @@
 package gateway
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
-	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
-
-	"bqtrain/internal/studio"
 )
 
 type Gateway struct {
@@ -23,24 +19,17 @@ type Gateway struct {
 	Base   string
 	key    string
 	host   string
-	client *studio.Client
-	local  func(http.ResponseWriter, *http.Request) *studio.Client
+	local  http.HandlerFunc
 }
 
-func Open(client *studio.Client) (*Gateway, error) {
-	return open(client, nil)
-}
-func OpenLocal(route func(http.ResponseWriter, *http.Request) *studio.Client) (*Gateway, error) {
-	return open(nil, route)
-}
-func open(client *studio.Client, route func(http.ResponseWriter, *http.Request) *studio.Client) (*Gateway, error) {
+func OpenLocal(route http.HandlerFunc) (*Gateway, error) {
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
 	key := make([]byte, 32)
 	rand.Read(key)
-	g := &Gateway{local: route, host: listener.Addr().String(), client: client, key: "/" + base64.RawURLEncoding.EncodeToString(key)}
+	g := &Gateway{local: route, host: listener.Addr().String(), key: "/" + base64.RawURLEncoding.EncodeToString(key)}
 	g.Base = "http://" + g.host + g.key
 	g.server = http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 65536}
 	go g.server.Serve(listener)
@@ -49,15 +38,12 @@ func open(client *studio.Client, route func(http.ResponseWriter, *http.Request) 
 
 func (g *Gateway) Close() {
 	g.server.Close()
-	if g.client != nil {
-		g.client.Close()
-	}
 }
 
 // The save dialog uses exactly the same route and session as the webview,
 // including when the Python service is absent. Keep the capability on loopback.
 func (g *Gateway) Download(ctx context.Context, path, body string) (*http.Response, error) {
-	if !studio.ValidPath(path) {
+	if !ValidPath(path) {
 		return nil, errors.New("无效的下载路径")
 	}
 	method := http.MethodGet
@@ -81,7 +67,7 @@ func (g *Gateway) Download(ctx context.Context, path, body string) (*http.Respon
 	return res, nil
 }
 
-const headers = "Content-Type, Accept, Range, X-Unsloth-Events, X-HF-Token, X-Unsloth-HF-Token, Last-Event-ID, X-Request-ID, X-Unsloth-Device-Id, X-Unsloth-Project-Access, X-Unsloth-Native-Path-Lease"
+const headers = "Content-Type, Accept, Range, X-BQTrain-Events, X-HF-Token, Last-Event-ID, X-Request-ID"
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Host != g.host || !strings.HasPrefix(r.URL.EscapedPath(), g.key+"/") {
@@ -106,7 +92,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Content-Disposition, X-Request-ID, Retry-After, Link")
 	switch r.Method {
 	case http.MethodOptions:
-		w.Header().Set("Access-Control-Allow-Headers", headers+", X-BQ-Studio")
+		w.Header().Set("Access-Control-Allow-Headers", headers)
 		w.Header().Set("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE")
 		w.Header().Set("Access-Control-Max-Age", "300")
 		w.WriteHeader(204)
@@ -117,7 +103,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := strings.TrimPrefix(r.URL.RequestURI(), g.key)
-	if !studio.ValidPath(path) {
+	if !ValidPath(path) {
 		http.NotFound(w, r)
 		return
 	}
@@ -129,65 +115,30 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.Add(key, v)
 		}
 	}
-	explicit := r.Header.Get("X-BQ-Studio") == "1"
 	r.Header = h
 	r.URL, _ = url.ParseRequestURI(path)
-	if r.ContentLength > 0 && r.ContentLength <= 1<<20 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
-		data, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, "Request interrupted", 400)
-			return
-		}
-		r.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }
-		r.Body, _ = r.GetBody()
+	r.RequestURI = path
+	g.local(&localWriter{w}, r)
+}
+
+// The application only serves data. Never let a handler redirect the webview
+// or install a cookie on another loopback service.
+type localWriter struct{ http.ResponseWriter }
+
+func (w *localWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *localWriter) WriteHeader(code int) {
+	w.Header().Del("Set-Cookie")
+	if code >= 300 && code < 400 && code != http.StatusNotModified {
+		w.Header().Del("Location")
+		code = http.StatusBadGateway
 	}
-	client := g.client
-	if g.local != nil {
-		if explicit {
-			r.Header.Set("X-BQ-Studio", "1")
-		}
-		client = g.local(w, r)
-		r.Header.Del("X-BQ-Studio")
-		if client == nil {
-			return
-		}
-	}
-	res, err := client.Do(r)
-	if err != nil {
-		if r.Context().Err() == nil {
-			http.Error(w, "Studio 连接中断，请在运行环境中检查服务", 502)
-		}
-		return
-	}
-	defer res.Body.Close()
-	if res.StatusCode >= 300 && res.StatusCode < 400 {
-		http.Error(w, "Studio 返回意外重定向，请检查请求路径", 502)
-		return
-	}
-	for _, key := range []string{"Content-Type", "Content-Length", "Content-Range", "Accept-Ranges", "Content-Disposition", "X-Request-ID", "Retry-After", "Content-Encoding", "Link"} {
-		if val := res.Header.Get(key); val != "" {
-			w.Header().Set(key, val)
-		}
-	}
-	w.WriteHeader(res.StatusCode)
-	if strings.HasPrefix(res.Header.Get("Content-Type"), "text/event-stream") || strings.Contains(res.Header.Get("Content-Type"), "ndjson") {
-		ctl := http.NewResponseController(w)
-		_ = ctl.Flush()
-		buf := make([]byte, 32768)
-		for {
-			n, e := res.Body.Read(buf)
-			if n > 0 {
-				if _, err = w.Write(buf[:n]); err != nil {
-					return
-				}
-				if err = ctl.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
-					return
-				}
-			}
-			if e != nil {
-				return
-			}
-		}
-	}
-	_, _ = io.Copy(w, res.Body)
+	w.ResponseWriter.WriteHeader(code)
+}
+func (w *localWriter) Write(b []byte) (int, error) {
+	w.Header().Del("Set-Cookie")
+	return w.ResponseWriter.Write(b)
+}
+func (w *localWriter) Flush() {
+	w.Header().Del("Set-Cookie")
+	_ = http.NewResponseController(w.ResponseWriter).Flush()
 }

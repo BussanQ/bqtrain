@@ -134,7 +134,7 @@ test('媒体附件和工具轨迹按顺序重放，工具授权、知识库范�
   assert.equal(payload.confirm_tool_calls, true)
   assert.equal(payload.permission_mode, 'ask')
   assert.deepEqual(payload.mcp_server_ids, ['s'])
-  assert.equal(requestMessages([user], settings, remote)[0].content[2].studio_replay, undefined)
+  assert.equal(requestMessages([user], settings, remote)[0].content[2].replay, undefined)
   assert.equal(restoreSettings(defaults(), { permissionMode: 'full' }).permissionMode, 'ask')
   assert.ok(!Object.hasOwn(threadSettings(settings), 'maxTokens'))
 })
@@ -337,7 +337,7 @@ test('导入恢复分支，隔离原始标识、生成任务、权限、失效�
     'backup.json'
   )
   const { thread, messages } = data.conversations[0]
-  assert.equal(data.format, 'Studio')
+  assert.equal(data.format, 'BQTrain')
   assert.equal(data.conversations[0].projectID, 'p')
   assert.notEqual(thread.id, 't')
   assert.equal(thread.settings.temperature, defaults().temperature)
@@ -466,10 +466,10 @@ test('语音回复和历史音频重放遵循模型能力，只把最新录音�
   const payload = completionRequest(thread, input, speaking, settings, 'run', '')
   assert.equal(payload.messages[0].content[1].type, 'text')
   assert.equal(payload.messages[2].content[1].input_audio.data, 'BBBB')
-  assert.equal(payload.messages[2].content[1].studio_replay, undefined)
+  assert.equal(payload.messages[2].content[1].replay, undefined)
   assert.deepEqual(payload.modalities, ['text', 'audio'])
   const replay = completionRequest(thread, input, local, settings, 'run', '')
-  assert.equal(replay.messages[0].content[1].studio_replay, true)
+  assert.equal(replay.messages[0].content[1].replay, true)
   assert.equal(replay.modalities, undefined)
   const answer = { ...message('a', 'assistant'), content: [] }
   acceptEvent(

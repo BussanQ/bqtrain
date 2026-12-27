@@ -7,6 +7,7 @@ const serverFields = {
   learningRate: 'learning_rate',
   rank: 'lora_rank',
   resolution: 'resolution',
+  frames: 'num_frames',
   batchSize: 'train_batch_size',
   gradAccum: 'gradient_accumulation_steps',
   seed: 'seed',

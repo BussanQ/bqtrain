@@ -151,6 +151,7 @@ cp "$(dirname "$0")/test.png" "$2"
 	write("whisper-cli", []byte(`#!/bin/sh
 test -z "$MEDIA_CHILD_FORBIDDEN" || exit 1
 test "$1" = -m && test "$3" = -f && test -s "$4" || exit 2
+case " $* " in *" -ng "*) ;; *) exit 4 ;; esac
 while [ "$1" != -of ]; do test "$#" -gt 1 || exit 3; shift; done
 echo '{"result":{"language":"en"},"transcription":[{"text":"test","offsets":{"from":0,"to":500}}]}' > "$2.json"
 `))
@@ -189,9 +190,22 @@ echo '{"result":{"language":"en"},"transcription":[{"text":"test","offsets":{"fr
 	mediaCall(t, s, "POST", imageAPI+"unload", M{"expected_load_id": "stale"}, 400)
 	mediaResponse(t, s, "POST", imageAPI+"unload", M{"expected_load_id": "image"})
 	mediaCall(t, s, "POST", imageAPI+"generate", M{"prompt": "test"}, 400)
-	mediaResponse(t, s, "POST", audioAPI+"stt/load", M{"model": whisper, "engine": "gguf", "device": "cpu"})
+	if v := agentAPI(t, s, "GET", "settings/stt-device", nil, 200); v["device"] != "auto" {
+		t.Fatal(v)
+	}
+	agentAPI(t, s, "PUT", "settings/stt-device", M{"device": "invalid"}, 400)
+	agentAPI(t, s, "PUT", "settings/stt-device", M{"device": "cpu"}, 200)
+	if v := agentAPI(t, s, "GET", "settings/stt-device", nil, 200); v["device"] != "cpu" {
+		t.Fatal(v)
+	}
+	mediaResponse(t, s, "POST", audioAPI+"stt/load", M{"model": whisper, "engine": "gguf", "device": "auto"})
+	if x := s.selectedMedia("stt"); len(x.args) != 0 {
+		t.Fatal(x)
+	}
+	mediaResponse(t, s, "POST", audioAPI+"stt/unload?engine=gguf&model="+url.QueryEscape(whisper), nil)
+	mediaResponse(t, s, "POST", audioAPI+"stt/load", M{"model": whisper, "engine": "gguf", "device": "default"})
 	stt := mediaResponse(t, s, "GET", audioAPI+"stt/status", nil)
-	if obj(stt["gguf"])["loaded_model"] != whisper {
+	if obj(stt["gguf"])["loaded_model"] != whisper || obj(stt["gguf"])["device"] != "cpu" {
 		t.Fatal(stt)
 	}
 	src := mediaResponse(t, s, "POST", audioAPI+"inputs", waveFixture())

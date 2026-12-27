@@ -90,7 +90,7 @@ const activeThreads = computed(() =>
 const path = computed(() => root + '/' + esc(selected.value))
 const writable = computed(() => nativeOwner() && !!current.value && !current.value.archived)
 const localPicker = computed(
-  () => nativeOwner() || (!engine.value?.config.remote && engine.value?.platform !== 'windows')
+  () => nativeOwner() || (engine.value?.platform !== 'windows')
 )
 const tabs = { chat: '对话', files: '文件', sources: '资料与检索', git: '版本控制' }
 const popup = ref(''),
@@ -230,7 +230,7 @@ function attach() {
     const lease = nativeOwner()
       ? await desktop().PickWorkspaceFolder()
       : local
-        ? await desktop().PickFolderGrant()
+        ? await desktop().PickWorkspaceFolder()
         : ''
     if (target !== path.value) return
     if (local && !lease) return

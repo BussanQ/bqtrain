@@ -3,7 +3,7 @@ import { computed } from 'vue'
 import { ListChecks, Plus, Trash2 } from 'lucide-vue-next'
 import { reward, rewardTypes, type TrainForm } from './config'
 import Numbers from './Numbers.vue'
-const props = defineProps<{ form: TrainForm }>()
+const props = defineProps<{ form: TrainForm; device: string }>()
 const g = computed(() => props.form.grpo)
 const p = computed(() => props.form.preference)
 const obj = computed(() => props.form.objective)
@@ -55,7 +55,7 @@ const extract = {
             <option v-for="l in ['dapo', 'grpo', 'bnpo', 'dr_grpo']" :key="l">{{ l }}</option>
           </select>
         </label>
-        <label class="ft-label">
+        <label v-if="device === 'cuda'" class="ft-label">
           KL 惩罚截断
           <select v-model="g.kl_cap">
             <option value="">默认</option>

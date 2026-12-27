@@ -5,6 +5,7 @@ package gateway
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,14 +13,15 @@ import (
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
+	"bqtrain/internal/native"
 )
 
 // An opt-in exercise of the complete MLX path. The tiny model, synthetic
 // dataset and exported adapter all live in a new, short-lived workspace.
 func TestMLXWorkflow(t *testing.T) {
 	if os.Getenv("BQTRAIN_MLX_TEST") != "1" {
-		t.Skip("set BQTRAIN_MLX_TEST=1 with the Studio MLX environment installed")
+		t.Skip("set BQTRAIN_MLX_TEST=1 with the MLX environment installed")
 	}
 	cwd, err := os.Getwd()
 	if err != nil {
@@ -30,34 +32,23 @@ func TestMLXWorkflow(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(root)
-	cfg := studio.Config{}
-	py := studio.Interpreter(root, cfg)
+	cfg := hostenv.Config{}
+	py := hostenv.Interpreter(root, cfg)
 	if py == "" {
-		t.Fatal("no Studio interpreter found")
+		t.Fatal("no interpreter found")
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Minute)
 	defer cancel()
-	proc, pwd, err := studio.Launch(root, cfg, func(s string) {
-		if strings.Contains(s, "Traceback") || strings.Contains(s, "Error:") {
-			t.Log(s)
+	svc, err := native.New(ctx, root, cfg, func(line string) { t.Log(line) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Close()
+	g, err := OpenLocal(func(w http.ResponseWriter, r *http.Request) {
+		if !svc.Handle(w, r) {
+			http.NotFound(w, r)
 		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer proc.Stop()
-	origin, err := proc.WaitReady(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	client, err := studio.NewClient(origin)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = client.Login(ctx, "unsloth", pwd); err != nil {
-		t.Fatal(err)
-	}
-	g, err := Open(client)
 	if err != nil {
 		t.Fatal(err)
 	}

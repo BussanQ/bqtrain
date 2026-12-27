@@ -4,7 +4,7 @@ import { FolderOpen, FolderPlus, RefreshCw, Trash2, Clipboard, Trash } from 'luc
 import { api, confirmAction, copy, engine, notify, pick } from '../api'
 import { errorText, size } from './catalog'
 import CatalogDialog from './CatalogDialog.vue'
-import StudioFolder from './StudioFolder.vue'
+import FolderBrowser from './FolderBrowser.vue'
 
 interface Folder {
   id: number
@@ -56,7 +56,7 @@ async function read() {
   }
 }
 async function choose() {
-  if (engine.value?.config.remote || engine.value?.platform === 'windows') {
+  if (engine.value?.platform === 'windows') {
     browse.value = true
     return
   }
@@ -156,7 +156,7 @@ onMounted(read)
           <button class="link" :disabled="busy" @click="suggest">查找推荐位置</button>
         </div>
       </div>
-      <StudioFolder
+      <FolderBrowser
         v-if="browse"
         :initial="path.trim()"
         @close="browse = false"

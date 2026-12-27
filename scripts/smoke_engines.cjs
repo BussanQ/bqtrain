@@ -46,7 +46,6 @@ module.exports = async function verifyEngines(page, state, requests, errors) {
     window.go.main.App.Pick = async () => dir
     window.runtime = { ClipboardSetText: async text => { window.clip = text; return true } }
     window.calls = []
-    window.go.main.App.StartStudio = async () => window.calls.push('start')
   }, fixture)
   await openModels()
   await waitChoice('auto')
@@ -94,7 +93,7 @@ module.exports = async function verifyEngines(page, state, requests, errors) {
   await runtime()
   await waitChoice('mlx-lm')
   await page.waitForFunction(() => document.querySelector('.management form select')?.value === 'fit')
-  const port = page.locator('input[max="65535"]').first()
+  const port = page.locator('input[list="py-list"]').first()
   await port.fill('21234')
   await button('路径与更新').click()
   await button('选择目录').click()
@@ -196,46 +195,6 @@ module.exports = async function verifyEngines(page, state, requests, errors) {
   await quick.waitFor()
   await runtime()
   await waitChoice('mlx-lm')
-  await page.route(state.base + '/api/train/**', route => route.fulfill({ json: { phase: 'idle' } }))
-  await page.route(state.base + '/api/engines', route => route.fulfill({ json: [] }))
-  await page.evaluate(async () => {
-    const app = window.go.main.App
-    const state = window.fixtureState = structuredClone(await app.State())
-    app.State = async () => structuredClone(window.fixtureState)
-    state.python = 'fixture'
-    window.calls = []
-    app.StartStudio = async () => { window.calls.push('start'); state.pid = 42; state.managedLogin = true }
-    app.StopStudio = async () => { window.calls.push('stop'); state.pid = 0; state.managedLogin = false }
-  })
-  await button('启动 Studio').click()
-  await page.getByText('Studio 专属引擎', { exact: true }).waitFor()
-  await button('停止 Studio').click()
-  await waitChoice('mlx-lm')
-  assert.deepEqual(await page.evaluate(() => window.calls), ['start','stop'])
-  const privateRequests = []
-  await page.route(/\/api\/settings\/(default-engine|native-runtime|llama-cpp-path)/, route => {
-    privateRequests.push(route.request().url())
-    return route.abort()
-  })
-  for (const role of ['member','remote','locked']) {
-    await page.evaluate(async role => {
-      const state = window.fixtureState
-      state.pid = role === 'member' ? 52 : 0
-      state.ownerLocked = role === 'locked'
-      state.studioLogin = role === 'locked'
-      state.config.remote = role === 'remote' ? 'http://127.0.0.1' : ''
-    }, role)
-    if (role === 'locked') await page.getByText(/请先完成属主登录/).waitFor()
-    else {
-      if (role === 'remote') await page.getByText('远程 Studio · 运行中', { exact: true }).waitFor()
-      await page.getByText(/当前仅管理所连接的 Studio 服务/).waitFor()
-    }
-    assert.equal(await choice.count(), 0)
-    assert.equal(await button('配置 Python').count(), 0)
-    assert.equal(await folder.count(), 0)
-    assert.equal(await button('安装独立引擎').count(), 0)
-  }
-  assert.deepEqual(privateRequests, [])
   assert.deepEqual(errors, [])
-  console.log('Engine settings, dark/light narrow/wide, isolated install, path sync, preserved port, global inheritance and MLX library/quick/retry loads, Studio control and member/remote/locked isolation passed')
+  console.log('Native engine settings, install, paths, Python draft, defaults and model loads passed')
 }

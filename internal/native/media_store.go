@@ -54,7 +54,7 @@ func (s *Service) mediaRoot(kind string, write bool) (*os.Root, error) {
 		return nil, errMediaMissing
 	}
 	if kind == "transcript" {
-		return s.openDataFolder(filepath.Join("studio", a.location), write)
+		return s.openDataFolder(filepath.Join(s.dataDir, a.location), write)
 	}
 	dir, err := s.libraryDir(a.location, write)
 	if err != nil || a.subdir == "" {
@@ -160,7 +160,7 @@ func pngMediaSource(src io.Reader, meta M) (io.Reader, error) {
 	if _, err := io.ReadFull(src, header[:]); err != nil || string(header[:8]) != "\x89PNG\r\n\x1a\n" || string(header[8:16]) != "\x00\x00\x00\rIHDR" {
 		return nil, errors.New("图片必须为有效的 PNG 文件")
 	}
-	chunk := []byte("iTXtunsloth\x00\x00\x00\x00\x00")
+	chunk := []byte("iTXtbqtrain\x00\x00\x00\x00\x00")
 	body, err := json.Marshal(meta)
 	chunk = append(chunk, body...)
 	if err != nil || len(chunk) > 1<<20 {
@@ -198,7 +198,10 @@ func readPNGMedia(src io.Reader) (M, error) {
 		if _, err := io.ReadFull(r, buf); err != nil {
 			return nil, errMediaMissing
 		}
-		prefix := "unsloth\x00"
+		prefix := "bqtrain\x00"
+		if bytes.HasPrefix(buf[:n], []byte("unsloth\x00")) {
+			prefix = "unsloth\x00"
+		}
 		if kind == "iTXt" {
 			prefix += "\x00\x00\x00\x00"
 		}

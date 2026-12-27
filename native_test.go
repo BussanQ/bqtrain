@@ -13,17 +13,16 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 type data = map[string]any
 
-func localApp(t *testing.T, root string, cfg studio.Config) *App {
+func localApp(t *testing.T, root string, cfg hostenv.Config) *App {
 	t.Helper()
 	a := newApp(root)
 	a.ctx = t.Context()
@@ -58,7 +57,7 @@ func requestLocal(base, path, method string, m data, explicit bool) (int, string
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Origin", "http://127.0.0.1:5173")
 	if explicit {
-		req.Header.Set("X-BQ-Studio", "1")
+		req.Header.Set("X-BQTrain-Events", "1")
 	}
 	res, e := http.DefaultClient.Do(req)
 	if e != nil {
@@ -83,7 +82,7 @@ func TestNativeCold(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("BQTRAIN_PYTHON", "")
-	a := localApp(t, root, studio.Config{})
+	a := localApp(t, root, hostenv.Config{})
 	for _, p := range []string{
 		"system",
 		"system/live",
@@ -104,7 +103,7 @@ func TestNativeCold(t *testing.T) {
 		"hub/local",
 		"hub/active-downloads",
 		"hub/cached-gguf",
-		"hub/unsloth-models",
+		"hub/training-models",
 		"hub/cached-models",
 		"providers/",
 		"rag/knowledge-bases",
@@ -118,19 +117,14 @@ func TestNativeCold(t *testing.T) {
 	if !strings.Contains(call(t, a, "/api/health", "GET", nil), "modelscope") {
 		t.Fatal("ModelScope source lost")
 	}
-	for _, p := range []string{"train/status", "train/diffusion/status", "export/status", "inference/unknown"} {
-		status, _ := requestLocal(a.State().Base, "/api/"+p, "GET", nil, false)
-		if status != 503 {
-			t.Fatal(p, status)
-		}
+	for _, p := range []string{"train/status", "train/diffusion/status", "export/status", "train/runs", "train/hardware", "models/checkpoints"} {
+		call(t, a, "/api/"+p, "GET", nil)
+	}
+	if status, _ := requestLocal(a.State().Base, "/api/inference/unknown", "GET", nil, false); status != 404 {
+		t.Fatal(status)
 	}
 	if len(a.Logs()) != 0 || a.State().PID != 0 {
 		t.Fatal(a.Logs())
-	}
-	for range 2 {
-		if e := a.StartStudio(); e == nil {
-			t.Fatal("unexpected Studio")
-		}
 	}
 	if a.State().Phase != "running" {
 		t.Fatal(a.State())
@@ -144,7 +138,7 @@ func TestNativeCold(t *testing.T) {
 	if e := a.Stop(); e != nil {
 		t.Fatal(e)
 	}
-	a = localApp(t, root, studio.Config{})
+	a = localApp(t, root, hostenv.Config{})
 	if !strings.Contains(call(t, a, "/api/chat/threads/t/messages", "GET", nil), "问题") {
 		t.Fatal("lost history")
 	}
@@ -160,7 +154,7 @@ func TestNativeEngine(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("BQTRAIN_PYTHON", "")
-	a := localApp(t, root, studio.Config{LlamaDir: dir})
+	a := localApp(t, root, hostenv.Config{LlamaDir: dir})
 	call(t, a, "/api/hub/scan-folders", "POST", data{"path": file})
 	if !strings.Contains(call(t, a, "/api/hub/local", "GET", nil), file) {
 		t.Fatal("not inventoried")
@@ -222,98 +216,6 @@ func TestNativeEngine(t *testing.T) {
 	}
 }
 
-func TestNativeLazyStudio(t *testing.T) {
-	if os.Getenv("BQ_NATIVE_STUDIO") != "1" {
-		t.Skip("requires a Studio installation")
-	}
-	root := t.TempDir()
-	a := localApp(t, root, studio.Config{LlamaDir: os.Getenv("BQ_NATIVE_ENGINE")})
-	call(t, a, "/api/chat/threads", "POST", data{"id": "t", "title": "native-history", "modelType": "base", "createdAt": 10000, "updatedAt": 10000})
-	call(t, a, "/api/settings/hugging-face-token", "PUT", data{"token": "hf_synthetic_test_only"})
-	base := a.State().Base
-	var wg sync.WaitGroup
-	for _, p := range []string{"train/status", "export/status", "hub/datasets/local", "train/diffusion/status"} {
-		wg.Go(func() {
-			if err := a.StartStudio(); err != nil {
-				t.Error(err)
-				return
-			}
-			status, raw := requestLocal(base, "/api/"+p, "GET", nil, true)
-			if status != 200 {
-				t.Errorf("%s HTTP %d %.200s", p, status, raw)
-			} else {
-				t.Logf("%s %.140s", p, raw)
-			}
-		})
-	}
-	wg.Wait()
-	if a.State().PID == 0 || a.State().Phase != "running" || strings.Count(strings.Join(a.Logs(), "\n"), "正在按需启动 Studio") != 1 {
-		t.Fatal(a.State().Phase, a.Logs())
-	}
-	if !strings.Contains(call(t, a, "/api/chat/threads", "GET", nil), "native-history") {
-		t.Fatal("history not shared")
-	}
-	if !strings.Contains(call(t, a, "/api/settings/hugging-face-token", "GET", nil), `"has_token":true`) {
-		t.Fatal("token not shared")
-	}
-	call(t, a, "/api/settings/hugging-face-token", "DELETE", nil)
-	call(t, a, "/api/chat/threads/t/messages/u", "PUT", data{"id": "u", "threadId": "t", "role": "user", "content": []data{{"type": "text", "text": "studio-question"}}, "createdAt": 10001})
-	if file := os.Getenv("BQ_NATIVE_FIXTURE"); file != "" {
-		call(t, a, "/api/inference/load", "POST", data{"model_path": file, "max_seq_length": 512})
-		call(t, a, "/api/inference/chat-runs", "POST", data{
-			"threadId":           "t",
-			"runId":              "warm",
-			"assistantMessageId": "a",
-			"userMessageId":      "u",
-			"requestPayload":     data{"model": file, "messages": []data{{"role": "user", "content": "apple"}}, "temperature": 0, "max_tokens": 8},
-		})
-		if res := call(t, a, "/api/inference/chat-runs/warm/events?after=1", "POST", data{}); !strings.Contains(res, `"status":"completed"`) || strings.Contains(res, `"seq":1,`) {
-			t.Fatal(res)
-		}
-		if raw := call(t, a, "/api/chat/threads/t/messages/a", "GET", nil); !strings.Contains(raw, `"generationSettled":true`) {
-			t.Fatal(raw)
-		}
-	}
-	// Treat the isolated Studio as an independently managed remote. Closing
-	// the second desktop session must leave the owner's real process intact.
-	key, e := os.ReadFile(filepath.Join(root, "local.key"))
-	if e != nil {
-		t.Fatal(e)
-	}
-	remote := remoteApp(t, t.TempDir(), a.State().Origin, "unsloth", string(key))
-	if raw := call(t, remote, "/api/chat/threads/t/messages", "GET", nil); !strings.Contains(raw, "studio-question") {
-		t.Fatal("remote did not read Studio history")
-	}
-	for _, path := range []string{"export/status", "export/logs", "train/status", "hub/datasets/local"} {
-		call(t, remote, "/api/"+path, "GET", nil)
-	}
-	if e = remote.Stop(); e != nil {
-		t.Fatal(e)
-	}
-	call(t, a, "/api/export/status", "GET", nil)
-	if e := a.Stop(); e != nil {
-		t.Fatal(e)
-	}
-	a = localApp(t, root, studio.Config{})
-	if raw := call(t, a, "/api/chat/threads/t/messages", "GET", nil); !strings.Contains(raw, "studio-question") || a.State().PID != 0 {
-		t.Fatal(raw)
-	}
-	if e := a.Stop(); e != nil {
-		t.Fatal(e)
-	}
-	if e := os.Remove(filepath.Join(root, "local.key")); e != nil {
-		t.Fatal(e)
-	}
-	a = localApp(t, root, studio.Config{})
-	if code, _ := requestLocal(a.State().Base, "/api/scheduled-tasks", "GET", nil, true); code != 401 || !a.State().OwnerLocked {
-		t.Fatal("protected tasks are not locked", code)
-	}
-	if code, raw := requestLocal(a.State().Base, "/api/chat/threads", "GET", nil, false); code != 401 || strings.Contains(raw, "native-history") || a.State().PID != 0 {
-		t.Fatal(code, raw)
-	}
-
-}
-
 func TestNativeBrowser(t *testing.T) {
 	if os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
 		t.Skip("set BQ_NATIVE_PLAYWRIGHT to a Playwright module path")
@@ -356,9 +258,9 @@ func TestNativeBrowser(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("BQTRAIN_PYTHON", "")
-	a := localApp(t, t.TempDir(), studio.Config{LlamaDir: dir})
+	a := localApp(t, t.TempDir(), hostenv.Config{LlamaDir: dir})
 	call(t, a, "/api/settings/hub", "PUT", data{"hf_endpoint": mock.URL})
-	call(t, a, "/api/chat/settings", "PUT", data{"inferenceParams": data{"maxTokens": 8}})
+	call(t, a, "/api/chat/settings", "PUT", data{"inferenceParams": data{"maxTokens": 8, "temperature": 0}})
 	raw, _ := json.Marshal(a.State())
 	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
 	defer cancel()
@@ -388,7 +290,7 @@ func TestNativeDownload(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
-	a := localApp(t, root, studio.Config{})
+	a := localApp(t, root, hostenv.Config{})
 	const repo = "test/demo-GGUF"
 	const sha = "aabbccdd11223344"
 	payload := []byte("GGUF" + strings.Repeat("contents", 32768))
@@ -467,7 +369,7 @@ func TestNativeDownload(t *testing.T) {
 	if e := a.Stop(); e != nil {
 		t.Fatal(e)
 	}
-	a = localApp(t, root, studio.Config{})
+	a = localApp(t, root, hostenv.Config{})
 	if v := start(); v["generation"] == firstJob["generation"] {
 		t.Fatal("stale generation")
 	}
@@ -504,36 +406,6 @@ func TestNativeDownload(t *testing.T) {
 	}
 }
 
-func TestNativeRemote(t *testing.T) {
-	var calls atomic.Int32
-	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/auth/login" {
-			fmt.Fprint(w, `{"access_token":"fixture","refresh_token":"fixture"}`)
-			return
-		}
-		if r.Header.Get("Authorization") != "Bearer fixture" {
-			w.WriteHeader(403)
-			return
-		}
-		calls.Add(1)
-		fmt.Fprint(w, `{"remote":true}`)
-	}))
-	defer remote.Close()
-	root := t.TempDir()
-	a := remoteApp(t, root, remote.URL, "user", "mock")
-	for _, p := range []string{"inference/status", "hub/local", "system", "train/status", "export/status", "scheduled-tasks", "scheduled-tasks/runs", "hub/modelscope/api/models?search=test", "hub/modelscope/api/models/test/demo?blobs=true"} {
-		if raw := call(t, a, "/api/"+p, "GET", nil); !strings.Contains(raw, "remote") {
-			t.Fatal(raw)
-		}
-	}
-	if calls.Load() != 9 {
-		t.Fatal(calls.Load())
-	}
-	if _, e := os.Stat(filepath.Join(root, "studio")); !os.IsNotExist(e) {
-		t.Fatal("remote touched local workspace")
-	}
-}
-
 func TestNativePublicHub(t *testing.T) {
 	if os.Getenv("BQ_NATIVE_PUBLIC_HUB") != "1" {
 		t.Skip("requires public HF metadata access")
@@ -541,7 +413,7 @@ func TestNativePublicHub(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("HF_HUB_CACHE", "")
-	a := localApp(t, t.TempDir(), studio.Config{})
+	a := localApp(t, t.TempDir(), hostenv.Config{})
 	const repo = "unsloth/Qwen3-0.6B-GGUF"
 	if !strings.Contains(call(t, a, "/api/hub/proxy/native/api/models?author=unsloth&search=Qwen3-0.6B-GGUF&limit=8", "GET", nil), repo) {
 		t.Fatal("missing result")
@@ -557,22 +429,20 @@ func TestNativePublicHub(t *testing.T) {
 	}
 }
 
-func remoteApp(t *testing.T, root, origin, user, password string) *App {
+func browserFixture(t *testing.T, a *App, mode string) {
 	t.Helper()
-	a := newApp(root)
-	a.ctx = t.Context()
-	if e := a.Configure(studio.Config{Remote: origin}); e != nil {
-		t.Fatal(e)
+	raw, _ := json.Marshal(a.State())
+	timeout := 70 * time.Second
+	if mode == "splash" || mode == "decision-training" || mode == "training" {
+		timeout = 4 * time.Minute
 	}
-	if e := a.Start(); e != nil {
-		t.Fatal(e)
+	ctx, cancel := context.WithTimeout(t.Context(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "node", "scripts/smoke_native.cjs", mode)
+	cmd.Stdin = bytes.NewReader(raw)
+	out, e := cmd.CombinedOutput()
+	if e != nil {
+		t.Fatal(e, string(out), a.Logs())
 	}
-	t.Cleanup(func() { _ = a.Stop() })
-	for i := 0; i < 200 && a.State().Phase != "login"; i++ {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if e := a.Login(user, password); e != nil {
-		t.Fatal(e)
-	}
-	return a
+	t.Log(string(out))
 }

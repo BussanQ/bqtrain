@@ -6,35 +6,21 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
-
-	"bqtrain/internal/studio"
 )
 
 func fixture(t *testing.T, handler http.HandlerFunc) *Gateway {
 	t.Helper()
-	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/auth/login" {
-			fmt.Fprint(w, `{"access_token":"test-user","refresh_token":"test-refresh"}`)
-			return
-		}
-		if r.Header.Get("Authorization") != "Bearer test-user" || r.Header.Get("Cookie") != "" || r.Header.Get("Origin") != "" || r.Header.Get("X-Forwarded-For") != "" {
-			t.Error("unexpected upstream request headers")
+	g, err := OpenLocal(func(w http.ResponseWriter, r *http.Request) {
+		for _, key := range []string{"Authorization", "Cookie", "Origin", "X-Forwarded-For"} {
+			if r.Header.Get(key) != "" {
+				t.Error("unexpected request header", key)
+			}
 		}
 		handler(w, r)
-	}))
-	t.Cleanup(origin.Close)
-	c, err := studio.NewClient(origin.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = c.Login(context.Background(), "fixture", "fixture"); err != nil {
-		t.Fatal(err)
-	}
-	g, err := Open(c)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -45,7 +31,7 @@ func fixture(t *testing.T, handler http.HandlerFunc) *Gateway {
 func TestGatewayStream(t *testing.T) {
 	release := make(chan struct{})
 	g := fixture(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.RequestURI() != "/api/inference/chat/completions?test=1" || r.Header.Get("X-Unsloth-Events") != "1" {
+		if r.URL.RequestURI() != "/api/inference/chat/completions?test=1" || r.Header.Get("X-BQTrain-Events") != "1" {
 			t.Error("lost SSE request parameters")
 		}
 		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
@@ -63,7 +49,7 @@ func TestGatewayStream(t *testing.T) {
 	defer cancel()
 	r, _ := http.NewRequestWithContext(ctx, "POST", g.Base+"/api/inference/chat/completions?test=1", strings.NewReader("{}"))
 	r.Header.Set("Content-Type", "application/json")
-	r.Header.Set("X-Unsloth-Events", "1")
+	r.Header.Set("X-BQTrain-Events", "1")
 	r.Header.Set("Origin", "wails://wails")
 	r.Header.Set("Authorization", "unused")
 	r.Header.Set("Cookie", "discard=1")
@@ -156,12 +142,11 @@ func TestGatewayDownload(t *testing.T) {
 		}
 		io.WriteString(w, value)
 	})
-	local, err := OpenLocal(func(w http.ResponseWriter, r *http.Request) *studio.Client {
+	local, err := OpenLocal(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != "GET" || r.URL.RequestURI() != "/api/download?entry=4" {
 			t.Error("wrong local route")
 		}
 		io.WriteString(w, value)
-		return nil
 	})
 	if err != nil {
 		t.Fatal(err)

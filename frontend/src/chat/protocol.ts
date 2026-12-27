@@ -1,4 +1,4 @@
-import type { ChatMetrics, StudioMetrics } from './metrics.ts'
+import type { ChatMetrics, LegacyMetrics } from './metrics.ts'
 import { separateSources, type Reference } from './retrieval.ts'
 
 /** Wire formats shared by the conversation, generation and history panels. */
@@ -178,7 +178,7 @@ export interface Message {
   createdAt: number
   content: Part[]
   attachments?: Attachment[] | null
-  metadata?: StudioMetrics & {
+  metadata?: LegacyMetrics & {
     generationRunId?: string
     generationSeq?: number
     generationStatus?: string
@@ -416,7 +416,7 @@ function inputParts(m: Message, model: Model, latest: boolean): unknown[] {
     if (p.type === 'audio' && p.audio?.data) {
       // Non-replay engines lift audio from every message onto the newest turn.
       if (!latest && !replay) out.push({ type: 'text', text: '[本轮未重放历史音频]' })
-      else out.push({ type: 'input_audio', input_audio: p.audio, studio_replay: replay || undefined })
+      else out.push({ type: 'input_audio', input_audio: p.audio, replay: replay || undefined })
     }
     if (p.type === 'file' && /^video\//.test(p.mimeType)) {
       out.push({
@@ -558,7 +558,7 @@ export function completionRequest(
           sandbox_level: 'high',
           tool_call_timeout: s.toolTimeout,
           max_tool_calls_per_message: s.toolLimit,
-          studio_tool_history: true,
+
           mcp_server_ids: mcp ? s.mcpChatServerIds : undefined,
           run_tools_locally: provider ? !provider.remote_tools_only : undefined,
           sandbox_attachments: s.codeToolsEnabled

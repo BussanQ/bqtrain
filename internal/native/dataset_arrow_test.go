@@ -94,7 +94,7 @@ func TestDatasetProcessedCaches(t *testing.T) {
 	dir := join(cache, "zh", "0.0.0", fixtureDatasetRev)
 	putArrowFixture(t, dir, data)
 	key := func(name string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(name)))[:32] }
-	app := join(s.root, "studio", "cache", "hf-datasets", "snapshot-loads", key(s.cache()), key(fixtureDataset), fixtureDatasetRev)
+	app := join(s.root, "workspace", "cache", "hf-datasets", "snapshot-loads", key(s.cache()), key(fixtureDataset), fixtureDatasetRev)
 	putArrowFixture(t, join(app, "data", "qa", "zh", "0.0.0", "abc1234"), data)
 	m := M{"version": 1, "complete": true, "repo_id": fixtureDataset, "hub_cache": s.cache(), "commit_hash": fixtureDatasetRev}
 	if err := os.WriteFile(join(app, "metadata.json"), []byte(encode(m)), 0600); err != nil {

@@ -65,7 +65,7 @@ func (s *Service) processedDatasets(ctx context.Context, repo, selected, rev str
 			}
 		}
 	}
-	const local = "studio/cache/hf-datasets/snapshot-loads"
+	local := s.dataDir + "/cache/hf-datasets/snapshot-loads"
 	localRoot := join(s.root, local)
 	if selected != "" && !beneath(localRoot, selected) {
 		return out

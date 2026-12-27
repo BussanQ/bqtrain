@@ -1,4 +1,4 @@
-import { compact, id, shortName, type Json } from './config.ts'
+import { compact, id, shortName } from './config.ts'
 
 export type SourceKind = 'text' | 'diffusion' | 'q4nx'
 export const formats = {
@@ -16,8 +16,18 @@ export const formats = {
   nvfp4: 'NVFP4',
 }
 export type Method = keyof typeof formats
-export const cudaMethods: Method[] = ['fp8', 'fp8_static', 'w8a8', 'w4a16', 'mxfp4', 'mxfp8', 'nvfp4']
-export const torchMethods: Method[] = ['torchao_fp8', 'torchao_int8', 'qat']
+export const compressionMethods: Method[] = [
+  'torchao_fp8',
+  'torchao_int8',
+  'fp8',
+  'fp8_static',
+  'w8a8',
+  'w4a16',
+  'mxfp4',
+  'mxfp8',
+  'nvfp4',
+]
+export const needsCalibration = (m: Method) => m === 'nvfp4' || m === 'fp8_static'
 export const ggufTypes = [
   'Q4_K_M',
   'Q5_K_M',
@@ -78,6 +88,8 @@ export function options() {
     sparsity: 0.25,
     samples: 512,
     dataset: '',
+    calibrationFile: '',
+    calibrationSamples: 128,
     directory: '',
     push: false,
     repo: '',
@@ -108,31 +120,22 @@ export interface Adapter {
   families?: string[]
 }
 export interface Platform {
+  q4nx_converter?: boolean
   device_backend?: string
   export_supported?: boolean
   adapter_export_supported?: boolean
-  torchao_export_supported?: boolean
   export_unsupported_message?: string
 }
 export interface Probe {
   ready: boolean
-  needs_consent: boolean
-  consent_kind?: string
-  install_summary?: string
+  methods: Method[]
   blocked_reason?: string
-  offline?: boolean
-  autoinstall_disabled?: boolean
+  torch?: string
+  transformers?: string
 }
 export interface Analysis {
-  decision?: {
-    layout: string
-    eligible?: boolean
-    reason?: string
-    quantizations: string[]
-    default_quantization: string
-    output_dir: string
-    existing_export?: Json
-  }
+  mlx_4bit?: boolean
+  decision?: { layout: string; adapter: boolean }
   diffusion_lm?: { profile: string; disabled_methods: string[]; reason?: string }
   num_experts?: number
   top_k?: number
@@ -180,8 +183,8 @@ export function localLoraId(path: string, list: Adapter[]) {
   return list.find((a) => a.id === path || a.id === name)?.id || list.find((a) => a.id === stem)?.id || stem
 }
 
-export const usesCompressor = (f: ExportForm) =>
-  f.source === 'text' && !f.original && f.merged && f.methods.some((m) => cudaMethods.includes(m))
+export const calibrating = (f: ExportForm) =>
+  f.source === 'text' && !f.original && f.merged && f.methods.some(needsCalibration)
 export const needsMatrix = (f: ExportForm) => f.gguf && f.quants.some((q) => q.startsWith('IQ'))
 export const canNpu = (f: ExportForm) => f.quants.some((q) => ['Q4_0', 'Q4_1', 'Q4_K_M'].includes(q))
 export const canReap = (f: ExportForm) => f.source === 'text' && (f.original || f.gguf || f.merged)
@@ -214,6 +217,7 @@ export function plan(f: ExportForm): ExportItem[] {
   const push = f.source === 'text' && f.push
   return items.map((item) => ({
     ...item,
+    label: item.label + (f.reap && canReap(f) && item.key !== 'lora' ? ' · REAP' : ''),
     path: items.length === 1 ? directory : directory.replace(/[\\/]+$/, '') + '/' + item.key,
     repo: push ? f.repo.trim() + (items.length > 1 ? '-' + item.key : '') : '',
   }))
@@ -232,6 +236,7 @@ export function issue(f: ExportForm, platform?: Platform, a?: Analysis): string 
   )
   if (invalidPath) return '保存位置不能为空或包含父目录、换行、过长的路径段'
   if (f.source === 'q4nx') {
+    if (platform?.q4nx_converter === false) return '请先配置独立的 FastFlowLM 转换器'
     if (!/\.gguf$/i.test(inputName(f))) return '请选择以 .gguf 结尾的文件'
     if (f.ggufFrom === 'hub' && !f.ggufRepo.trim()) return '请填写 GGUF 所在仓库'
     if (!f.base.trim()) return '请填写提供配置和分词器的基础模型'
@@ -249,6 +254,9 @@ export function issue(f: ExportForm, platform?: Platform, a?: Analysis): string 
   if (f.offload === 'manual' && (!Number.isInteger(f.layers) || f.layers < 0 || f.layers > 1024))
     return '卸载层数应为 0 到 1,024 的整数'
   if (f.reap && canReap(f)) {
+    if (!f.original && f.merged && f.methods.some((m) => m !== 'fp16'))
+      return 'REAP 仅支持 16 位合并，请取消 QAT、4 位或其他压缩方法'
+    if (!f.dataset.trim()) return '请指定 REAP 校准文件或 Hub 数据集 ID'
     if (!Number.isFinite(f.sparsity) || f.sparsity <= 0 || f.sparsity >= 1) return '裁剪比例必须大于 0 且小于 1'
     if (!Number.isInteger(f.samples) || f.samples < 8 || f.samples > 4096)
       return '校准样本数应为 8 到 4,096 的整数'
@@ -256,24 +264,27 @@ export function issue(f: ExportForm, platform?: Platform, a?: Analysis): string 
       return '剩余专家数小于路由选择数'
   }
   if (a?.decision) {
-    if (a.decision.eligible === false) return a.decision.reason || '当前决策模型不支持导出'
-    if (!f.gguf || f.original || f.merged || f.adapter) return '当前决策模型仅支持 GGUF 导出'
-    if (f.quants.some((q) => !a.decision!.quantizations.includes(q))) return '所选量化方法不适用于当前决策模型'
+    if (f.gguf || f.adapterGguf || f.reap || f.methods.some((m) => m !== 'fp16'))
+      return '结构化决策模型请导出原生适配器或 16 位合并权重'
+    if (f.adapter && !f.original && (!a.decision.adapter || f.adapterFormat)) return '请选择包含决策头的原生适配器'
+    if (f.original && a.decision.adapter) return '请选择合并模型，保留已训练的决策头'
   }
   if (f.original) return ''
   if (f.merged) {
     if (!f.methods.length) return '请选择合并精度'
     if (f.methods.includes('qat') && (f.reap || f.precision === '4'))
       return 'QAT 需要 16 位基础模型，且无法同时裁剪专家'
-    if (f.methods.some((m) => torchMethods.includes(m)) && platform?.torchao_export_supported === false)
-      return '当前设备不支持 torchao 导出'
-    if (usesCompressor(f) && platform?.device_backend && platform.device_backend !== 'cuda')
-      return '此压缩格式需要 NVIDIA CUDA'
+    if (calibrating(f)) {
+      if (!f.calibrationFile.trim()) return '请指定本地量化校准数据'
+      if (!Number.isInteger(f.calibrationSamples) || f.calibrationSamples < 8 || f.calibrationSamples > 4096)
+        return '量化校准样本数应为 8 到 4,096 的整数'
+    }
     if (a?.diffusion_lm?.disabled_methods?.some((m) => f.methods.includes(m as Method)))
       return a.diffusion_lm.reason || '当前模型不支持所选压缩格式'
   }
   if (f.gguf) {
     if (!f.quants.length) return '请至少选择一种 GGUF 量化方式'
+    if (f.npu && f.push) return 'Q4NX 仅保存到本机，请关闭发布'
     if (f.npu && !canNpu(f)) return 'Q4NX 需同时导出 Q4_0、Q4_1 或 Q4_K_M'
   }
   if (
@@ -289,18 +300,19 @@ export function issue(f: ExportForm, platform?: Platform, a?: Analysis): string 
 
 // ExportRunRequest covers all combinations except a standalone full model,
 // diffusion adapter copies and Q4NX conversions, which use dedicated endpoints.
-export function requestFor(f: ExportForm, install = false) {
+export function requestFor(f: ExportForm) {
   const op_id = id()
   const items = plan(f)
   const first = items[0]
   const save_directory = first.path
   const hf_token = f.hf.trim() || undefined
   if (f.source === 'diffusion')
-    return { kind: 'diffusion' as const, body: { save_directory, lora_id: f.loraId.trim() } }
+    return { kind: 'diffusion' as const, body: { op_id, save_directory, lora_id: f.loraId.trim() } }
   if (f.source === 'q4nx')
     return {
       kind: 'q4nx' as const,
       body: compact({
+        op_id,
         save_directory,
         hf_token,
         base_model: f.base.trim(),
@@ -349,7 +361,8 @@ export function requestFor(f: ExportForm, install = false) {
         ...common(item),
         format_type: item.method === 'fp4' ? '4-bit (FP4)' : '16-bit (FP16)',
         compressed_method: item.method === 'fp16' || item.method === 'fp4' ? undefined : item.method,
-        install_missing_dependencies: install && cudaMethods.includes(item.method!),
+        calibration_dataset: needsCalibration(item.method!) ? f.calibrationFile.trim() : undefined,
+        num_calibration_samples: needsCalibration(item.method!) ? f.calibrationSamples : undefined,
         reap,
       })
     )

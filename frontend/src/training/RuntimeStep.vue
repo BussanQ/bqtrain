@@ -32,11 +32,9 @@ const issues = computed(() => deviceProblems(f.value, props.device, props.capabi
 const support = computed(() => props.features?.lora_precision_support)
 const perGpu = computed(() => p.value.offload_vram_gb_per_device.some((v) => v != null))
 const int8 = computed(() => props.device === 'cuda' && props.features?.int8_full_finetuning !== false)
-const single = computed(
-  () =>
-    (f.value.objective === 'grpo' && f.value.grpo.use_vllm) || (!rl.value && p.value.parallel_mode === 'single')
-)
-const variants = ['default', 'fp8', 'fp8_block', 'fp8_block_experts', 'fp8_lora', 'nvfp4', 'mxfp4']
+const singleOnly = computed(() => rl.value || !['text', 'vision'].includes(f.value.mode))
+const single = computed(() => singleOnly.value || p.value.parallel_mode === 'single')
+const variants = ['default', 'fp8', 'fp8_block', 'fp8_lora']
 const schemes = ['int4', 'int8', 'int8-int4', 'fp8-int4', 'fp8-fp8', 'nvfp4', 'mxfp8', 'cactus']
 async function reset() {
   if (
@@ -52,7 +50,7 @@ function toggleGpu(index: number) {
   p.value.gpu_ids = ids.includes(index) ? ids.filter((i) => i !== index) : single.value ? [index] : [...ids, index]
 }
 const layouts = computed(
-  () => props.capability?.modes || Object.keys(modes).map((mode) => ({ mode, available: true, reason: '' }))
+  () => props.capability?.modes || ['auto', 'single'].map((mode) => ({ mode, available: true, reason: '' }))
 )
 const plan = ref<Plan>()
 const probing = ref(false)
@@ -63,6 +61,7 @@ const drafterCapability = ref<{
   strategy?: string
   has_native_mtp?: boolean
   dspark?: boolean
+  eagle3?: boolean
 }>()
 const drafterReading = ref(false)
 let version = 0
@@ -109,6 +108,8 @@ async function probe() {
       'model_local_path',
       'gguf_variant',
       'training_type',
+      'training_backend',
+      'rl_method',
       'load_in_4bit',
       'batch_size',
       'max_seq_length',
@@ -118,6 +119,7 @@ async function probe() {
       'optim',
       'gpu_ids',
       'parallel_mode',
+      'cpu_processes',
       'parallel_spec',
       'offload_layers',
       'packing',
@@ -125,6 +127,7 @@ async function probe() {
       'is_dataset_audio',
       'is_embedding',
       'is_decision',
+      'decision_head',
       'drafter',
     ]
     const data = Object.fromEntries(fields.map((k) => [k, payload[k]]))
@@ -142,7 +145,9 @@ async function checkDrafter() {
   error.value = ''
   try {
     const r = await api(
-      '/api/train/drafter-capability?model_name=' + enc(p.value.model_name),
+      '/api/train/drafter-capability?model_name=' +
+        enc(p.value.model_name) +
+        (p.value.model_local_path ? '&local_path=' + enc(p.value.model_local_path) : ''),
       undefined,
       'GET',
       headers(f.value.hfToken)
@@ -172,17 +177,17 @@ function precision() {
       </h2>
       <button class="secondary" :disabled="!p.model_name || probing" @click="probe">
         <LoaderCircle v-if="probing" class="ft-spin" :size="15" />
-        {{ probing ? '估算中…' : '估算资源' }}
+        {{ probing ? '检查中…' : '检查分配' }}
       </button>
     </div>
-    <div v-if="issues.length || (f.drafter.enabled && !discrete)" class="ft-warn">
+    <div v-if="issues.length || (f.drafter.enabled && !discrete && capability?.device !== 'mlx')" class="ft-warn">
       <p v-for="issue in issues" :key="issue">{{ issue }}</p>
       <button class="ft-link" @click="reset">恢复设备默认设置</button>
     </div>
     <div class="ft-grid">
       <label class="ft-label">
         并行策略
-        <select v-if="rl" disabled>
+        <select v-if="singleOnly" disabled>
           <option>单设备</option>
         </select>
         <select v-else v-model="p.parallel_mode">
@@ -191,10 +196,19 @@ function precision() {
           </option>
         </select>
       </label>
+      <label v-if="!singleOnly && p.parallel_mode === 'ddp' && !discrete" class="ft-label">
+        CPU 进程数
+        <input v-model.number="p.cpu_processes" type="number" min="2" :max="capability?.max_cpu_processes || 8" />
+      </label>
+      <p v-if="!singleOnly && p.parallel_mode === 'ddp'" class="ft-note ft-wide">
+        {{
+          discrete ? '每张选定显卡运行一个 NCCL 进程。' : '使用 PyTorch 和 Gloo 在 CPU 上同步梯度。'
+        }}每个进程都会加载完整模型，总批次随进程数增加。
+      </p>
       <label class="ft-label">
         梯度检查点
         <select v-model="p.gradient_checkpointing">
-          <option value="unsloth">Unsloth</option>
+          <option value="unsloth">{{ discrete ? 'Unsloth' : '启用' }}</option>
           <option value="true">标准</option>
           <option value="none">关闭</option>
         </select>
@@ -241,14 +255,24 @@ function precision() {
         </div>
       </div>
       <p class="ft-note">
-        {{ p.gpu_ids.length ? '分配顺序 · GPU ' + p.gpu_ids.join(' → GPU ') : '未指定设备，启动时自动分配。' }}
+        {{
+          p.gpu_ids.length
+            ? '分配顺序 · GPU ' + p.gpu_ids.join(' → GPU ')
+            : ['layer_split', 'ddp'].includes(p.parallel_mode) && !singleOnly
+              ? '将使用所有可见显卡。'
+              : '默认使用第一张可见显卡。'
+        }}
       </p>
     </div>
     <div v-if="plan" class="ft-column ft-info">
       <div class="ft-split">
         <strong>{{ modes[plan.mode] || plan.mode }} · {{ plan.world_size }} 进程</strong>
         <span>
-          {{ plan.estimate?.required_gb ? '预计 ' + fmt(plan.estimate.required_gb, 1) + ' GiB' : '无法估算显存' }}
+          {{
+            plan.estimate?.required_gb
+              ? '预计 ' + fmt(plan.estimate.required_gb, 1) + ' GiB'
+              : plan.backend?.toUpperCase()
+          }}
         </span>
       </div>
       <div class="ft-wrap">
@@ -426,7 +450,10 @@ function precision() {
       异步写入定期检查点
     </label>
   </section>
-  <section v-if="discrete && f.mode === 'text' && !rl && f.objective !== 'cpt'" class="panel ft-main">
+  <section
+    v-if="(discrete || capability?.device === 'mlx') && f.mode === 'text' && !rl && f.objective !== 'cpt'"
+    class="panel ft-main"
+  >
     <div class="ft-split">
       <h2 class="ft-caption">
         <Workflow :size="18" />
@@ -438,14 +465,19 @@ function precision() {
       </label>
     </div>
     <template v-if="f.drafter.enabled">
+      <p class="ft-note">
+        主模型保存后，Go 会单独启动草稿训练。需要支持相应策略的 unsloth_zoo。{{
+          capability?.device === 'mlx' ? '本机使用 CPU 训练草稿，需要为完整目标模型预留内存和临时磁盘空间。' : ''
+        }}
+      </p>
       <div class="ft-grid">
         <label class="ft-label">
           策略
           <select v-model="f.drafter.strategy">
             <option value="auto">自动</option>
-            <option value="mtp">MTP</option>
-            <option value="eagle3">EAGLE-3</option>
-            <option value="dspark">DSpark</option>
+            <option value="mtp" :disabled="drafterCapability?.has_native_mtp === false">MTP</option>
+            <option value="eagle3" :disabled="drafterCapability?.eagle3 === false">EAGLE-3</option>
+            <option value="dspark" :disabled="drafterCapability?.dspark === false">DSpark</option>
           </select>
         </label>
         <label class="ft-label">
@@ -458,7 +490,7 @@ function precision() {
         <Numbers
           :target="f.drafter"
           :fields="[
-            ['max_examples', '样本上限', 16, 100000],
+            ['max_examples', '样本上限', 1, 100000],
             ['epochs', '轮次', 0.1, 20, 'any'],
             ['learning_rate', '学习率', 1e-12, 1, 'any'],
             ['draft_steps', '草稿步数', 1, 8],

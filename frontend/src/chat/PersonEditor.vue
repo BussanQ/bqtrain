@@ -448,7 +448,7 @@ async function save() {
           <select v-model="voice.engine">
             <option :value="undefined">默认</option>
             <option value="system">系统语音</option>
-            <option value="studio">本地语音模型</option>
+            <option value="local">本地语音模型</option>
             <option value="custom">已连接的服务商</option>
           </select>
         </label>
@@ -461,14 +461,14 @@ async function save() {
             </option>
           </select>
         </label>
-        <template v-if="voice.engine === 'studio'">
+        <template v-if="voice.engine === 'local'">
           <label>
             语音模型
-            <input v-model="voice.studioModel" placeholder="已加载的语音模型 ID" />
+            <input v-model="voice.localModel" placeholder="已加载的语音模型 ID" />
           </label>
           <label>
             音色
-            <select v-model="voice.studioVoiceId">
+            <select v-model="voice.localVoiceId">
               <option value="">模型默认音色</option>
               <option v-for="v in voices" :key="v.id" :value="v.id">{{ v.name }}</option>
             </select>

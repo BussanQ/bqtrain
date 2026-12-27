@@ -97,8 +97,8 @@ const roles = computed<Record<string, string>>(() => {
     return {
       image: '图像或视频',
       text: '文本',
-      user: '视频问题',
-      assistant: '视频回答',
+      user: '问题',
+      assistant: '回答',
       caption: '描述',
     } as Record<string, string>
   if (f.value.mode === 'audio')
@@ -374,7 +374,7 @@ const cell = (value: unknown) =>
           <input v-model.trim="f.s3.region" />
         </label>
         <label class="ft-label ft-wide">
-          路径前缀
+          路径前缀或单个文件
           <input v-model.trim="f.s3.prefix" placeholder="training/" />
         </label>
         <label class="ft-check ft-wide">
@@ -392,7 +392,9 @@ const cell = (value: unknown) =>
           </label>
         </template>
       </div>
-      <p class="ft-note">密钥仅随本次启动请求传给当前服务，预设和历史记录不保存密钥。</p>
+      <p class="ft-note">
+        前缀下的同格式文件会按名称排序并下载到临时目录。密钥仅用于本次训练，预设和历史不保存密钥。
+      </p>
     </template>
     <div class="ft-grid">
       <label class="ft-label">
@@ -440,6 +442,11 @@ const cell = (value: unknown) =>
         {{ checkBusy ? '检查中…' : '检查格式' }}
       </button>
     </div>
+    <p v-if="f.source === 'local' && ['audio', 'vision'].includes(f.mode)" class="ft-note">
+      素材路径需位于数据文件所在目录或其子目录。请用「选择路径」保留关联素材。{{
+        f.mode === 'vision' ? '视频使用开头最多 8 帧，需要支持视频输入的模型。' : ''
+      }}
+    </p>
     <p v-if="f.source === 'local' && p.local_datasets.length > 1" class="ft-note">
       格式检查和分词预览取第一个文件，训练时使用全部文件。
     </p>
@@ -477,8 +484,11 @@ const cell = (value: unknown) =>
         </table>
       </div>
     </template>
-    <p v-if="f.mode === 'decision'" class="ft-info">
-      决策训练按 state、questions 和 gold 列读取。请核对问题和答案的 JSON 内容。
+    <p v-if="f.mode === 'decision' && p.decision_head" class="ft-info">
+      结构化训练按 state、questions 和 gold 列读取。问题名称和答案名称应相同，选项名称需与标签一致。
+    </p>
+    <p v-else-if="f.mode === 'decision'" class="ft-info">
+      标签分类使用 text 和 label 列。标签应为从 0 开始的整数。
     </p>
     <p v-else-if="f.mode === 'embedding'" class="ft-info">
       嵌入模型使用 MultipleNegativesRankingLoss。按顺序提供查询、正样本及可选负样本列，避免出现空白文本。

@@ -1,187 +1,128 @@
 <script setup lang="ts">
-import { ref, watch, computed } from 'vue'
-import { AudioLines, Box, FolderOpen, Loader2 } from 'lucide-vue-next'
-import { api, ApiError, engine, pick, navigate, notify, confirmAction } from '../api'
-import { bytes, esc } from './common'
-import { settingsBase, useSettings } from './settings'
+import { ref } from 'vue'
+import { api, route, navigate, notify, pick, confirmAction } from '../api'
+import { useLoad, useAction } from './common'
 import SettingsHead from './SettingsHead.vue'
-const {
-  state: s,
-  errors,
-  busy,
-  perform,
-  loading,
-  reload,
-  fetchSetting,
-} = useSettings(['embedding-model', 'stt-device'])
-const model = ref(''),
-  plan = ref<any>(),
-  connections = ref<any[]>([])
-const base = settingsBase + 'embedding-model'
-const embed = computed(() => s['embedding-model'])
-const devices = { auto: '自动选择', cpu: 'CPU', gpu: 'GPU' }
-watch(embed, (v) => {
-  if (v) {
-    model.value = v.embedding_model
-    plan.value = undefined
-  }
-})
-watch(model, () => (plan.value = undefined))
-const remote = computed(() => model.value.startsWith('connection:'))
-async function list() {
-  const providers = await api('/api/providers/')
-  connections.value = providers
-    .filter((p: any) => p.is_enabled)
-    .flatMap((p: any) =>
-      [...new Set<string>([...p.models, ...p.manual_models])].map((m) => ({
-        id: 'connection:' + p.id + '/' + m,
-        label: p.display_name + ' · ' + m,
-      }))
-    )
+type Embedding = {
+  backend: string
+  id?: string
+  loaded: boolean
+  path?: string
+  dimensions: number
+  devices: string[]
+  device: string
 }
-function resolve() {
+const endpoint = '/api/settings/embedding-model'
+const speechEndpoint = '/api/settings/stt-device'
+const speechDevice = ref('auto')
+const model = ref<Embedding>()
+const folder = ref('')
+let suggested = route.params.model
+const device = ref('cpu')
+const { loading, error, reload } = useLoad(async () => {
+  const [next, speech] = await Promise.all([api<Embedding>(endpoint), api<{ device: string }>(speechEndpoint)])
+  model.value = next
+  speechDevice.value = speech.device
+  folder.value = suggested || model.value.path || ''
+  suggested = ''
+  device.value = model.value.device
+})
+const { busy, perform } = useAction()
+function changeSpeechDevice(event: Event) {
+  const choice = (event.target as HTMLSelectElement).value
   perform(async () => {
-    plan.value = await api(base + '/resolve?model=' + esc(model.value))
+    speechDevice.value = (await api<{ device: string }>(speechEndpoint, { device: choice }, 'PUT')).device
+    notify('新的设备偏好将在下次加载语音模型时生效')
+  }).finally(() => {
+    ;(event.target as HTMLSelectElement).value = speechDevice.value
   })
 }
-function save(reset = false) {
+async function browse() {
+  const path = await pick('directory', '选择本地嵌入模型或适配器目录')
+  if (path) folder.value = path
+}
+function apply(action: 'select' | 'reset' | 'unload') {
   perform(async () => {
     if (
-      !(await confirmAction(
-        '变更嵌入模型后，旧文档需要重新建立索引。' +
-          (remote.value && !reset ? '检索与建库时文本会发送给所选模型服务。' : '') +
-          '确认继续？'
-      ))
+      action === 'reset' &&
+      !(await confirmAction('将清除模型向量缓存，保留资料原文和内置索引。', '恢复内置检索器？'))
     )
       return
-    if (reset) await api(base, undefined, 'DELETE')
-    else {
-      const payload = {
-        embedding_model: model.value,
-        backend: plan.value?.backend,
-        gguf_repo: plan.value?.backend === 'llama' ? plan.value.download_repo : undefined,
-      }
-      try {
-        await api(base, payload, 'PUT')
-      } catch (e) {
-        if (!(e instanceof ApiError) || e.status !== 409 || remote.value) throw e
-        if (!(await confirmAction('服务无法核验此模型。如果你使用已知的离线模型，可继续保存。\n' + e.message)))
-          return
-        await api(base, { ...payload, force: true }, 'PUT')
-      }
-    }
-    await fetchSetting('embedding-model')
-    notify('已更新嵌入模型')
-  })
-}
-function changeDevice(kind: string, device: string) {
-  perform(async () => {
-    const key = kind === 'stt-device' ? kind : 'embedding-model/device'
-    await api(settingsBase + key, { device }, 'PUT')
-    await fetchSetting(kind)
-    notify('设备设置已更新')
-  })
-}
-function unload() {
-  perform(async () => {
-    await api(base + '/unload', {})
-    await fetchSetting('embedding-model')
-    notify('已释放嵌入模型')
+    if (action === 'select') {
+      await api(endpoint, { path: folder.value, device: device.value }, 'PUT')
+      notify('嵌入模型已验证并加载')
+    } else if (action === 'unload') await api(endpoint + '/unload', {})
+    else await api(endpoint, undefined, 'DELETE')
+    await reload()
   })
 }
 </script>
 <template>
   <div class="stack">
-    <SettingsHead title="嵌入与语音" :loading="loading" :errors="errors" @refresh="reload" />
-    <section class="panel stack" v-if="embed">
+    <SettingsHead title="嵌入与语音" :loading="loading" :errors="error ? { 本机: error } : {}" @refresh="reload" />
+    <section class="panel stack">
       <div class="between">
-        <h2 class="row">
-          <Box :size="18" />
-          知识库嵌入模型
-        </h2>
-        <span class="badge" :class="{ tinted: embed.loaded }">{{ embed.loaded ? '已加载' : '未加载' }}</span>
+        <h2>知识库检索</h2>
+        <span class="badge">
+          {{ model?.backend === 'native' ? '内置检索器' : model?.loaded ? '模型已加载' : '按需加载' }}
+        </span>
       </div>
+      <p v-if="model?.backend === 'native'" class="hint">
+        Go 内置索引使用关键词和上下文向量，无需下载模型或安装 Python。
+      </p>
+      <p v-else-if="model" class="hint">
+        {{ model.dimensions }} 维 · {{ model.device.toUpperCase() }} · {{ model.path }}
+      </p>
+      <p class="hint" v-if="model?.id">
+        本机 API 模型 ID ·
+        <code>{{ model.id }}</code>
+      </p>
+      <label>
+        本机嵌入模型
+        <span class="row">
+          <input
+            v-model.trim="folder"
+            class="fill"
+            spellcheck="false"
+            placeholder="Sentence Transformers 模型或本机训练的嵌入适配器目录"
+          />
+          <button class="secondary" :disabled="busy" @click="browse">选择目录</button>
+        </span>
+      </label>
+      <label>
+        计算设备
+        <select v-model="device" :disabled="busy">
+          <option v-for="d in model?.devices" :key="d" :value="d">{{ d.toUpperCase() }}</option>
+        </select>
+      </label>
       <p class="hint">
-        当前模型为 {{ embed.embedding_model }}。可以指定模型仓库、服务器本地路径或兼容 /embeddings 的已连接模型。
+        仅使用本机文件和训练 Python 中的
+        sentence-transformers。加载时会计算一条测试向量。更换模型后可在知识库重新索引，也可在下一次检索时按需计算。卸载后保留选择。
       </p>
       <div class="row">
-        <input
-          aria-label="嵌入模型"
-          list="embedding-list"
-          v-model.trim="model"
-          :disabled="busy"
-          :placeholder="embed.default_embedding_model"
-          @focus="list"
-        />
-        <datalist id="embedding-list">
-          <option :value="embed.default_embedding_model">默认模型</option>
-          <option v-for="c in connections" :value="c.id">{{ c.label }}</option>
-        </datalist>
-        <button
-          class="icon"
-          v-if="!engine?.config.remote"
-          title="选择本地模型目录"
-          @click="
-            pick('directory', '选择嵌入模型').then((x) => {
-              if (x) model = x
-            })
-          "
-        >
-          <FolderOpen :size="16" />
-        </button>
-        <button class="secondary" :disabled="busy || !model" @click="resolve">检查模型</button>
-      </div>
-      <p v-if="!engine?.config.remote" class="hint">
-        嵌入后端 · {{ engine?.config.embedBackend || '跟随运行时' }}
-        <button class="flat-btn" @click="navigate('runtime')">更改嵌入后端</button>
-      </p>
-      <div v-if="plan" class="callout">
-        <p>
-          {{ plan.backend }} · {{ plan.backend === 'connection' ? '提供商' : plan.cached ? '已缓存' : '未缓存' }}
-          {{ plan.size_bytes ? bytes(plan.size_bytes) : '' }}
-        </p>
-        <p>{{ plan.download_repo }}</p>
-        <p class="danger" v-if="plan.error">{{ plan.error }}</p>
-      </div>
-      <p class="hint" v-if="remote">文本将发送给该连接器提供的模型。输入格式为 connection:连接名称/模型 ID。</p>
-      <div class="between">
-        <h3>嵌入计算设备</h3>
-        <select
-          :value="embed.embedding_device"
-          :disabled="busy || embed.embedding_device_locked || remote"
-          @change="changeDevice('embedding-model', ($event.target as HTMLSelectElement).value)"
-        >
-          <option v-for="(n, k) in devices" :value="k">{{ n }}</option>
-        </select>
-      </div>
-      <div class="tools">
-        <button v-if="embed.backend_loaded" class="secondary" @click="unload" :disabled="busy">卸载</button>
-        <button class="flat-btn" @click="navigate('knowledge')">知识库</button>
-        <div class="fill" />
-        <button :disabled="busy || !embed.is_custom" @click="save(true)">恢复默认</button>
-        <button class="primary" @click="save()" :disabled="busy || !model || model === embed.embedding_model">
-          <Loader2 v-if="busy" :size="14" class="spin" />
-          应用模型
+        <button class="secondary" :disabled="busy" @click="navigate('knowledge')">管理资料与索引</button>
+        <button v-if="model?.id" class="secondary" :disabled="busy" @click="apply('reset')">恢复内置检索</button>
+        <button v-if="model?.loaded" class="secondary" :disabled="busy" @click="apply('unload')">卸载模型</button>
+        <button class="primary" :disabled="busy || !folder" @click="apply('select')">
+          {{ busy ? '处理中…' : '验证并加载' }}
         </button>
       </div>
     </section>
-    <section v-if="s['stt-device']" class="panel stack">
-      <div class="between">
-        <h2 class="row">
-          <AudioLines :size="18" />
-          语音识别设备
-        </h2>
-        <select
-          :value="s['stt-device'].device"
-          :disabled="busy || s['stt-device'].locked"
-          @change="changeDevice('stt-device', ($event.target as HTMLSelectElement).value)"
-        >
-          <option v-for="(n, k) in devices" :value="k">{{ n }}</option>
+    <section class="panel stack">
+      <h2>语音与转写</h2>
+      <label>
+        本机 Whisper 默认设备
+        <select :value="speechDevice" :disabled="busy || loading" @change="changeSpeechDevice">
+          <option value="auto">自动选择</option>
+          <option value="cpu">仅使用 CPU</option>
         </select>
-      </div>
-      <p class="hint">用于语音输入与转写。设备实际可用性由模型和运行后端决定。</p>
-      <div class="end">
-        <button class="secondary" @click="navigate('media', { type: 'audio' })">打开音频工具</button>
+      </label>
+      <p class="hint">
+        下次加载 whisper.cpp 模型时生效。可以在语音工作区为单个模型另选设备。此设置不影响在线转写服务。
+      </p>
+      <div class="row">
+        <button class="secondary" @click="navigate('media', { type: 'audio' })">语音工作区</button>
+        <button class="secondary" @click="navigate('settings', { tab: 'providers' })">模型提供商</button>
       </div>
     </section>
   </div>

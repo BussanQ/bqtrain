@@ -27,7 +27,7 @@ import {
 } from './protocol'
 import { emptyLane, pathID, recover, runTurn, saveMessage, stopJob, threadPath, type Lane } from './generation'
 import { readAttachment } from './attachments'
-import { ensureModelStudio, useModels } from './models'
+import { useModels } from './models'
 import {
   loadScene,
   nextSpeaker,
@@ -625,12 +625,7 @@ export function useChat() {
         if (model?.provider && (config.ragEnabled || config.toolsEnabled) &&
             !(await confirmAction('对话、检索片段和工具结果可能发送到「' + model.provider.display_name + '」。允许本轮共享？'))) return
       }
-      // Check once for both lanes, before creating threads or consuming the draft.
-      const studioProvider = targets.some((l) => l.model?.provider?.native === false)
-      if (studioProvider || asResearch) {
-        const current = () => !destroyed && !stopRequested && route.key === page
-        if (!(await ensureModelStudio(studioProvider ? '使用此提供商' : '深入研究', current))) return
-      }
+      if(targets.some(l=>l.model?.provider?.native===false)) throw new Error('请在设置中重新连接此模型提供商。')
       // An idle timer or an engine exit may have retired a previously loaded model.
       const residentTargets = targets.filter(l => l.model?.engine && models.loaded(l.model))
       if (residentTargets.length) {

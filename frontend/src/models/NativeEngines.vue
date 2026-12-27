@@ -1,22 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Box, Copy, Cpu, Layers, Waves, Server } from 'lucide-vue-next'
+import { Box, Copy, Cpu, Layers, Waves } from 'lucide-vue-next'
 import {
   api,
   alertError,
   copy,
-  desktop,
-  engine,
   external,
-  navigate,
   notify,
-  refreshState,
-  route,
-  startStudio,
-  studioStarting,
 } from '../api'
 import { errorText } from './catalog'
-import { localOwner, nativeInference, trackEngineWrite } from './engineChoice'
+import { localOwner, trackEngineWrite } from './engineChoice'
 
 defineProps<{
   llama?: { source?: string; installed_tag?: string; supported: boolean; job: { state: string } }
@@ -25,7 +18,7 @@ defineProps<{
   problem: string
   expanded: boolean
 }>()
-const emit = defineEmits<{ changed: []; configure: []; install: []; studio: [] }>()
+const emit = defineEmits<{ changed: []; configure: []; install: [] }>()
 interface Runtime {
   splash_auto: boolean
   splash: string
@@ -81,10 +74,6 @@ async function saveRuntime() {
 }
 const guide = ref(false)
 const command = 'brew install incoai/tap/splash'
-const stopping = ref(false)
-const changing = computed(
-  () => stopping.value || studioStarting.value || engine.value?.studioStarting || engine.value?.studioStopping
-)
 const splashState = computed(() => {
   const status = runtime.value
   if (checkingRuntime.value === 'splash' || checkingRuntime.value === 'all') return '检测中'
@@ -139,18 +128,6 @@ async function detect(kind: 'all' | 'mlx' | 'splash') {
     checkingRuntime.value = ''
   }
 }
-async function stopStudio() {
-  if (!localOwner() || changing.value) return
-  stopping.value = true
-  try {
-    await desktop().StopStudio()
-  } catch (e) {
-    alertError(e)
-  } finally {
-    stopping.value = false
-    await refreshState()
-  }
-}
 function refresh() {
   void updateDefault()
   void detect('all')
@@ -161,11 +138,7 @@ onMounted(() => {
 </script>
 
 <template>
-  <template v-if="!localOwner()">
-    <p class="note">当前仅管理所连接的 Studio 服务，本机默认引擎与运行环境不受影响。</p>
-    <slot />
-  </template>
-  <section v-else class="panel overview">
+  <section v-if="localOwner()" class="panel overview">
     <div class="wrap-row heading">
       <div class="push">
         <h2>默认推理引擎</h2>
@@ -176,6 +149,7 @@ onMounted(() => {
         <option value="auto">自动选择</option>
         <option value="llama.cpp">llama.cpp</option>
         <option value="mlx-lm">MLX（mlx-lm）</option>
+ <option value="transformers">Transformers · 本机文本</option>
         <option value="splash">Splash</option>
       </select>
     </div>
@@ -183,7 +157,6 @@ onMounted(() => {
       {{ failure }}
       <button class="link" @click="updateDefault()">重试</button>
     </div>
-    <p v-if="!nativeInference()" class="note">Studio 兼容模式正在接管推理。本机默认仅在独立推理时使用。</p>
     <div class="item">
       <span class="mark"><Cpu :size="17" /></span>
       <div>
@@ -332,32 +305,6 @@ onMounted(() => {
     <div v-if="runtimeError" class="error-box">
       {{ runtimeError }}
       <button class="link" @click="detect('all')">重试</button>
-    </div>
-    <div class="item">
-      <span class="mark"><Server :size="17" /></span>
-      <div>
-        <div class="wrap-row">
-          <h3>Studio</h3>
-          <span class="pill" :class="{ positive: engine?.pid && !changing }">
-            {{ changing ? '切换中' : engine?.pid ? '运行中' : engine?.python ? '未启动' : '未配置' }}
-          </span>
-        </div>
-        <p class="hint" :title="engine?.python">
-          Python · {{ engine?.pid ? 'PID ' + engine.pid : engine?.python || '请先选择或安装解释器' }}
-        </p>
-      </div>
-      <div class="wrap-row">
-        <button v-if="engine?.pid" class="secondary" :disabled="changing" @click="stopStudio">停止 Studio</button>
-        <button v-else-if="engine?.python" class="secondary" :disabled="changing" @click="startStudio">
-          启动 Studio
-        </button>
-        <button
-          class="secondary"
-          @click="route.page === 'runtime' ? emit('studio') : navigate('runtime', { focus: 'studio' })"
-        >
-          配置 Studio
-        </button>
-      </div>
     </div>
   </section>
 </template>

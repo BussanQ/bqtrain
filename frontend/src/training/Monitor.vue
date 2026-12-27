@@ -18,6 +18,7 @@ import { duration, fmt, metrics, pct, phases, size } from './metrics'
 import type { useTraining } from './session'
 import type { UnwrapNestedRefs } from 'vue'
 import DevicePanel from './DevicePanel.vue'
+import { modes } from './resources'
 import Samples from './Samples.vue'
 
 const props = defineProps<{ s: UnwrapNestedRefs<ReturnType<typeof useTraining>> }>()
@@ -82,7 +83,10 @@ function exportRun() {
             <Check v-else :size="19" />
             {{ phases[s.phase || ''] || s.phase || '准备中' }}
           </h2>
-          <span class="ft-note">{{ s.monitorMedia ? '图像与视频' : '模型微调' }} · {{ s.job }}</span>
+          <span class="ft-note">
+            {{ s.monitorMedia ? '图像与视频' : '模型微调' }} ·
+            {{ s.point?.backend?.toUpperCase() || s.device.toUpperCase() }} · {{ s.job }}
+          </span>
         </div>
         <p v-if="error" class="ft-error">{{ error }}</p>
         <p v-else class="ft-note">{{ s.snapshot?.message }}</p>
@@ -97,10 +101,25 @@ function exportRun() {
         <div v-if="!s.monitorMedia && s.llm?.warnings?.length" class="ft-warn">
           <p v-for="w in s.llm.warnings" :key="w">{{ w }}</p>
         </div>
+        <div class="ft-info ft-column" v-if="s.point?.drafter">
+          <div class="ft-split">
+            <strong>草稿模型 · {{ s.point.drafter.strategy.toUpperCase() }}</strong>
+            <span>损失 {{ fmt(s.point.drafter.loss) }}</span>
+          </div>
+          <div class="ft-row">
+            <span>{{ phases[s.point.drafter.status] || s.point.drafter.status }}</span>
+            <span v-if="s.point.drafter.total_steps">
+              {{ fmt(s.point.drafter.step) }} / {{ fmt(s.point.drafter.total_steps) }} 步
+            </span>
+          </div>
+          <div class="ft-meter">
+            <i :style="{ width: pct(s.point.drafter.step, s.point.drafter.total_steps) + '%' }" />
+          </div>
+        </div>
         <div class="progress">
           <div class="ft-split">
             <strong>
-              第 {{ fmt(step) }} 步
+              {{ s.point?.drafter ? '主模型 · ' : '' }}第 {{ fmt(step) }} 步
               <span v-if="total">/ {{ fmt(total) }}</span>
             </strong>
             <strong>{{ total ? fmt(percent, 1) + '%' : '等待步数' }}</strong>
@@ -170,9 +189,9 @@ function exportRun() {
               <Save :size="15" />
               {{ s.stopping ? '停止中…' : '停止并保存' }}
             </button>
-            <button class="danger ft-fill" :disabled="!!s.stopping" @click="s.stop(false)">
+            <button class="danger ft-fill" :disabled="!!s.stopping && !s.saving" @click="s.stop(false)">
               <Square :size="14" />
-              停止且不保存
+              {{ s.saving ? '立即停止，不再等候保存' : '停止且不保存' }}
             </button>
           </template>
         </template>
@@ -220,12 +239,25 @@ function exportRun() {
           <dd>{{ size(peaks.host_peak_rss_bytes) }}</dd>
         </dl>
       </section>
-      <details v-if="!s.monitorMedia && (s.llm?.parallel || s.offload?.active || s.point?.drafter)" class="panel">
-        <summary>并行与卸载</summary>
-        <pre class="ft-code">{{
-          JSON.stringify({ parallel: s.llm?.parallel, offload: s.offload, drafter: s.point?.drafter }, null, 2)
-        }}</pre>
-      </details>
+      <section v-if="!s.monitorMedia && s.llm?.parallel" class="panel ft-column">
+        <h3>设备分配</h3>
+        <dl class="ft-values">
+          <dt>策略</dt>
+          <dd>{{ modes[s.llm.parallel.mode] || s.llm.parallel.mode }} {{ s.llm.parallel.distributed_backend }}</dd>
+          <dt>计算进程</dt>
+          <dd>{{ s.llm.parallel.world_size }}</dd>
+          <template v-if="s.llm.parallel.gpu_ids?.length">
+            <dt>显卡</dt>
+            <dd>GPU {{ s.llm.parallel.gpu_ids.join('、') }}</dd>
+          </template>
+          <template v-if="s.active && s.offload?.active">
+            <dt>卸载层数</dt>
+            <dd>{{ s.offload.layers }}</dd>
+            <dt>优化器卸载</dt>
+            <dd>{{ s.offload.optimizer ? '已开启' : '未开启' }}</dd>
+          </template>
+        </dl>
+      </section>
     </aside>
   </div>
 </template>

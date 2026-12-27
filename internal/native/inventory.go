@@ -1,8 +1,12 @@
 package native
 
 import (
+	"context"
+	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/http"
 	"os"
@@ -13,8 +17,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"bqtrain/internal/studio"
 )
 
 var join = filepath.Join
@@ -236,9 +238,9 @@ func (s *Service) inventory() []weight {
 	h, _ := os.UserHomeDir()
 	for _, x := range []struct{ dir, src string }{
 		{join(s.root, "models"), "models_dir"},
-		{join(s.root, "studio/models"), "models_dir"},
-		{join(s.root, "studio/outputs"), "unsloth"},
-		{join(s.root, "studio/exports"), "unsloth"},
+		{join(s.root, s.dataDir, "models"), "models_dir"},
+		{join(s.root, s.dataDir, "outputs"), "bqtrain"},
+		{join(s.root, s.dataDir, "exports"), "bqtrain"},
 		{join(h, ".lmstudio/models"), "lmstudio"},
 		{join(h, ".cache/lm-studio/models"), "lmstudio"},
 		{join(h, ".omlx/models"), "omlx"},
@@ -274,14 +276,9 @@ func (s *Service) find(id, q string) (weight, bool) {
 	return weight{}, false
 }
 
-func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M, c *studio.Client) (any, error) {
+func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M) (any, error) {
 	q := r.URL.Query()
-	if suffix, ok := strings.CutPrefix(p, "hub/modelscope/api/"); ok {
-		// The desktop only browses lists and repository details. Leave
-		// Studio's revision, tree and paths-info endpoints intact.
-		if c != nil && (r.Method != "GET" || strings.Count(suffix, "/") > 2) {
-			return nil, pass
-		}
+	if strings.HasPrefix(p, "hub/modelscope/api/") {
 		return s.msCatalog(w, r, p)
 	}
 	if strings.HasPrefix(p, "hub/proxy/native/") {
@@ -328,17 +325,38 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M, c *
 		return M{"folders": suggestions}, nil
 	case "models/browse-folders":
 		return browse(r, m)
+	case "hub/sdxl-checkpoint":
+		if r.Method != "GET" || !s.owner() {
+			return nil, noAccess
+		}
+		name := q.Get("filename")
+		if !safeFile(name) || !strings.HasSuffix(strings.ToLower(name), ".safetensors") || tensorShard.MatchString(name) {
+			return nil, errors.New("请选择单文件 Safetensors 权重")
+		}
+		origin, e := s.modelOrigin(r, q.Get("repo_id"), q.Get("hub_source"))
+		if e != nil {
+			return nil, e
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		defer cancel()
+		revision := "main"
+		if origin.source == "modelscope" {
+			revision = "master"
+		}
+		res, e := origin.open(ctx, revision, name, 0)
+		if e != nil {
+			return nil, e
+		}
+		defer res.Body.Close()
+		if res.StatusCode != 200 {
+			return nil, fmt.Errorf("读取权重文件头失败（HTTP %d）", res.StatusCode)
+		}
+		return sdxlHeader(res.Body)
 	case "hub/models-folder":
 		return M{"path": filepath.Dir(s.cache())}, nil
 	case "hub/hidden-models":
-		if c != nil {
-			return nil, pass
-		}
 		return M{"needles": []string{"mmproj", "ggml-vocab", "embedding", "whisper"}, "exact_ids": []string{}, "exact_paths": []string{}}, nil
-	case "hub/local", "hub/unsloth-models", "hub/cached-gguf", "hub/cached-models", "hub/cached-lora-adapters", "hub/orphan-companions":
-		if c != nil && p == "hub/orphan-companions" {
-			return nil, pass
-		}
+	case "hub/local", "hub/training-models", "hub/cached-gguf", "hub/cached-models", "hub/cached-lora-adapters", "hub/orphan-companions":
 		key := "models"
 		if strings.HasPrefix(p, "hub/cached-") {
 			key = "cached"
@@ -372,24 +390,14 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M, c *
 			if part != "" && v.format == "gguf" {
 				continue
 			}
-			if p == "hub/local" && v.cache == "" && v.source != "unsloth" || p == "hub/unsloth-models" && v.source == "unsloth" || key == "cached" && v.cache != "" && (p == "hub/cached-gguf") == (v.format == "gguf") {
+			if p == "hub/local" && v.cache == "" && v.source != "bqtrain" || p == "hub/training-models" && v.source == "bqtrain" || key == "cached" && v.cache != "" && (p == "hub/cached-gguf") == (v.format == "gguf") {
 				row := s.describeWith(v, v.row(active), prefs, global)
-				if c != nil && key == "models" && v.format != "gguf" && v.format != "mlx" && row["engine"] != "splash" && row["engine"] != "mlx-lm" {
-					continue
-				}
 				rows = append(rows, row)
 			}
 		}
-		if key == "models" {
-			rows = merged(c, r, key, rows)
-		}
 		return M{key: rows, "models_dir": join(s.root, "models"), "hf_cache_dir": active, "scan_confirmed": true}, nil
 	case "hub/local/delete", "hub/local/reveal", "hub/delete-impact", "hub/delete-cached", "models/reveal-cached-model":
-		v, e := s.manageFiles(p, r.Method, m)
-		if e == pass && r.Method != "GET" {
-			r.Header.Set("X-BQ-Studio", "1")
-		}
-		return v, e
+		return s.manageFiles(p, r.Method, m)
 	case "hub/engram-table":
 		return s.removeEngram(r, m)
 	case "hub/gguf-variants":
@@ -417,113 +425,141 @@ func hasMain(weights []weight, base string) bool {
 func (s *Service) manageFiles(p, method string, m M) (any, error) {
 	s.invalidate()
 	all := s.inventory()
-	cache, path, q := str(m, "cache_path"), str(m, "path"), str(m, "variant")
-	var files []string
-	var total int64
+	repo, cache, path, q := str(m, "repo_id"), str(m, "cache_path"), str(m, "path"), str(m, "variant")
+	local := strings.HasPrefix(p, "hub/local/")
+	reveal := strings.Contains(p, "reveal")
+	if local && (path == "" || str(m, "id") != path) {
+		return nil, errors.New("请重新选择本机模型")
+	}
+	if !local && (!validRepo(repo) || !filepath.IsAbs(cache) || filepath.Base(cache) != "models--"+strings.ReplaceAll(repo, "/", "--")) {
+		return nil, errors.New("请重新选择缓存副本")
+	}
 	if m["only_if_orphan"] == true && hasMain(all, cache) {
 		return nil, errors.New("配套文件仍在使用")
 	}
+	var files, protected []string
 	for _, v := range all {
-		if strings.HasPrefix(p, "hub/local/") {
-			if v.cache != "" || v.path != path || v.path != str(m, "id") {
+		if local {
+			if v.cache != "" || v.path != path {
 				continue
 			}
-		} else if cache == "" || cache != v.cache || v.repo != str(m, "repo_id") || q != "" && q != v.q {
+		} else if cache != v.cache || repo != v.repo || q != "" && q != v.q {
 			continue
 		}
-		if v.source == "ollama" && !strings.Contains(p, "reveal") {
+		if reveal && method == "POST" {
+			return revealModel(v.path)
+		}
+		if v.source == "ollama" {
 			return nil, errors.New("请在 Ollama 中管理共享权重")
 		}
-		if v.format != "gguf" {
-			s.mu.Lock()
-			blocked := s.loading != nil
-			for _, srv := range s.models {
-				if srv.uses(v.path) || cache != "" && strings.HasPrefix(srv.file, cache+string(filepath.Separator)) {
-					blocked = true
-				}
-			}
-			s.mu.Unlock()
-			if blocked && !strings.Contains(p, "reveal") {
-				return nil, errors.New("请先等待加载完成并卸载使用此目录的模型")
-			}
-			if path != "" || cache != "" {
-				return nil, pass
-			}
-			return nil, errors.New("未指定模型")
-		}
-		if q != "" && companion(v.path) != "" {
+		if q != "" && v.format == "gguf" && companion(v.path) != "" {
 			continue
 		}
-		files = append(files, v.parts...)
-		for _, f := range v.parts {
-			if inf, e := os.Lstat(f); e == nil && inf.Mode().IsRegular() {
-				total += inf.Size()
+		if local && v.source == "bqtrain" {
+			if rel, e := filepath.Rel(s.workspaceLocation("fineTunes"), v.path); e == nil && filepath.IsLocal(rel) {
+				return nil, errors.New("请在训练记录中管理训练产物，以免破坏检查点")
 			}
 		}
-	}
-	if len(files) == 0 {
-		if !gguf(path) && !strings.Contains(strings.ToLower(str(m, "repo_id")), "gguf") {
-			return nil, pass
+		protected = append(protected, v.path)
+		// A model directory may also contain unrelated user files. Only a
+		// verified entire Hub cache replica can be removed recursively.
+		if v.format == "diffusers" && local {
+			return nil, errors.New("此目录包含多个组件，请在文件管理器中管理整套权重")
 		}
+		files = append(files, v.parts...)
+	}
+	whole := !local && q == ""
+	if len(protected) == 0 || len(files) == 0 && !whole {
 		return nil, errors.New("模型已移动或未登记")
 	}
-	if strings.Contains(p, "reveal") && method == "POST" {
-		cmd := exec.Command("open", "-R", files[0])
-		if runtime.GOOS == "linux" {
-			cmd = exec.Command("xdg-open", filepath.Dir(files[0]))
-		} else if runtime.GOOS == "windows" {
-			cmd = exec.Command("explorer", "/select,", files[0])
-		}
-		return M{"ok": true}, cmd.Run()
+	if whole {
+		protected = []string{cache}
+	} else {
+		protected = append(protected, files...)
 	}
 	if p == "hub/delete-impact" && method == "POST" {
-		blocked := []string{}
-		s.mu.Lock()
-		for _, srv := range s.models {
-			for _, file := range files {
-				if srv.uses(file) {
-					blocked = append(blocked, srv.id)
-					break
+		var total int64
+		if whole {
+			e := filepath.WalkDir(cache, func(_ string, entry fs.DirEntry, e error) error {
+				if e != nil {
+					return e
+				}
+				if entry.Type().IsRegular() {
+					info, e := entry.Info()
+					if e != nil {
+						return e
+					}
+					total += info.Size()
+				}
+				return nil
+			})
+			if e != nil {
+				return nil, e
+			}
+		} else {
+			for _, f := range files {
+				if inf, e := os.Lstat(f); e == nil && inf.Mode().IsRegular() {
+					total += inf.Size()
 				}
 			}
 		}
-		s.mu.Unlock()
+		blocked := []string{}
+		s.training.Lock()
+		e := s.removeModelFiles(protected, repo, nil)
+		s.training.Unlock()
+		if e != nil {
+			blocked = append(blocked, e.Error())
+		}
 		return M{"blocked_by": blocked, "reclaimed_bytes": total, "retained_companions": []M{}, "freeable_companions": []M{}, "delete_with": []M{}}, nil
 	}
 	if method != "DELETE" || (p != "hub/delete-cached" && p != "hub/local/delete") {
 		return nil, errors.New("不支持此操作")
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.loading != nil {
-		return nil, errors.New("请等待模型加载完成")
-	}
-	for _, d := range s.jobs {
-		if d.working() && d.repo == str(m, "repo_id") {
-			return nil, errors.New("模型正在下载")
+	s.training.Lock()
+	defer s.training.Unlock()
+	err := s.removeModelFiles(protected, repo, func() error {
+		if whole {
+			root, err := os.OpenRoot(filepath.Dir(cache))
+			if err != nil {
+				return err
+			}
+			defer root.Close()
+			name := filepath.Base(cache)
+			if st, e := root.Lstat(name); e != nil || !st.IsDir() {
+				return errors.New("缓存目录已变化")
+			}
+			return root.RemoveAll(name)
 		}
-	}
-	for _, f := range files {
-		for _, srv := range s.models {
-			if srv.uses(f) {
-				return nil, errors.New("请先卸载模型")
+		// Validate all parts before touching any. Never follow a snapshot
+		// symlink to delete the underlying blob on a variant-only deletion.
+		for _, file := range files {
+			info, e := os.Lstat(file)
+			if e != nil || !info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0 {
+				return errors.New("文件状态已变化")
 			}
 		}
-	}
-	// Never recurse or follow a snapshot symlink to delete a shared blob.
-	for _, f := range files {
-		info, e := os.Lstat(f)
-		if e != nil || (!info.Mode().IsRegular() && info.Mode()&os.ModeSymlink == 0) {
-			return nil, errors.New("文件状态已变化")
+		for _, file := range files {
+			if e := os.Remove(file); e != nil {
+				return e
+			}
 		}
-	}
-	for _, f := range files {
-		if e := os.Remove(f); e != nil {
-			return nil, e
-		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	s.invalidate()
 	return M{"deleted": true}, nil
+}
+
+func revealModel(path string) (M, error) {
+	cmd := exec.Command("open", "-R", path)
+	if runtime.GOOS == "linux" {
+		cmd = exec.Command("xdg-open", filepath.Dir(path))
+	} else if runtime.GOOS == "windows" {
+		cmd = exec.Command("explorer", "/select,", path)
+	}
+	return M{"ok": true}, cmd.Run()
 }
 
 func browse(r *http.Request, m M) (M, error) {
@@ -677,6 +713,10 @@ func checkpointWeight(base, source, repo, cache string) (weight, bool) {
 		case "model_index.json", "modular_model_index.json":
 			pipeline = true
 		}
+		// Trainer state is not model data and may dwarf the adapter.
+		if f.Name() == "optimizer_state.safetensors" || f.Name() == "trainable.safetensors" || strings.HasPrefix(f.Name(), "optimizer.") || strings.HasPrefix(f.Name(), "scheduler.") || strings.HasPrefix(f.Name(), "rng_state") {
+			continue
+		}
 		if ext := modelWeightExt(f.Name()); ext != "" {
 			if info, e := os.Stat(join(base, f.Name())); e == nil && info.Mode().IsRegular() {
 				w.parts = append(w.parts, join(base, f.Name()))
@@ -707,12 +747,45 @@ func checkpointWeight(base, source, repo, cache string) (weight, bool) {
 		}
 	case w.size == 0:
 		return w, false
+	case nonemptyWeight(join(base, "unsloth_decision_config.json")):
+		w.format = "decision"
 	case adapter:
 		w.format = "adapter"
 	case !config && cache == "":
 		return w, false
 	default:
 		w.classifyCheckpoint(config)
+
 	}
 	return w, true
+}
+
+// Inspect only the bounded Safetensors header. A full SDXL checkpoint carries
+// a UNet, VAE and the second text encoder. A LoRA name alone is not evidence.
+func sdxlHeader(reader io.Reader) (bool, error) {
+	var n uint64
+	invalid := errors.New("权重文件头无效或过大")
+	if binary.Read(reader, binary.LittleEndian, &n) != nil || n < 2 || n > 8<<20 {
+		return false, invalid
+	}
+	data := make([]byte, n)
+	if _, e := io.ReadFull(reader, data); e != nil {
+		return false, invalid
+	}
+	var tensors map[string]json.RawMessage
+	if json.Unmarshal(data, &tensors) != nil || tensors == nil {
+		return false, invalid
+	}
+	var vae, unet, encoder bool
+	for name := range tensors {
+		switch {
+		case strings.HasPrefix(name, "first_stage_model.") || strings.HasPrefix(name, "vae."):
+			vae = true
+		case strings.HasPrefix(name, "model.diffusion_model.") || strings.HasPrefix(name, "unet."):
+			unet = true
+		case strings.HasPrefix(name, "conditioner.embedders.1.") || strings.HasPrefix(name, "text_encoder_2."):
+			encoder = true
+		}
+	}
+	return vae && unet && encoder, nil
 }

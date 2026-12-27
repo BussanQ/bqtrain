@@ -2,7 +2,7 @@ import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, 
 import { alertError, api, confirmAction, engine, notify, route, stream } from '../api'
 import { type Capability, type Hardware, type Health, type TrainForm, trainPayload } from './config'
 import { type Live, type MediaLive, type Progress, fmt } from './metrics'
-import { type DeviceFeatures, discreteDevice } from './resources'
+import { type DeviceFeatures, discreteDevice, trainingBackend, cpuOptimizer } from './resources'
 import { runSummary } from './validation'
 
 interface StartResult {
@@ -41,6 +41,7 @@ export function useTraining() {
   const pending = ref(false)
   const pendingID = ref('')
   const stopping = ref('')
+  const saving = ref(false)
   const error = ref('')
   const connection = ref('')
   const history = ref<string[]>([])
@@ -135,7 +136,15 @@ export function useTraining() {
       history.value = []
       offload.value = undefined
     }
-    if (stopping.value && (!active.value || (job.value && job.value !== stopping.value))) stopping.value = ''
+    if (stopping.value && (!active.value || (job.value && job.value !== stopping.value))) {
+      stopping.value = ''
+      saving.value = false
+    }
+    const status = monitorMedia.value ? media.value : llm.value
+    if (active.value && status?.stopping && job.value) {
+      stopping.value = job.value
+      saving.value = !!status.save_requested
+    }
     syncStream(llmActive.value && llm.value?.is_training_running ? llm.value.job_id : '')
     if (showing.value) {
       if (snapshot.value?.message && snapshot.value.message !== lastPhaseMessage) {
@@ -266,13 +275,22 @@ export function useTraining() {
     const payload = trainPayload(form, true)
     // Detach reactive arrays before the confirmation dialog opens.
     const body = JSON.parse(JSON.stringify(payload))
+    const backend = trainingBackend(form, device.value)
+    const torchCPU = !isMedia && backend === 'cpu'
+    if (torchCPU) {
+      body.load_in_4bit = false
+      body.optim = cpuOptimizer(body.optim)
+    }
     const base = engine.value?.base
     const warning = [
       runSummary(form),
-      '训练可能卸载已加载的推理模型，并按需下载模型和数据集。',
+      body.parallel_mode === 'ddp' ? 'DDP 将为每个进程加载完整基座，请检查可用内存。' : '',
+      'Go 将启动独立计算进程，并按需下载模型和数据集。已驻留的推理模型仍会占用内存。',
+      torchCPU
+        ? '此任务使用 CPU 和 ' + body.optim + ' 训练，模型将按非量化精度加载。'
+        : '计算后端 · ' + backend.toUpperCase(),
       form.p.enable_wandb && !isMedia ? '已启用 W&B，训练信息将发送至外部服务。' : '',
-      form.source === 's3' && !isMedia ? '将访问 S3，首次运行可能安装所需的 SDK。' : '',
-      form.trustFingerprint && !isMedia ? '已批准运行此版本的模型自定义代码。' : '',
+      form.source === 's3' && !isMedia ? '将使用已配置的 S3 访问权限读取数据。' : '',
     ]
       .filter(Boolean)
       .join('\n')
@@ -324,7 +342,7 @@ export function useTraining() {
       pendingID.value || (llm.value?.start_request_state === 'pending' ? llm.value.start_request_id : '')
     const isMedia = monitorMedia.value
     const base = engine.value?.base
-    if ((!jobId && !requestID) || stopping.value) return
+    if ((!jobId && !requestID) || (stopping.value && (save || !saving.value))) return
     const title = requestID ? '取消本次启动请求？' : save ? '停止训练并保存？' : '停止训练且不另存当前进度？'
     if (
       !(await confirmAction(
@@ -338,6 +356,7 @@ export function useTraining() {
     )
       return
     if (base !== engine.value?.base || jobId !== job.value) return
+    saving.value = save
     stopping.value = jobId || requestID || ''
     try {
       if (requestID) {
@@ -347,7 +366,7 @@ export function useTraining() {
         const now = await api<MediaLive>('/api/train/diffusion/status')
         if (!now.active || now.job_id !== jobId || engine.value?.base !== base)
           throw new Error('当前任务已变更，已取消停止操作。')
-        await api('/api/train/diffusion/stop', { save })
+        await api('/api/train/diffusion/stop', { save, expected_job_id: jobId })
       } else await api('/api/train/stop', { save, expected_job_id: jobId })
       notify('已发送停止请求', 'info')
     } catch (e) {
@@ -400,6 +419,7 @@ export function useTraining() {
     pending,
     pendingID,
     stopping,
+    saving,
     error,
     connection,
     history,

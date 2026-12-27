@@ -31,7 +31,6 @@ import {
   confirmAction,
   desktop,
   download,
-  engine,
   nativeOwner,
   navigate,
   notify,
@@ -555,7 +554,7 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
             管理模型
           </button>
           <button
-            v-if="!engine?.config.remote && (!nativeOwner() || chosen.source !== 'attachment')"
+            v-if="(!nativeOwner() || chosen.source !== 'attachment')"
             @click="perform(() => api(base + '/items/reveal', { id: chosen!.id }))"
           >
             <FolderOpen :size="15" />
@@ -623,7 +622,7 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
           <button
             class="icon"
             title="打开目录"
-            v-if="!engine?.config.remote"
+
             @click="perform(() => api(base + '/locations/reveal', { key: p.key }))"
           >
             <FolderOpen :size="16" />
@@ -631,7 +630,7 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
           <button
             class="icon"
             title="移动"
-            v-if="p.movable && !engine?.config.remote"
+            v-if="p.movable"
             @click="moveLocation(p)"
             :disabled="busy"
           >

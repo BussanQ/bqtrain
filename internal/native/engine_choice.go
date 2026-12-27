@@ -3,6 +3,7 @@ package native
 import (
 	"errors"
 	"net/http"
+	"runtime"
 	"strings"
 )
 
@@ -15,12 +16,12 @@ func (s *Service) defaultEngineSettings(r *http.Request, m M) (any, error) {
 	switch r.Method {
 	case "PUT":
 		switch m["engine"] {
-		case "auto", "llama.cpp", "mlx-lm", "splash":
+		case "auto", "llama.cpp", "mlx-lm", "transformers", "splash":
 			if err := s.set(defaultEngineKey, m["engine"]); err != nil {
 				return nil, err
 			}
 		default:
-			return nil, errors.New("请选择自动、llama.cpp、MLX 或 Splash")
+			return nil, errors.New("请选择自动、llama.cpp、MLX、Transformers 或 Splash")
 		}
 	case "GET":
 	default:
@@ -52,14 +53,25 @@ func chooseEngine(v weight, info, opts M, global string) engineChoice {
 		return engineChoice{Engine: e}
 	}
 	text := (v.format == "mlx" || v.format == "safetensors") && info["vision_config"] != true && info["model_file"] == nil && opts["is_lora"] != true && !v.splashDraft
-	auto := "studio"
+	if kind := str(info, "adapter_engine"); kind != "" {
+		return engineChoice{Engine: kind}
+	}
+	auto := "unsupported"
 	if v.format == "gguf" {
 		auto = "llama.cpp"
-	} else if text && v.format == "mlx" {
+	} else if text {
 		auto = "mlx-lm"
+		if v.format == "safetensors" && (runtime.GOOS != "darwin" || runtime.GOARCH != "arm64") {
+			auto = "transformers"
+		}
 	}
 	reason := ""
 	switch global {
+	case "transformers":
+		if text && v.format == "safetensors" && !v.partial {
+			return engineChoice{Engine: global}
+		}
+		reason = "Transformers 需要本机 Safetensors 文本模型"
 	case "llama.cpp":
 		if auto != "llama.cpp" {
 			reason = "llama.cpp 需要 GGUF 权重"

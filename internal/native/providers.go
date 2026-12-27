@@ -11,22 +11,7 @@ import (
 	"slices"
 	"strings"
 	"time"
-
-	"bqtrain/internal/studio"
 )
-
-// OwnerRoute lets ordinary owner requests reach Go even in Studio inference mode.
-// Unsupported actions still fall through to the authenticated Studio client.
-func OwnerRoute(path string) bool {
-	if nativeWorkspacePath(strings.TrimPrefix(path, "/api/")) || strings.HasPrefix(path, "/api/rag/") {
-		return true
-	}
-	switch path {
-	case "/api/settings/llama-cpp-path", "/api/settings/default-engine", "/api/settings/native-runtime":
-		return true
-	}
-	return strings.HasPrefix(path, "/api/llama/") || strings.HasPrefix(path, "/api/inference/tool-") || strings.HasPrefix(path, "/api/providers/") || strings.HasPrefix(path, "/api/chat/") || strings.HasPrefix(path, "/api/inference/chat") || path == "/api/inference/cancel" || path == "/api/inference/active-generations" || path == "/v1/chat/completions"
-}
 
 const providerKey = "provider_api_key"
 
@@ -82,7 +67,7 @@ func ownerSchema(db *sql.DB) error {
 			}
 		}
 	}
-	// Studio installs its own wake trigger, with additional event support.
+	// Keep existing triggers on upgraded workspaces.
 	if _, e = tx.Exec(`CREATE TRIGGER IF NOT EXISTS chat_message_wakes_thread AFTER INSERT ON chat_messages
  WHEN NEW.role='user' BEGIN
  UPDATE chat_threads SET sleep_until=NULL WHERE sleep_until IS NOT NULL AND
@@ -125,7 +110,7 @@ func providerByID(db reader, id string) (M, error) {
 	return ps[0], nil
 }
 
-func (s *Service) providers(r *http.Request, path string, m M, c *studio.Client) (any, error) {
+func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
 	if path == "public-key" && r.Method == "GET" {
 		return s.credentials.public()
 	}
@@ -140,22 +125,6 @@ func (s *Service) providers(r *http.Request, path string, m M, c *studio.Client)
 			out, e = providerRows(s.db, " ORDER BY created_at,id")
 			if e != nil {
 				return nil, e
-			}
-		}
-		if c != nil {
-			var more []M
-			ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-			defer cancel()
-			if (path == "registry" || slices.ContainsFunc(out, func(p M) bool { return p["native"] != true })) && c.Get(ctx, r.URL.RequestURI(), &more) == nil {
-				for _, p := range more {
-					if nativeProvider(str(p, "provider_type"), str(p, "api_type")) {
-						continue
-					}
-					if path == "" {
-						out = slices.DeleteFunc(out, func(x M) bool { return x["id"] == p["id"] })
-					}
-					out = append(out, p)
-				}
 			}
 		}
 		for _, p := range out {

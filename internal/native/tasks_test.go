@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 func TestTaskCalendar(t *testing.T) {
@@ -79,7 +79,7 @@ func taskAPI(t *testing.T, s *Service, method, path string, body M, want int) M 
 	}
 	req := httptest.NewRequest(method, "/api/scheduled-tasks"+path, strings.NewReader(raw))
 	rec := httptest.NewRecorder()
-	if !s.Handle(rec, req, nil, 0) || rec.Code != want {
+	if !s.Handle(rec, req) || rec.Code != want {
 		t.Fatalf("%s %s %d %s", method, path, rec.Code, rec.Body)
 	}
 	v := M{}
@@ -103,24 +103,22 @@ func TestTaskRequirements(t *testing.T) {
 	if err := putThread(s.db, M{"id": "thread", "title": "test", "modelType": "base", "projectId": "folder", "createdAt": 1}); err != nil {
 		t.Fatal(err)
 	}
-	check := func(draft M, studio, blocked bool) M {
+	check := func(draft M, unsupported, blocked bool) M {
 		t.Helper()
 		info := taskAPI(t, s, "POST", "/requirements", draft, 200)
-		if info["requiresStudio"] != studio || (str(info, "studioReason") != "") != studio ||
-			(str(info, "blockedReason") != "") != blocked || len(q.wake) != 0 {
+		if (str(info, "blockedReason") != "") != (unsupported || blocked) || len(q.wake) != 0 {
 			t.Fatal(draft, info)
 		}
 		return info
 	}
-	for _, draft := range []M{{}, {"model": "tiny.gguf"}, {"model": "repo/model:Q4_K_M"}, {"projectId": "plain"}, {"studioContext": true}} {
+	for _, draft := range []M{{}, {"model": "tiny.gguf"}, {"model": "repo/model:Q4_K_M"}, {"projectId": "plain"}, {"legacyContext": true}} {
 		check(draft, false, false)
 	}
 	for _, draft := range []M{{"model": "external::test"}, {"model": "repo/adapter"}, {"projectId": "folder"}, {"threadId": "thread"},
 		{"tools": []string{"code"}}, {"skills": "*"}, {"mcpServerIds": []string{"test"}}, {"access": "full", "tools": []string{"computer"}}} {
 		check(draft, true, false)
 	}
-	s.cfg.StudioInference = true
-	check(M{}, true, false)
+	check(M{}, false, false)
 	s.models = []*server{{id: "resident"}}
 	check(M{}, false, false)
 	check(M{"model": "resident"}, false, false)
@@ -180,7 +178,7 @@ func TestTaskLifecycle(t *testing.T) {
 		}
 	})
 	s.models = []*server{{id: "mock.gguf", base: srv.URL, alias: "safe"}}
-	s.StartScheduler(func() (bool, string) { return true, "" })
+	s.StartScheduler(func() bool { return true })
 	create := M{"title": "test", "prompt": "test", "timezone": "UTC", "schedule": M{"kind": "hourly", "hours": 1}, "archiveSuccessful": true}
 	a := taskAPI(t, s, "POST", "", create, 201)
 	path := "/" + str(a, "id")
@@ -220,9 +218,9 @@ func TestTaskLifecycle(t *testing.T) {
 	}
 	taskAPI(t, s, "PATCH", path, M{"access": "full"}, 403)
 	taskAPI(t, s, "PATCH", path, M{"tools": []string{"web_search"}}, 200)
-	taskAPI(t, s, "POST", path+"/run", M{}, 202)
+	taskAPI(t, s, "POST", path+"/run", M{}, 422)
 	time.Sleep(80 * time.Millisecond)
-	if a := taskAPI(t, s, "GET", path, nil, 200); a["requiresStudio"] != true || obj(a["lastRun"])["status"] != "queued" || calls.Load() != 1 {
+	if a := taskAPI(t, s, "GET", path, nil, 200); a["blockedReason"] == nil || obj(a["lastRun"])["status"] == "queued" || calls.Load() != 1 {
 		t.Fatal(a)
 	}
 	taskAPI(t, s, "DELETE", path, nil, 204)
@@ -237,7 +235,7 @@ func TestTaskLifecycle(t *testing.T) {
 func TestTaskLegacyAndConcurrency(t *testing.T) {
 	root := t.TempDir()
 	newService := func() *Service {
-		s, e := New(t.Context(), root, studio.Config{}, func(line string) { t.Log(line) })
+		s, e := New(t.Context(), root, hostenv.Config{}, func(line string) { t.Log(line) })
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -261,7 +259,7 @@ func TestTaskLegacyAndConcurrency(t *testing.T) {
 				t.Error(err)
 				return
 			}
-			task, run, e := q.claim(13200000, "")
+			task, run, e := q.claim(13200000)
 			if e != nil {
 				t.Error(e)
 			}
@@ -285,7 +283,7 @@ func TestTaskLegacyAndConcurrency(t *testing.T) {
 	if e = q.ready(); e != nil {
 		t.Fatal(e)
 	}
-	if _, run, e := q.claim(13400000, ""); e != nil || run != nil {
+	if _, run, e := q.claim(13400000); e != nil || run != nil {
 		t.Fatal(run, e)
 	}
 	h, e := rows(c.db, "SELECT * FROM scheduled_task_runs ORDER BY created_at")
@@ -295,119 +293,6 @@ func TestTaskLegacyAndConcurrency(t *testing.T) {
 	v, e := one(c.db, "SELECT tools_json, max_run_minutes FROM scheduled_tasks WHERE id='tools'")
 	if e != nil || encode(v["tools"]) != `["web_search"]` || num(v, "max_run_minutes") != 360 {
 		t.Fatal(v, e)
-	}
-}
-
-func TestTaskStudioExitIsolation(t *testing.T) {
-	s := testService(t)
-	// No polling loop: inspect the exact rows affected by the exit transaction.
-	q := &taskScheduler{service: s}
-	s.scheduler = q
-	task := taskAPI(t, s, "POST", "", M{"title": "test", "prompt": "test", "notify": "none", "timezone": "UTC", "schedule": M{"kind": "hourly", "hours": 1}}, 201)
-	q.wake = make(chan struct{}, 1)
-	for _, row := range []struct{ id, worker, reservation, original string }{
-		{"reserved", "bq-studio-old", "", ""},
-		{"taken", "python", "bq-studio-old", "python"},
-		{"new", "bq-studio-old-new", "", ""},
-		{"other", "python", "bq-studio-other", "python"},
-		{"go", "bq-go-live", "", ""},
-		{"reassigned", "different", "bq-studio-old", "python"},
-		{"completed", "python", "bq-studio-old", "python"},
-	} {
-		if _, err := s.db.Exec(`INSERT INTO scheduled_task_runs(id,task_id,source,status,created_at,worker_id)
- VALUES(?,?,'manual','running',?,?)`, row.id, task["id"], now(), row.worker); err != nil {
-			t.Fatal(err)
-		}
-		if row.reservation != "" {
-			if _, err := s.db.Exec("INSERT INTO bq_studio_handoffs(run_id,reservation,worker_id) VALUES(?,?,?)", row.id, row.reservation, row.original); err != nil {
-				t.Fatal(err)
-			}
-		}
-	}
-	if _, err := s.db.Exec("UPDATE scheduled_task_runs SET status='succeeded',finished_at=123 WHERE id='completed'"); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
-		if err := s.StudioExited("bq-studio-old"); err != nil {
-			t.Fatal(err)
-		}
-		select {
-		case <-q.wake:
-		default:
-			t.Fatal("scheduler not woken")
-		}
-	}
-	got, err := rows(s.db, taskRuns+runTable)
-	if err != nil || len(got) != 7 {
-		t.Fatal(got, err)
-	}
-	for _, run := range got {
-		switch run["id"] {
-		case "reserved", "taken":
-			if run["status"] != "failed" || run["errorCode"] != "interrupted" || run["finishedAt"] == nil {
-				t.Fatal(run)
-			}
-		case "completed":
-			if run["status"] != "succeeded" || num(run, "finishedAt") != 123 {
-				t.Fatal(run)
-			}
-		default:
-			if run["status"] != "running" || run["finishedAt"] != nil {
-				t.Fatal(run)
-			}
-		}
-	}
-	remaining, err := rows(s.db, "SELECT reservation FROM bq_studio_handoffs")
-	if err != nil || len(remaining) != 1 || remaining[0]["reservation"] != "bq-studio-other" {
-		t.Fatal(remaining, err)
-	}
-}
-
-func TestTaskStudioClaimDuringExit(t *testing.T) {
-	s := testService(t)
-	s.cfg.Tools = true
-	q := &taskScheduler{service: s}
-	s.scheduler = q
-	task := taskAPI(t, s, "POST", "", M{"title": "test", "prompt": "test", "tools": []string{"web_search"}, "notify": "none", "timezone": "UTC", "schedule": M{"kind": "hourly", "hours": 1}}, 201)
-	path := "/" + str(task, "id")
-	taskAPI(t, s, "POST", path+"/run", nil, 202)
-	// An old snapshot must not publish work after the old process exited.
-	q.access = func() (bool, string) { return true, "new" }
-	if _, _, err := q.claim(now(), "old"); err != nil {
-		t.Fatal(err)
-	}
-	if run := obj(taskAPI(t, s, "GET", path, nil, 200)["lastRun"]); run["status"] != "queued" {
-		t.Fatal(run)
-	}
-	// Stop the new process between its final access check and claim commit.
-	// The exit must serialize after that transaction and see the reservation.
-	entered, release := make(chan struct{}), make(chan struct{})
-	q.access = func() (bool, string) {
-		close(entered)
-		<-release
-		return true, "new"
-	}
-	claimed, exited := make(chan error, 1), make(chan error, 1)
-	go func() {
-		_, _, err := q.claim(now(), "new")
-		claimed <- err
-	}()
-	select {
-	case <-entered:
-	case <-time.After(2 * time.Second):
-		close(release)
-		t.Fatal("claim never rechecked the process")
-	}
-	go func() { exited <- s.StudioExited("new") }()
-	close(release)
-	if err := <-claimed; err != nil {
-		t.Fatal(err)
-	}
-	if err := <-exited; err != nil {
-		t.Fatal(err)
-	}
-	if run := obj(taskAPI(t, s, "GET", path, nil, 200)["lastRun"]); run["errorCode"] != "interrupted" {
-		t.Fatal(run)
 	}
 }
 
@@ -421,18 +306,18 @@ func TestTaskTimerRestart(t *testing.T) {
 	defer mock.Close()
 	// Seed an overdue, enabled task in the legacy table. Do not manually enqueue it.
 	start := func() *Service {
-		s, e := New(t.Context(), root, studio.Config{}, func(line string) { t.Log(line) })
+		s, e := New(t.Context(), root, hostenv.Config{}, func(line string) { t.Log(line) })
 		if e != nil {
 			t.Fatal(e)
 		}
 		s.models = []*server{{id: "fixture.gguf", base: mock.URL, alias: "fixture"}}
-		s.StartScheduler(func() (bool, string) { return true, "" })
+		s.StartScheduler(func() bool { return true })
 		return s
 	}
 	s := start()
 	task := taskAPI(t, s, "POST", "", M{"title": "timed", "prompt": "test", "timezone": "UTC", "schedule": M{"kind": "hourly", "hours": 1}}, 201)
 	s.Close()
-	db, e := openDB(root + "/studio/studio.db")
+	db, e := openDB(root + "/workspace/bqtrain.db")
 	if e != nil {
 		t.Fatal(e)
 	}

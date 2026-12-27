@@ -31,7 +31,7 @@ func TestEnginePreferenceRouting(t *testing.T) {
 	}
 	post := func(p string, m M) (any, error) {
 		m["model_path"] = dir
-		return s.inference(nil, httptest.NewRequest("POST", "/", nil), "inference/"+p, m, nil)
+		return s.inference(nil, httptest.NewRequest("POST", "/", nil), "inference/"+p, m)
 	}
 	set := func(k string, v any) {
 		t.Helper()
@@ -45,7 +45,7 @@ func TestEnginePreferenceRouting(t *testing.T) {
 	if route, e := post("engine-route", M{"use_saved_settings": true}); e != nil || route.(engineChoice).Engine != "splash" {
 		t.Fatal(route, e)
 	}
-	if why := s.taskStudioReason(s.db, M{"model": dir}); why != "" {
+	if why := s.taskUnavailableReason(s.db, M{"model": dir}); why != "" {
 		t.Fatal(why)
 	}
 	if v, e := post("models", M{}); e != nil || !strings.Contains(encode(v), `"engine":"splash"`) {
@@ -73,7 +73,7 @@ func TestEnginePreferenceRouting(t *testing.T) {
 		t.Fatal(e)
 	}
 	set(defaultEngineKey, "llama.cpp")
-	if v, e := post("engine-route", M{"engine": "auto", "use_saved_settings": true}); e != nil || v.(engineChoice).Engine != "studio" || v.(engineChoice).Reason == "" {
+	if v, e := post("engine-route", M{"engine": "auto", "use_saved_settings": true}); e != nil || v.(engineChoice).Engine != "mlx-lm" || v.(engineChoice).Reason == "" {
 		t.Fatal(v, e)
 	}
 	if v, _ := s.override(dir, ""); v["engine"] != "mlx-lm" {
@@ -92,12 +92,12 @@ func TestEnginePreferenceAccess(t *testing.T) {
 	s.OwnerActive = func() bool { return false }
 	for _, p := range []string{"settings/default-engine", "settings/native-runtime", "settings/llama-cpp-path", "llama/backend"} {
 		for _, method := range []string{"GET", "PUT"} {
-			if _, err := s.route(nil, httptest.NewRequest(method, "/", nil), p, M{"engine": "splash"}, nil, 0); err != noAccess {
+			if _, err := s.route(nil, httptest.NewRequest(method, "/", nil), p, M{"engine": "splash"}); err != noAccess {
 				t.Fatal(method, p, err)
 			}
 		}
 	}
-	if _, err := s.inference(nil, httptest.NewRequest("POST", "/", nil), "inference/engine-route", M{"model_path": "foo/bar"}, nil); err != noAccess {
+	if _, err := s.inference(nil, httptest.NewRequest("POST", "/", nil), "inference/engine-route", M{"model_path": "foo/bar"}); err != noAccess {
 		t.Fatal(err)
 	}
 	if s.defaultEngine() != "auto" {

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onDeactivated, ref } from 'vue'
 import { ExternalLink, FolderOpen } from 'lucide-vue-next'
-import { api, confirmAction, engine, external, navigate, notify, pick } from '../api'
+import { api, confirmAction, external, navigate, notify, pick } from '../api'
 import { bytes } from './common'
 import { settingsBase, useSettings } from './settings'
 import SettingsHead from './SettingsHead.vue'
@@ -13,9 +13,6 @@ const locations = [
     desc: '缓存路径变更后需重新加载模型。原有文件会保留。',
   },
   { key: 'projects-home', field: 'projects_home', title: '项目默认目录', desc: '用于创建新的项目工作区。' },
-  ...(engine.value?.config.remote || (engine.value?.pid && !engine.value?.managedLogin)
-    ? [{ key: 'llama-cpp-path', field: 'path', title: 'llama.cpp 目录', desc: '选择包含 llama-server 的目录。' }]
-    : []),
 ]
 const {
   state: s,
@@ -36,7 +33,7 @@ const {
 const token = ref('')
 onDeactivated(() => (token.value = ''))
 async function delKey() {
-  if (await confirmAction('删除 Studio 中保存的 Hugging Face 令牌？'))
+  if (await confirmAction('删除本机保存的 Hugging Face 令牌？'))
     await commit('hugging-face-token', undefined, 'DELETE')
 }
 function saveHub() {
@@ -186,7 +183,7 @@ function updatePath(p: (typeof locations)[number], reset = false) {
             <button
               class="icon"
               title="选择目录"
-              v-if="s[p.key].editable && !engine?.config.remote"
+              v-if="s[p.key].editable"
               @click="
                 pick('directory', p.title).then((dir) => {
                   if (dir) s[p.key][p.field] = dir
@@ -198,7 +195,7 @@ function updatePath(p: (typeof locations)[number], reset = false) {
           </div>
           <div v-if="s[p.key].editable" class="end">
             <button
-              :disabled="busy || !(s[p.key].is_custom || s[p.key].source === 'studio')"
+              :disabled="busy || !(s[p.key].is_custom)"
               @click="updatePath(p, true)"
             >
               恢复默认
@@ -207,7 +204,7 @@ function updatePath(p: (typeof locations)[number], reset = false) {
           </div>
           <p v-else class="hint">
             当前路径由运行环境指定。
-            <button class="flat-btn" v-if="!engine?.config.remote" @click="navigate('runtime')">
+            <button class="flat-btn"  @click="navigate('runtime')">
               前往运行环境修改
             </button>
           </p>

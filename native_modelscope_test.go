@@ -9,13 +9,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 const msCatalog = "/api/hub/modelscope/api/models"
@@ -24,7 +23,7 @@ func modelScopeApp(t *testing.T) *App {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("BQTRAIN_PYTHON", "")
-	a := localApp(t, t.TempDir(), studio.Config{})
+	a := localApp(t, t.TempDir(), hostenv.Config{})
 	call(t, a, "/api/settings/hub/source", "PUT", data{"source": "modelscope"})
 	if !strings.Contains(call(t, a, "/api/health", "GET", nil), `"hub_source":"modelscope"`) {
 		t.Fatal("wrong hub source")
@@ -53,7 +52,7 @@ func TestNativePublicModelScope(t *testing.T) {
 		t.Logf("%s → %d bytes", check.path, len(raw))
 	}
 	if a.State().PID != 0 {
-		t.Fatal("Studio was launched")
+		t.Fatal("unexpected training worker")
 	}
 }
 
@@ -66,7 +65,7 @@ const scopeRepo = "Demo/Result-GGUF"
 const scopeItem = `{"id":"Demo/Result-GGUF","created_at":"2026-01-01","params":1000,"tags":["model_type:qwen2","task:text-generation","library:gguf","license:mit","custom_tag:chat"],"gated":true}`
 
 // Exercise the real desktop gateway, replacing only outbound ModelScope HTTP.
-// The local workspace contains no installed Studio or user credentials.
+// The local workspace contains no installed Python runtime or user credentials.
 func scopeFixture(t *testing.T) (*App, *atomic.Int32, chan string) {
 	t.Helper()
 	base := http.DefaultTransport
@@ -79,7 +78,7 @@ func scopeFixture(t *testing.T) (*App, *atomic.Int32, chan string) {
 			return base.RoundTrip(r)
 		}
 		calls.Add(1)
-		if r.URL.Scheme != "https" || r.URL.Host != "www.modelscope.cn" || r.Method != "GET" || r.URL.User != nil || r.Header.Get("Authorization")+r.Header.Get("Cookie")+r.Header.Get("X-HF-Token")+r.Header.Get("X-Unsloth-HF-Token") != "" || strings.Contains(r.URL.RawQuery, "fixture-secret") {
+		if r.URL.Scheme != "https" || r.URL.Host != "www.modelscope.cn" || r.Method != "GET" || r.URL.User != nil || r.Header.Get("Authorization")+r.Header.Get("Cookie")+r.Header.Get("X-HF-Token") != "" || strings.Contains(r.URL.RawQuery, "fixture-secret") {
 			t.Errorf("unsafe outbound request to %s", r.URL.Host)
 			return nil, errors.New("unsafe request")
 		}
@@ -250,7 +249,7 @@ func TestNativeModelScopeCatalog(t *testing.T) {
 	}
 	call(t, a, "/api/settings/hub/source", "PUT", data{"source": "huggingface"})
 	if !strings.Contains(call(t, a, "/api/health", "GET", nil), "/api/hub/proxy/native") || a.State().PID != 0 || len(a.Logs()) != 0 {
-		t.Fatal("hub selection or Studio state changed")
+		t.Fatal("hub selection or worker state changed")
 	}
 }
 
@@ -277,23 +276,20 @@ func TestNativeModelScopeBrowser(t *testing.T) {
 		t.Fatal("ModelScope bypassed gateway")
 	}
 	if a.State().PID != 0 || len(a.Logs()) != 0 {
-		t.Fatal("unexpected Studio launch")
+		t.Fatal("unexpected training worker launch")
 	}
 }
 
 func TestNativeModelScopeRequiresOwner(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
-	root := t.TempDir()
-	auth := filepath.Join(root, "studio", "auth")
-	if err := os.MkdirAll(auth, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(auth, "auth.db"), nil, 0600); err != nil {
-		t.Fatal(err)
-	}
-	a := localApp(t, root, studio.Config{})
-	if code, raw := requestLocal(a.State().Base, msCatalog, "GET", nil, false); code != 401 || !strings.Contains(raw, "登录") || a.State().PID != 0 {
+	a := localApp(t, t.TempDir(), hostenv.Config{})
+	// A protected workspace is rejected before activation (covered in
+	// TestLockedWorkspaceUnchanged). Simulate a lost grant on a live gateway.
+	a.mu.Lock()
+	a.local.ownerLocked = true
+	a.mu.Unlock()
+	if code, raw := requestLocal(a.State().Base, msCatalog, "GET", nil, false); code != 401 || !strings.Contains(raw, "归属") || a.State().PID != 0 {
 		t.Fatal(code, raw)
 	}
 }

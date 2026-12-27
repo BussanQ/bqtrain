@@ -43,7 +43,7 @@ export function mergeStats(state: ChatMetrics, chunk: StatsChunk, engine?: strin
     count(usage?.prompt_tokens) ?? state.input ?? count((count(t?.prompt_n) ?? 0) + (engine === 'splash' ? 0 : count(t?.cache_n) ?? 0))
   const completion = count(usage?.completion_tokens)
   const predicted = count(t?.predicted_n)
-  // Studio external tool summaries may contain just the last pass's timings.
+  // Legacy external tool summaries may contain just the last pass's timings.
   if (completion && (predicted || chunk.id === 'chatcmpl-external-tools') && completion !== predicted) {
     state.tokens = completion
     state.decodeMs = state.decodeTps = state.estimated = undefined
@@ -71,16 +71,16 @@ export function mergeStats(state: ChatMetrics, chunk: StatsChunk, engine?: strin
   }
 }
 
-// Existing Studio threads may have no bq object. Only use reported counts:
+// Existing legacy threads may have no bq object. Only use reported counts:
 // timing.tokenCount can be a character estimate and firstTokenTime can be
 // prefill time. Neither is sufficient evidence for a new measurement.
-export interface StudioMetrics {
+export interface LegacyMetrics {
   serverTimings?: StatsChunk['timings']
   timing?: { totalStreamTime?: number }
   contextUsage?: { completionTokens?: number; promptTokens?: number }
 }
 
-export function studioMetrics(meta: StudioMetrics): ChatMetrics {
+export function legacyMetrics(meta: LegacyMetrics): ChatMetrics {
   const state: ChatMetrics = { elapsed: positive(meta.timing?.totalStreamTime) }
   mergeStats(state, {
     timings: meta.serverTimings,

@@ -18,6 +18,7 @@ import {
   applyFields,
   applyRoute,
   dataName,
+  isRL,
   id,
   type MediaInfo,
   modes,
@@ -30,6 +31,7 @@ import { fmt } from './metrics'
 import { fromRecord, getDetail } from './records'
 import { message, useTraining } from './session'
 import { validate } from './validation'
+import { trainingBackend } from './resources'
 import DevicePanel from './DevicePanel.vue'
 import ModelStep from './ModelStep.vue'
 import './training.css'
@@ -54,13 +56,24 @@ const presets = ref(false)
 const attempted = ref(false)
 const generation = ref(0)
 const restoring = ref(false)
-const issues = computed(() => validate(form.value, s.device, s.capability, s.features))
+const backend = computed(() => trainingBackend(form.value, s.device))
+const issues = computed(() => validate(form.value, backend.value, s.capability, s.features))
 const modelName = computed(() => (media.value ? m.value.base_model : p.value.model_name))
 const selectedData = computed(() => dataName(form.value))
 const batch = computed(() =>
   media.value
     ? m.value.train_batch_size * m.value.gradient_accumulation_steps
     : p.value.batch_size * p.value.gradient_accumulation_steps
+)
+const worldSize = computed(() =>
+  !media.value &&
+  ['text', 'vision'].includes(form.value.mode) &&
+  !isRL(form.value.objective) &&
+  p.value.parallel_mode === 'ddp'
+    ? backend.value === 'cuda'
+      ? p.value.gpu_ids.length || s.capability?.gpus.length || 1
+      : p.value.cpu_processes
+    : 1
 )
 const length = computed(() =>
   form.value.bySteps
@@ -327,13 +340,18 @@ watch(
           </template>
           <template v-else>
             <KeepAlive :key="generation">
-              <ModelStep v-if="step === 0" :form="form" :device="s.device" />
+              <ModelStep
+                v-if="step === 0"
+                :form="form"
+                :host="s.device"
+                :device="form.mode === 'decision' ? s.device : backend"
+              />
               <DataStep v-else-if="step === 1" :form="form" />
-              <TuneStep v-else-if="step === 2" :form="form" :device="s.device" />
+              <TuneStep v-else-if="step === 2" :form="form" :device="backend" />
               <RuntimeStep
                 v-else
                 :form="form"
-                :device="s.device"
+                :device="backend"
                 :capability="s.capability"
                 :features="s.features"
               />
@@ -378,12 +396,18 @@ watch(
             </dl>
             <hr class="ft-line" />
             <dl class="ft-values">
+              <dt>计算后端</dt>
+              <dd>{{ backend.toUpperCase() || '检测中' }}</dd>
               <dt>训练长度</dt>
               <dd>{{ length }}</dd>
               <dt>学习率</dt>
               <dd>{{ media ? m.learning_rate : p.learning_rate }}</dd>
               <dt>每步样本数</dt>
-              <dd>{{ fmt(batch) }} / 设备</dd>
+              <dd>{{ fmt(batch * worldSize) }}</dd>
+              <template v-if="worldSize > 1">
+                <dt>数据并行</dt>
+                <dd>{{ worldSize }} 进程 × {{ fmt(batch) }}</dd>
+              </template>
               <template v-if="!media">
                 <dt>序列长度</dt>
                 <dd>{{ fmt(p.max_seq_length) }}</dd>

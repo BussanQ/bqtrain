@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -37,6 +38,10 @@ var mlxLabel = regexp.MustCompile("(?i)(^|[-_./])mlx($|[-_./])")
 var tensorShard = regexp.MustCompile(`^(.*)-([0-9]{5})-of-([0-9]{5})\.safetensors$`)
 
 func (v weight) nativeMLX(engine string) bool {
+	if v.format == "adapter" {
+		_, kind := v.adapterBase()
+		return kind == "mlx-lm"
+	}
 	if engine == "mlx-lm" {
 		return v.format == "mlx" || v.format == "safetensors"
 	}
@@ -91,6 +96,10 @@ func tensorFormat(files []string) string {
 
 func (w *weight) classifyCheckpoint(config bool) {
 	cfg := configAt(join(w.path, "config.json"))
+	if cfg["speculators_model_type"] == "eagle3" || slices.Contains(list(cfg["architectures"]), any("Qwen3DSparkModel")) {
+		w.format = "drafter"
+		return
+	}
 	w.splashDraft = encode(cfg["architectures"]) == `["DFlash2DraftModel"]`
 	quant := obj(cfg["quantization"])
 	if len(quant) == 0 {
@@ -182,11 +191,48 @@ func (s *Service) checkpoint(id, q string) (weight, bool) {
 	return weight{}, false
 }
 
+// Resolve adapters only against an already present local base. Never let
+// an imported adapter implicitly download code or a model during inference.
+func (v weight) adapterBase() (string, string) {
+	if v.format != "adapter" {
+		return "", ""
+	}
+	cfg := configAt(join(v.path, "adapter_config.json"))
+	engine, base, file := "mlx-lm", str(cfg, "model"), "adapters.safetensors"
+	if cfg["lora_parameters"] == nil {
+		if cfg["peft_type"] != "LORA" || str(cfg, "task_type") != "" && str(cfg, "task_type") != "CAUSAL_LM" {
+			return "", ""
+		}
+		engine, base, file = "transformers", str(cfg, "base_model_name_or_path"), "adapter_model.safetensors"
+	}
+	if !filepath.IsAbs(base) || base == v.path {
+		return "", ""
+	}
+	if st, e := os.Stat(join(v.path, file)); e != nil || !st.Mode().IsRegular() {
+		return "", ""
+	}
+	return base, engine
+}
+func (v weight) supportsTextEngine(engine string) bool {
+	if v.format == "adapter" {
+		_, kind := v.adapterBase()
+		return kind == engine && kind != ""
+	}
+	if engine == "transformers" {
+		return v.format == "safetensors"
+	}
+	return v.nativeMLX(engine)
+}
+
 func (v weight) metadata() (M, error) {
 	if v.format == "gguf" {
 		return readHeader(v.path)
 	}
-	cfg := configAt(join(v.path, "config.json"))
+	base, adapterEngine := v.adapterBase()
+	if base == "" {
+		base = v.path
+	}
+	cfg := configAt(join(base, "config.json"))
 	text := obj(cfg["text_config"])
 	if len(text) == 0 {
 		text = cfg
@@ -196,7 +242,7 @@ func (v weight) metadata() (M, error) {
 	if b := smallFile(join(v.path, "chat_template.jinja")); len(b) > 0 {
 		template = string(b)
 	}
-	info := M{"tokenizer.chat_template": template, "vision_config": len(obj(cfg["vision_config"])) > 0,
+	info := M{"adapter_engine": adapterEngine, "tokenizer.chat_template": template, "vision_config": len(obj(cfg["vision_config"])) > 0,
 		"model_file": cfg["model_file"], "model_type": cfg["model_type"], "embedding_length": text["hidden_size"], "attention.head_count": text["num_attention_heads"],
 		"attention.head_count_kv": text["num_key_value_heads"], "block_count": text["num_hidden_layers"], "head_dim": text["head_dim"]}
 	for _, n := range []int{num(text, "max_position_embeddings"), num(text, "n_positions"), num(text, "seq_length"), num(cfg, "max_position_embeddings"), num(tok, "model_max_length")} {
@@ -230,10 +276,29 @@ func (s *Service) describeWith(v weight, row, prefs M, global string) M {
 	row["context_length"] = window(info)
 	row["context_estimated"] = num(info, "context_length") != window(info)
 	caps := obj(row["capabilities"])
+	if v.format == "drafter" || v.format == "decision" {
+		caps["can_chat"], caps["can_train"] = false, false
+		row["engine"] = "辅助权重"
+		if v.format == "decision" {
+			row["engine"] = "结构化决策"
+			caps["can_train"] = nonemptyWeight(join(v.path, "joint_head.safetensors")) && !nonemptyWeight(join(v.path, "adapter_config.json"))
+		}
+		row["capabilities"] = caps
+		return row
+	}
+	if v.format == "gguf" {
+		caps["can_train"] = s.training.device == "cuda" && !shards.MatchString(v.path)
+		if caps["can_train"] == false {
+			caps["train_block_reason"] = "GGUF 训练需要 CUDA、Unsloth 和单文件权重"
+		}
+	}
 	choice := chooseEngine(v, info, prefs, global)
 	row["engine"] = choice.Engine
 	if choice.Reason != "" {
 		row["engine_reason"] = choice.Reason
+	}
+	if choice.Engine == "unsupported" {
+		caps["can_chat"] = false
 	}
 	if v.splashDraft {
 		row["engine"] = "DFlash2"
@@ -253,7 +318,7 @@ func (s *Service) describeWith(v weight, row, prefs M, global string) M {
 	} else if choice.Engine == "llama.cpp" {
 		caps["vision"] = visionProjector(sidecar(v.path, "mmproj"))
 		caps["tools"] = s.cfg.Tools && templateTools(str(info, "tokenizer.chat_template"))
-	} else if choice.Engine == "mlx-lm" {
+	} else if choice.Engine == "mlx-lm" || choice.Engine == "transformers" {
 		caps["vision"] = false
 		caps["tools"] = false
 	}
@@ -268,13 +333,13 @@ func checkMLX(v weight, info, m M) error {
 		return errors.New("MLX 权重分片不完整")
 	}
 	if info["model_file"] != nil {
-		return errors.New("独立 MLX 禁止自定义模型代码，请使用 Studio 进行审查")
+		return errors.New("独立 MLX 禁止自定义模型代码")
 	}
 	if str(info, "model_type") == "" {
 		return errors.New("config.json 缺少 model_type")
 	}
 	if info["vision_config"] == true {
-		return errors.New("独立 mlx-lm 仅支持文本模型，多模态模型请使用 Studio")
+		return errors.New("独立 mlx-lm 仅支持文本模型")
 	}
 	if str(m, "chat_template_override") == "" && str(info, "tokenizer.chat_template") == "" {
 		return errors.New("未找到对话模板，请在启动参数指定模板")

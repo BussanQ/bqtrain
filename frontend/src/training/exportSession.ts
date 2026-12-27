@@ -4,12 +4,11 @@ import {
   type ExportForm,
   type ExportStatus,
   type Operation,
-  type Probe,
   type RunState,
   inputName,
   plan,
   requestFor,
-  usesCompressor,
+  calibrating,
 } from './exporting'
 import { message } from './session'
 import { shortName } from './config'
@@ -190,31 +189,19 @@ export function useExport() {
     failure.value = ''
     let pending: RunState | undefined
     try {
-      let install = false
-      if (usesCompressor(f)) {
-        const probe = await api<Probe>('/api/export/llm-compressor-probe')
-        if (!probe.ready) {
-          if (!probe.needs_consent || probe.blocked_reason || probe.offline || probe.autoinstall_disabled)
-            throw new Error(probe.blocked_reason || '请先在 Python 环境中安装 llm-compressor，或改选其他精度')
-          if (
-            !(await confirmAction(
-              (probe.install_summary ||
-                '需要在 ' + probe.consent_kind + ' Python 环境安装 llm-compressor 及依赖。') +
-                '\n仅对此次压缩导出授权。',
-              '允许安装压缩依赖？'
-            ))
-          )
-            return
-          install = true
-        }
-      }
       const details = items.map((i) => i.label + ' → ' + i.path + (i.repo ? '\n发布到 ' + i.repo : '')).join('\n')
       const consent = await confirmAction(
         '来源  ' +
           source +
           '\n' +
           details +
-          '\n\n请确认保存目录，已有同名文件可能被覆盖。' +
+          (isText && f.reap && (f.original || f.merged || f.gguf)
+            ? '\nREAP 校准数据  ' + f.dataset + '\n裁剪比例  ' + Math.round(f.sparsity * 100) + '%'
+            : '') +
+          (calibrating(f)
+            ? '\n量化校准数据  ' + f.calibrationFile + ' · 最多 ' + f.calibrationSamples + ' 条'
+            : '') +
+          '\n\n请使用新目录，已有目录不会被覆盖。' +
           (push
             ? '\n将上传模型到 Hugging Face，' +
               (f.private ? '新建仓库设为私有。' : '新建仓库设为公开。') +
@@ -226,8 +213,9 @@ export function useExport() {
       const state = await api<ExportStatus>(statusPath)
       if (state.is_export_active || active(state.run) || host !== engine.value?.base)
         throw new Error('导出服务状态已变化，请稍后再试')
-      const request = requestFor(f, install)
-      const opId = request.kind === 'run' ? request.body.op_id : request.kind === 'base' ? request.load.op_id : ''
+      const request = requestFor(f)
+      const opId = request.body.op_id
+      if (!opId) throw new Error('无法创建导出任务标识')
       activeId.value = opId
       lastRunId = opId
       submitting.value = true

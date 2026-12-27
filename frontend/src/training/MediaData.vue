@@ -96,9 +96,11 @@ async function inspect() {
   const i = ++loadId
   loading.value = true
   try {
-    const response = await api<{ images: Picture[] }>(galleryPath.value + '/images')
+    const response = await api<{ images: Picture[] }>(
+      galleryPath.value + '/images?caption_column=' + enc(m.value.caption_column || 'text')
+    )
     if (i !== loadId) return
-    gallery.value = response.images.filter((item) => item.kind !== 'clip')
+    gallery.value = response.images
     selected.value = ''
     page.value = 0
     if (visible.value[0]) selectImage(visible.value[0])
@@ -140,7 +142,7 @@ async function remove() {
   if (
     !item ||
     saving.value ||
-    !(await confirmAction('将删除 ' + item.filename + ' 及关联标注，无法撤销。', '删除这张图片？')) ||
+    !(await confirmAction('将删除 ' + item.filename + ' 及关联标注，无法撤销。', '删除该素材？')) ||
     i !== loadId
   )
     return
@@ -152,7 +154,7 @@ async function remove() {
     selected.value = ''
     page.value = Math.max(0, Math.min(page.value, Math.ceil(images.value.length / pageSize) - 1))
     emit('reload')
-    notify('已删除图片')
+    notify('已删除素材')
   } catch (e) {
     alertError(e)
   } finally {
@@ -175,7 +177,7 @@ async function add() {
     if (
       !ex ||
       !(await confirmAction(
-        '从 ' + ex.repo + ' 下载最多 ' + ex.image_cap + ' 张样本。请确认符合 ' + ex.license + ' 许可。',
+        '在当前工作区生成 ' + ex.image_cap + ' 张几何图形和对应标注。不会下载外部文件。',
         '导入示例数据集？'
       ))
     )
@@ -235,7 +237,12 @@ async function add() {
           已有素材
         </button>
         <button :disabled="uploading" :class="{ active: mode === 'upload' }" @click="mode = 'upload'">上传</button>
-        <button :disabled="uploading" :class="{ active: mode === 'example' }" @click="mode = 'example'">
+        <button
+          v-if="!family?.is_video"
+          :disabled="uploading"
+          :class="{ active: mode === 'example' }"
+          @click="mode = 'example'"
+        >
           示例集
         </button>
       </div>
@@ -264,7 +271,7 @@ async function add() {
       </div>
       <p v-if="info" class="ft-note">已管理目录位于 {{ info.datasets_root }}</p>
       <p v-if="chosen?.clip_count && !family?.is_video" class="ft-warn">
-        所选数据包含视频。请核对模型系列能否使用这些片段。
+        当前图像模型只会读取图片，视频训练请选择 Wan 2.1。
       </p>
       <p v-if="chosen && chosen.clip_count > 0 && chosen.image_count > 0" class="ft-warn">
         建议拆分为单独的图片集与视频集，避免混合输入。
@@ -322,7 +329,7 @@ async function add() {
           {{
             selectedFiles.length ? '已选择 ' + selectedFiles.length + ' 个文件' : '选择图片、视频与同名标注文件'
           }}
-          <small>支持图片、视频和 .txt、.caption、.jsonl 文件</small>
+          <small>支持图片、视频和同名 .txt 或 .caption 标注，也可以上传 metadata.jsonl</small>
         </button>
       </template>
       <button
@@ -345,11 +352,11 @@ async function add() {
       <input v-model.trim="m.caption_column" placeholder="text" />
     </label>
   </section>
-  <section v-if="chosen?.image_count" class="panel ft-main">
+  <section v-if="chosen?.image_count || chosen?.clip_count" class="panel ft-main">
     <div class="ft-split">
       <h2 class="ft-caption">
         <PencilLine :size="18" />
-        图片标注
+        素材标注
       </h2>
       <button
         class="secondary"
@@ -377,8 +384,8 @@ async function add() {
           </button>
         </div>
       </div>
-      <p v-if="loading" class="ft-note">加载图片列表…</p>
-      <p v-else-if="!visible.length" class="ft-note">当前筛选条件下没有图片。</p>
+      <p v-if="loading" class="ft-note">加载素材列表…</p>
+      <p v-else-if="!visible.length" class="ft-note">当前筛选条件下没有素材。</p>
       <div v-else class="thumbs">
         <button
           v-for="img in visible"
@@ -387,7 +394,9 @@ async function add() {
           :class="{ active: selected === img.filename }"
           @click="selectImage(img)"
         >
+          <span v-if="img.kind === 'clip'" class="clip-label">视频 · {{ img.filename }}</span>
           <img
+            v-else
             :src="blobURL(galleryPath + '/image/' + enc(img.filename) + '?thumb=180')"
             :alt="img.filename"
             loading="lazy"
@@ -397,7 +406,16 @@ async function add() {
       </div>
       <template v-if="selectedItem">
         <div class="ft-row">
+          <video
+            v-if="selectedItem.kind === 'clip'"
+            class="large"
+            controls
+            muted
+            preload="metadata"
+            :src="blobURL(galleryPath + '/image/' + enc(selectedItem.filename))"
+          />
           <img
+            v-else
             class="large"
             :src="blobURL(galleryPath + '/image/' + enc(selectedItem.filename) + '?thumb=640')"
             :alt="selectedItem.filename"
@@ -405,7 +423,8 @@ async function add() {
           <label class="ft-label ft-rest">
             <span class="truncate">{{ selectedItem.filename }}</span>
             <small>
-              {{ selectedItem.width }} × {{ selectedItem.height }} · {{ size(selectedItem.size_bytes) }}
+              <span v-if="selectedItem.width">{{ selectedItem.width }} × {{ selectedItem.height }} ·</span>
+              {{ size(selectedItem.size_bytes) }}
             </small>
             <small v-if="selectedItem.caption_source === 'metadata'">标注来自数据集元数据。</small>
             <textarea v-model="caption" maxlength="2000" rows="4" placeholder="输入标注，留空可清除" />
@@ -414,7 +433,7 @@ async function add() {
         <div class="ft-split">
           <button class="danger" :disabled="saving" @click="remove">
             <Trash2 :size="15" />
-            删除图片
+            删除素材
           </button>
           <button
             class="primary"
@@ -430,6 +449,13 @@ async function add() {
   </section>
 </template>
 <style scoped>
+.clip-label {
+  display: block;
+  line-height: 1.5;
+  font-size: 12px;
+  word-break: break-all;
+  padding: 6px;
+}
 .pick {
   border: 1px dashed var(--border);
   background: var(--soft);

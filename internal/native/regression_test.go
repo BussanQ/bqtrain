@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 func TestReleaseRefresh(t *testing.T) {
@@ -21,20 +21,20 @@ func TestReleaseRefresh(t *testing.T) {
 	s := &Service{ctx: t.Context(), root: workspace.root, db: workspace.db}
 	started, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
-	s.fetchLatest = func(ctx context.Context) (studio.Release, error) {
+	s.fetchLatest = func(ctx context.Context) (hostenv.Release, error) {
 		switch calls.Add(1) {
 		case 1:
 			close(started)
 			select {
 			case <-release:
 			case <-ctx.Done():
-				return studio.Release{}, ctx.Err()
+				return hostenv.Release{}, ctx.Err()
 			}
-			return studio.Release{Tag: "b100"}, nil
+			return hostenv.Release{Tag: "b100"}, nil
 		case 2:
-			return studio.Release{Tag: "b200"}, nil
+			return hostenv.Release{Tag: "b200"}, nil
 		default:
-			return studio.Release{}, errors.New("extra fetch")
+			return hostenv.Release{}, errors.New("extra fetch")
 		}
 	}
 	check := func(suffix string) string {
@@ -117,18 +117,16 @@ func TestNumericArguments(t *testing.T) {
 
 func TestToolBoundary(t *testing.T) {
 	s := testService(t)
-	if _, err := s.inference(httptest.NewRecorder(), httptest.NewRequest("POST", "/api/inference/tool-confirm", nil), "inference/tool-confirm", M{"permission_mode": "full", "decision": "allow"}, nil); err == nil || err == pass {
+	if _, err := s.inference(httptest.NewRecorder(), httptest.NewRequest("POST", "/api/inference/tool-confirm", nil), "inference/tool-confirm", M{"permission_mode": "full", "decision": "allow"}); err == nil || err == pass {
 		t.Fatal("accepted full-access approval")
 	}
 	s.cfg.Tools = true
-	var count atomic.Int32
-	s.ToolClient = func(context.Context) (*studio.Client, error) { count.Add(1); return nil, errors.New("no service") }
 	for _, bad := range []M{{"permission_mode": "full"}, {"bypass_permissions": true}, {"sandbox_level": "low"}, {"enabled_tools": []any{"unlisted"}}, {"enabled_tools": []any{}}, {"mcp_enabled": true}, {"mcp_enabled": true, "mcp_server_ids": []any{""}}, {"disable_sandbox": true}} {
 		bad["stream"] = true
 		if bad["enabled_tools"] == nil {
 			bad["enabled_tools"] = []any{"terminal"}
 		}
-		if _, e := s.toolCompletion(t.Context(), &server{}, bad); e == nil || count.Load() != 0 {
+		if _, e := desktopTools(s.db, bad, false); e == nil {
 			t.Fatal(bad)
 		}
 	}

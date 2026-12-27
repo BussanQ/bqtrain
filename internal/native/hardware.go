@@ -17,6 +17,8 @@ import (
 
 type monitor struct {
 	sync.Mutex
+	gpuAt  time.Time
+	gpus   []M
 	at     time.Time
 	totals map[string]uint64
 	procs  map[int]*process.Process
@@ -51,7 +53,17 @@ func (s *Service) system(p string, pid int) (any, error) {
 			"vram_utilization_pct": vm.UsedPercent,
 		})
 	}
+	if s.training.device == "cuda" {
+		backend = "cuda"
+		if time.Since(mon.gpuAt) > 3*time.Second {
+			mon.gpus = s.training.liveCards(s.ctx)
+			mon.gpuAt = time.Now()
+		}
+		devices = mon.gpus
+	}
 	out := M{
+		"export_supported": true, "adapter_export_supported": true,
+		"q4nx_converter": q4nxConverter() != "" && s.q4nxPython() != "",
 		"device_backend": backend,
 		"backend":        backend,
 		"devices":        devices,
@@ -82,7 +94,7 @@ func (s *Service) system(p string, pid int) (any, error) {
 		out["uptime_seconds"], _ = host.Uptime()
 		return out, nil
 	}
-	pids := []int{os.Getpid()}
+	pids := append([]int{os.Getpid()}, s.additionalTrainingPIDs()...)
 	if pid != 0 {
 		pids = append(pids, pid)
 	}

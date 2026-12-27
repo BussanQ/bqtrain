@@ -1,5 +1,5 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
-import { api, confirmAction, notify, engine } from '../api'
+import { api, confirmAction, notify } from '../api'
 import {
   activeJob,
   errorText,
@@ -123,13 +123,13 @@ export function useTransfers(kind: Kind, completed: () => void) {
     polling = true
     const turn = generation
     try {
-      const history = !engine.value?.config.remote && !historyLoaded
+      const history = !historyLoaded
       const data = await api<{ downloads: TransferRef[]; history?: TransferRef[]; native_models?: boolean; native_datasets?: boolean }>(
         base + '/active-downloads' + (history ? '?history=true' : '')
       )
       if (turn !== generation) return
       error.value = ''
-      nativeHistory = !!(kind === 'models' ? data.native_models : data.native_datasets) && !engine.value?.config.remote
+      nativeHistory = !!(kind === 'models' ? data.native_models : data.native_datasets)
       if (nativeHistory && history) historyLoaded = true
       for (const row of [...(nativeHistory && history ? data.history || [] : []).reverse(), ...data.downloads]) {
         if (!row.repo_id) continue

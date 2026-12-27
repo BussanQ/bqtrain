@@ -16,7 +16,7 @@ import {
   Loader2,
   Link2Off,
 } from 'lucide-vue-next'
-import { studioConnected, nativeOwner, api, confirmAction, desktop, engine, navigate, upload, download, notify, route } from '../api'
+import { nativeOwner, api, confirmAction, desktop, engine, navigate, upload, download, notify, route } from '../api'
 import { esc, date, useLoad, useAction, errorText } from './common'
 import Blank from './Blank.vue'
 import Sheet from './Sheet.vue'
@@ -48,10 +48,10 @@ const files = ref<HTMLInputElement>(),
 const active = computed(() => bases.value.find((k) => k.id === selected.value))
 const owner = computed(() => props.project || selected.value)
 const projectNative = computed(() => !!props.project && nativeOwner())
-const nativeIndex = computed(() => projectNative.value || !studioConnected())
+const nativeIndex = computed(() => nativeOwner())
 const root = '/api/rag/'
 const base = computed(() => root + (props.project ? 'projects/' : 'knowledge-bases/') + esc(owner.value))
-const local = computed(() => projectNative.value || (!engine.value?.config.remote && engine.value?.platform !== 'windows'))
+const local = computed(() => projectNative.value || (engine.value?.platform !== 'windows'))
 const stateNames: Record<string, string> = {
   completed: '已索引',
   failed: '失败',
@@ -187,7 +187,7 @@ function linkPicker() {
 function submitLink(native = false) {
   perform(async () => {
     const path = base.value
-    const lease = native ? projectNative.value ? await desktop().PickWorkspaceFolder() : await desktop().PickFolderGrant() : ''
+    const lease = native ? projectNative.value ? await desktop().PickWorkspaceFolder() : await desktop().PickWorkspaceFolder() : ''
     if (native && !lease) return
     const result = await api(path + (native ? '/linked-folders' : '/server-linked-folders'), {
       autoSync: sync.value,

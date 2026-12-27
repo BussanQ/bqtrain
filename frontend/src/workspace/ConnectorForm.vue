@@ -1,15 +1,15 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { Cable, ExternalLink, Loader2 } from 'lucide-vue-next'
-import { studioConnected, api, confirmAction, engine, external, notify, pick, copy } from '../api'
+import { nativeOwner, api, confirmAction, external, notify, pick, copy } from '../api'
 import { esc, lines, useAction } from './common'
 import Sheet from './Sheet.vue'
 const props = defineProps<{ server?: any; catalog?: any; builtin?: any; draft?: any }>()
 const emit = defineEmits<{ close: []; saved: [server?: any, oauth?: boolean] }>()
-const native = computed(() => !studioConnected())
+const native = computed(() => nativeOwner())
 const old = props.server,
   app = props.catalog,
-  studio = props.builtin,
+  builtin = props.builtin,
   draft = props.draft
 const base = '/api/mcp/servers'
 const name = ref(old?.display_name || app?.name || draft?.name || ''),
@@ -31,9 +31,9 @@ const callbackHost = ref(old?.oauth_callback_host || '127.0.0.1'),
 const slack = ref<string[]>(old?.slack_permissions || [])
 const slackOptions = { private: '私有频道', messages: '私信', send: '发送消息', upload: '上传文件' }
 const maps = ref((old?.image_input_mappings || []).length ? JSON.stringify(old.image_input_mappings, null, 2) : '')
-const blender = studio?.builtin_id === 'blender'
-const location = ref(studio?.blender_path || studio?.project_path || ''),
-  port = ref(studio?.port || null)
+const blender = builtin?.builtin_id === 'blender'
+const location = ref(builtin?.blender_path || builtin?.project_path || ''),
+  port = ref(builtin?.port || null)
 const test = ref<any>(),
   { busy, perform } = useAction()
 const probing = shallowRef<AbortController>()
@@ -60,16 +60,16 @@ async function inspect(values: unknown) {
   }
 }
 const title = computed(
-  () => studio?.display_name || (old ? '编辑连接器' : app ? '连接 ' + app.name : '添加 MCP 服务器')
+  () => builtin?.display_name || (old ? '编辑连接器' : app ? '连接 ' + app.name : '添加 MCP 服务器')
 )
-const callback = computed(() => engine.value?.origin + base + '/oauth/callback')
-const local = computed(() => !studio && protocol.value === 'stdio')
+const callback = computed(() => 'http://127.0.0.1' + base + '/oauth/callback')
+const local = computed(() => !builtin && protocol.value === 'stdio')
 const canSave = computed(
-  () => !busy.value && (studio || (name.value.trim() && (local.value ? cmd.value.trim() : url.value.trim())))
+  () => !busy.value && (builtin || (name.value.trim() && (local.value ? cmd.value.trim() : url.value.trim())))
 )
 onMounted(async () => {
-  if (studio) {
-    enabled.value = !!studio.is_enabled
+  if (builtin) {
+    enabled.value = !!builtin.is_enabled
     return
   }
   if (local.value && url.value) {
@@ -79,7 +79,7 @@ onMounted(async () => {
   }
 })
 const notice = computed(() =>
-  local.value && native.value ? '可信程序以当前用户身份运行，不在代码沙盒内。参数明文保存，密钥请写入环境变量。' : local.value ? '本地命令会在运行 Studio 的电脑上启动程序，请先核对命令、参数和环境变量。' : ''
+  local.value && native.value ? '可信程序以当前用户身份运行，不在代码沙盒内。参数明文保存，密钥请写入环境变量。' : local.value ? '本地命令会在运行 BQTrain 的电脑上启动程序，请先核对命令、参数和环境变量。' : ''
 )
 function parseHeader() {
   if (clear.value) return null
@@ -107,15 +107,15 @@ async function address() {
 async function run(save: boolean) {
   perform(async () => {
     test.value = null
-    if (studio) {
-      const id = studio.builtin_id
+    if (builtin) {
+      const id = builtin.builtin_id
       const body = {
         port: port.value || undefined,
         ...(blender ? { blender_path: location.value } : { project_path: location.value }),
       }
       if (
         (!save || enabled.value) &&
-        !(await confirmAction('允许 Studio 连接 ' + studio.display_name + ' 并与指定的本地应用交互？'))
+        !(await confirmAction('允许 BQTrain 连接 ' + builtin.display_name + ' 并与指定的本地应用交互？'))
       )
         return
       const result = await api(
@@ -191,20 +191,20 @@ async function run(save: boolean) {
 <template>
   <Sheet :title="title" :width="610" :busy="busy" @close="emit('close')">
     <form id="connector-form" class="stack" @submit.prevent="run(true)">
-      <template v-if="studio">
-        <p v-if="studio.unavailable_reason" class="callout">{{ studio.unavailable_reason }}</p>
-        <label v-if="studio.port">
+      <template v-if="builtin">
+        <p v-if="builtin.unavailable_reason" class="callout">{{ builtin.unavailable_reason }}</p>
+        <label v-if="builtin.port">
           端口
           <input v-model.number="port" type="number" min="1" max="65535" required />
         </label>
-        <label v-if="!['figma', 'roblox'].includes(studio.builtin_id)">
+        <label v-if="!['figma', 'roblox'].includes(builtin.builtin_id)">
           {{ blender ? 'Blender 可执行文件' : '项目目录' }}
           <div class="row">
             <input v-model.trim="location" placeholder="自动检测" />
             <button
               type="button"
               class="secondary"
-              v-if="!engine?.config.remote"
+
               @click="
                 pick(blender ? 'file' : 'directory').then((x) => {
                   if (x) location = x
@@ -372,7 +372,7 @@ async function run(save: boolean) {
       </button>
       <button class="primary" form="connector-form" :disabled="!canSave">
         <Loader2 class="spin" v-if="busy" :size="15" />
-        {{ !studio && !local && !old && oauth ? '保存并登录' : '保存连接' }}
+        {{ !builtin && !local && !old && oauth ? '保存并登录' : '保存连接' }}
       </button>
     </template>
   </Sheet>

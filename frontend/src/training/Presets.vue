@@ -109,7 +109,7 @@ async function save() {
       <button class="icon" title="关闭" @click="emit('close')"><X :size="16" /></button>
     </div>
     <p class="ft-note">
-      使用 Studio
+      使用 BQTrain
       训练请求格式。导出和保存会清除密钥、自定义代码授权和恢复标识，保留数据路径。导入时仅采纳已知参数。
     </p>
     <div v-if="presets.length" class="ft-pills">

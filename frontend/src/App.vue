@@ -7,7 +7,6 @@ import {
   ChevronRight,
   CircleAlert,
   Command,
-  ExternalLink,
   Info,
   Loader2,
   PanelLeft,
@@ -24,13 +23,9 @@ import {
   api,
   alertError,
   connected,
-  studioConnected,
-  nativePages,
-  workspacePages,
   dismiss,
   engine,
   navigate,
-  openStudio,
   refreshState,
   route,
   toasts,
@@ -50,23 +45,8 @@ function activeNav(id: string) {
     (id === currentParent.value?.id && prefs.collapsedMenus[id]) ||
     (id === 'more' && extra.some((page) => page.id === route.page))
 }
-const needsService = computed(() => {
-  if (current.value.id === 'runtime') return false
-  if (!connected()) return true
-  if (studioConnected()) return false
-  if (engine.value?.ownerLocked && !['monitor', 'settings', 'more'].includes(current.value.id)) return true
-  return !nativePages.has(current.value.id)
-})
-// Never carry a member's cached view into an owner session (or vice versa).
-const sessionKey = computed(() => [engine.value?.base, engine.value?.ownerLocked,
-  studioConnected() && !engine.value?.managedLogin ? engine.value?.pid : 0].join(':'))
-const advancedPage = computed(() => {
-  if (route.page === 'media') {
-    if (route.params.type === 'audio') return '/audio'
-    if (['video', 'restyle'].includes(route.params.type)) return '/video'
-  }
-  return current.value.studio
-})
+const needsService = computed(() => current.value.id !== 'runtime' && (!connected() || engine.value?.ownerLocked))
+const sessionKey = computed(() => [engine.value?.base,engine.value?.ownerLocked].join(':'))
 const trainingLabel = computed(() => {
   const job = live.training
   if (!prefs.requestStats || !job) return ''
@@ -93,10 +73,9 @@ const phaseNames = {
   installing: '安装中',
   error: '启动失败',
   stopped: '未连接',
-  login: '等待登录',
 }
 const status = computed(() => (engine.value ? phaseNames[engine.value.phase] : '准备中'))
-const systemName = computed(() => (engine.value?.config.remote ? '远程 Studio' : '本机 Go 网关'))
+const systemName = computed(() => ('本机 Go 网关'))
 const backend = computed(() => String(live.hw?.device_backend || live.system?.device_backend || '').toUpperCase())
 const links = computed(() => {
   const q = term.value.trim().toLowerCase()
@@ -403,14 +382,6 @@ onUnmounted(() => {
         </button>
         <div class="divider" v-if="connected()"></div>
         <Activity v-if="connected()" :key="sessionKey" />
-        <button
-          class="icon"
-          title="在独立窗口打开此功能的 Studio 网页版"
-          v-if="connected() && (studioConnected() || !workspacePages.has(current.id))"
-          @click="openStudio(advancedPage)"
-        >
-          <ExternalLink :size="16" />
-        </button>
       </header>
       <section class="pane" ref="pane">
         <div class="startup" v-if="error">
@@ -427,7 +398,7 @@ onUnmounted(() => {
           <h2>正在启动 BQTrain</h2>
           <p class="row">
             <Loader2 :size="15" class="spin" />
-            {{ engine?.config.remote ? '正在连接远程 Studio' : '正在启动本机 Go 网关' }}
+            正在启动本机 Go 网关
           </p>
           <button @click="navigate('runtime')">
             查看启动日志

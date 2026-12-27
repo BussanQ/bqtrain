@@ -296,8 +296,8 @@ func (srv *server) readSplashBudget(ctx context.Context) {
 	}
 }
 
-// Forward only inference fields. The Studio transport cannot address this
-// private socket and must never receive the worker's bearer credential.
+// Forward only inference fields. The worker's private bearer credential
+// never leaves the local process manager.
 func (srv *server) splashPayload(body M) (M, error) {
 	out := M{"model": srv.alias}
 	for _, k := range strings.Fields("messages stream stream_options temperature top_p top_k min_p repetition_penalty presence_penalty frequency_penalty max_tokens max_completion_tokens seed stop response_format enable_thinking reasoning_effort thinking_token_budget chat_template_kwargs tools tool_choice parallel_tool_calls logit_bias n") {

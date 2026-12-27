@@ -63,7 +63,7 @@ async function save(custom: boolean) {
   const exists = custom && saved.value?.customPresets.some((r) => r.name === label)
   if (
     !(await confirmAction(
-      '将当前模型与训练参数写入 Studio。适配器名称、素材、令牌与输出位置均不会保存。',
+      '将当前模型与训练参数写入 BQTrain。适配器名称、素材、令牌与输出位置均不会保存。',
       custom ? (exists ? '覆盖同名预设？' : '保存自定义预设？') : '保存为当前媒体参数？'
     ))
   )
@@ -87,7 +87,7 @@ async function save(custom: boolean) {
 }
 async function remove() {
   const label = choice.value
-  if (!label || !(await confirmAction('将删除 Studio 中的「' + label + '」预设。', '删除媒体预设？'))) return
+  if (!label || !(await confirmAction('将删除 BQTrain 中的「' + label + '」预设。', '删除媒体预设？'))) return
   busy.value = true
   error.value = ''
   try {
@@ -108,7 +108,7 @@ async function remove() {
     <div class="ft-split">
       <button class="ft-link" :aria-expanded="open" @click="toggle">
         <Archive :size="15" />
-        Studio 媒体预设
+        BQTrain 媒体预设
       </button>
       <button v-if="open" class="icon" title="刷新预设" :disabled="busy" @click="refresh">
         <component :is="busy ? LoaderCircle : RotateCw" :class="{ 'ft-spin': busy }" :size="15" />
@@ -117,9 +117,9 @@ async function remove() {
     <template v-if="open">
       <p v-if="error" class="ft-error">{{ error }}</p>
       <template v-if="saved">
-        <p class="ft-note">此处仅同步 Studio 支持的模型与训练参数。完整配置可在页面上方的「训练预设」中保存。</p>
+        <p class="ft-note">此处仅同步 BQTrain 支持的模型与训练参数。完整配置可在页面上方的「训练预设」中保存。</p>
         <div class="ft-row">
-          <select v-model="choice" aria-label="Studio 媒体预设" :disabled="busy" @change="name = choice">
+          <select v-model="choice" aria-label="BQTrain 媒体预设" :disabled="busy" @change="name = choice">
             <option value="">{{ saved.saved ? '当前参数 · ' + saved.activePreset : '未保存当前参数' }}</option>
             <option v-for="item in saved.customPresets" :key="item.name" :value="item.name">
               {{ item.name }}

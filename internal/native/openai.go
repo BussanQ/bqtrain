@@ -18,7 +18,7 @@ import (
 )
 
 // No checkpoint paths, process aliases, history, tool execution or desktop
-// capabilities cross this listener. Keys exist only for this listener lifetime.
+// capabilities cross this listener. Named inference keys are stored only as digests.
 func (srv *server) publicID() string {
 	sum := sha256.Sum256([]byte(srv.file))
 	return fmt.Sprintf("%s-%x", strings.TrimSuffix(filepath.Base(srv.displayName()), ".gguf"), sum[:6])
@@ -40,7 +40,7 @@ func (s *Service) startAPI(port int) (string, error) {
 	h.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		got := sha256.Sum256([]byte(r.Header.Get("Authorization")))
-		if r.Host != h.Addr || r.Header.Get("Origin") != "" || subtle.ConstantTimeCompare(got[:], digest[:]) != 1 || len(r.Header.Values("Authorization")) != 1 || s.OwnerActive != nil && !s.OwnerActive() {
+		if r.Host != h.Addr || r.Header.Get("Origin") != "" || len(r.Header.Values("Authorization")) != 1 || s.OwnerActive != nil && !s.OwnerActive() {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			apiError(w, 401, "invalid_api_key", "Unauthorized")
 			return
@@ -54,7 +54,21 @@ func (s *Service) startAPI(port int) (string, error) {
 		s.wg.Add(1)
 		s.mu.Unlock()
 		defer s.wg.Done()
-		s.serveAPI(w, r)
+		var grant apiGrant
+		if subtle.ConstantTimeCompare(got[:], digest[:]) != 1 {
+			var valid bool
+			grant, valid = s.authorizedAPIKey(got[:])
+			if !valid {
+				w.Header().Set("WWW-Authenticate", "Bearer")
+				apiError(w, 401, "invalid_api_key", "Unauthorized")
+				return
+			}
+		}
+		if r.URL.Path == "/mcp" {
+			s.serveMCP(w, r, grant)
+			return
+		}
+		s.serveAPI(w, r, grant)
 	})
 	s.public = h
 	s.wg.Add(1)
@@ -66,6 +80,7 @@ func (s *Service) stopAPI() {
 	s.mu.Lock()
 	h := s.public
 	s.public = nil
+	s.publishedTools = nil
 	s.mu.Unlock()
 	if h != nil {
 		_ = h.Close()
@@ -84,7 +99,15 @@ func apiError(w http.ResponseWriter, status int, code, message string) {
 	respond(w, status, M{"error": M{"message": message, "type": kind, "param": nil, "code": code}})
 }
 
-func (s *Service) serveAPI(w http.ResponseWriter, r *http.Request) {
+func (s *Service) serveAPI(w http.ResponseWriter, r *http.Request, grant apiGrant) {
+	aliases := obj(s.get("bq_model_aliases", nil))
+	publicName := func(srv *server) string {
+		id := srv.publicID()
+		if alias := str(aliases, id); alias != "" {
+			return alias
+		}
+		return id
+	}
 	switch r.URL.Path {
 	case "/v1/models":
 		if r.Method != "GET" {
@@ -94,13 +117,19 @@ func (s *Service) serveAPI(w http.ResponseWriter, r *http.Request) {
 		rows := []M{}
 		s.mu.Lock()
 		for _, srv := range s.models {
-			if srv.stopping {
+			if srv.stopping || !grant.allows(srv.publicID()) {
 				continue
 			}
-			rows = append(rows, M{"id": srv.publicID(), "object": "model", "created": 0, "owned_by": "bqtrain", "context_length": srv.ctx, "max_context_length": srv.ctx, "context_estimated": srv.contextEstimated, "capabilities": M{"vision": false, "tools": srv.tools}})
+			rows = append(rows, M{"id": publicName(srv), "object": "model", "created": 0, "owned_by": "bqtrain", "context_length": srv.ctx, "max_context_length": srv.ctx, "context_estimated": srv.contextEstimated, "capabilities": M{"vision": false, "tools": srv.tools}})
 		}
 		s.mu.Unlock()
+		if id := s.encoderID(); id != "" && grant.allows(id) {
+			rows = append(rows, M{"id": id, "object": "model", "created": 0, "owned_by": "bqtrain", "capabilities": M{"embeddings": true}})
+		}
 		respond(w, 200, M{"object": "list", "data": rows})
+		return
+	case "/v1/embeddings":
+		s.embeddingAPI(w, r, grant)
 		return
 	case "/v1/chat/completions":
 		if r.Method != "POST" {
@@ -125,7 +154,7 @@ func (s *Service) serveAPI(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	var srv *server
 	for _, v := range s.models {
-		if !v.stopping && model == v.publicID() {
+		if !v.stopping && grant.allows(v.publicID()) && (model == v.publicID() || model == publicName(v)) {
 			srv = v
 			break
 		}
@@ -150,6 +179,15 @@ func (s *Service) serveAPI(w http.ResponseWriter, r *http.Request) {
 	s.active[id] = &generation{srv: srv, cancel: cancel}
 	s.mu.Unlock()
 	defer s.releaseGeneration(id)
+	finish := s.trackRequest(id, r.URL.Path, model, true)
+	status := "failed"
+	var usage M
+	defer func() {
+		if r.Context().Err() != nil {
+			status = "cancelled"
+		}
+		finish(status, usage)
+	}()
 	defer cancel()
 	if v := m["max_completion_tokens"]; v != nil {
 		m["max_tokens"] = v
@@ -175,6 +213,8 @@ func (s *Service) serveAPI(w http.ResponseWriter, r *http.Request) {
 			apiError(w, 502, "engine_error", "Invalid engine response")
 			return
 		}
+		status = "completed"
+		usage = obj(body["usage"])
 		respond(w, 200, publicCompletion(body, model, false))
 		return
 	}
@@ -189,12 +229,16 @@ func (s *Service) serveAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		line = strings.TrimSpace(line)
 		if line == "[DONE]" {
+			status = "completed"
 			fmt.Fprint(w, "data: [DONE]\n\n")
 			return
 		}
 		var chunk M
 		if json.Unmarshal([]byte(line), &chunk) != nil || chunk["error"] != nil || list(chunk["choices"]) == nil {
 			break
+		}
+		if chunk["usage"] != nil {
+			usage = obj(chunk["usage"])
 		}
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", encode(publicCompletion(chunk, model, true))); err != nil || ctl.Flush() != nil {
 			return

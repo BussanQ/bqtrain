@@ -1,5 +1,7 @@
 # Unsloth Studio 参考行为与实现边界
 
+> 历史调研资料。以下记录描述旧版本、参考对象与当时的实验环境。当前构建和运行方式以 [README](../README.md) 和 [Go 训练说明](training.md) 为准。
+
 以本机的 `/Applications/Unsloth.app` 及其已安装的 Studio 包作为行为参考。BQTrain 的 Go/Wails 桌面层和中文 Vue 界面独立实现。本机属主的项目、多媒体、资源库、数据集与数据配方由 Go 提供，训练、合并、模型导出等仍可手动启动 Studio。BQTrain 不迁移原应用的聊天、凭据、账户或数据库。
 
 ## 0.1.942-beta 工作区复查

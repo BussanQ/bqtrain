@@ -20,8 +20,6 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"bqtrain/internal/studio"
 )
 
 const (
@@ -49,8 +47,8 @@ func mediaCall(t *testing.T, s *Service, method, path string, body any, want int
 		r.Header.Set(headers[i], headers[i+1])
 	}
 	rec := httptest.NewRecorder()
-	if !s.Handle(rec, r, nil, 0) {
-		t.Fatalf("%s falls through to Studio", path)
+	if !s.Handle(rec, r) {
+		t.Fatalf("%s was not handled locally", path)
 	}
 	if rec.Code != want {
 		t.Fatalf("%s %s returned HTTP %d, expected %d, %.400s", method, path, rec.Code, want, rec.Body.String())
@@ -90,7 +88,7 @@ func mediaServer(t *testing.T, s *Service, handler http.HandlerFunc) string {
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	provider, err := s.providers(httptest.NewRequest("POST", "/api/providers/", nil), "", M{"provider_type": "custom", "display_name": "test", "base_url": srv.URL + "/v1", "is_enabled": true}, nil)
+	provider, err := s.providers(httptest.NewRequest("POST", "/api/providers/", nil), "", M{"provider_type": "custom", "display_name": "test", "base_url": srv.URL + "/v1", "is_enabled": true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -356,15 +354,9 @@ func TestMediaAudioProviderAndTranscript(t *testing.T) {
 	mediaResponse(t, s, "DELETE", item, nil)
 }
 
-func TestMediaNeverFallsThroughToStudio(t *testing.T) {
+func TestMediaLocalOwnership(t *testing.T) {
 	s := testService(t)
-	var calls atomic.Int32
-	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(502) }))
-	defer backend.Close()
-	c, err := studio.NewClient(backend.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
+	var err error
 	if _, err = s.db.Exec("INSERT INTO llm_providers(id,provider_type,display_name,base_url,is_enabled,created_at,updated_at) VALUES ('legacy','legacy','legacy','http://127.0.0.1:1/v1',1,'1','1')"); err != nil {
 		t.Fatal(err)
 	}
@@ -373,9 +365,8 @@ func TestMediaNeverFallsThroughToStudio(t *testing.T) {
 	})
 	for _, path := range []string{"/api/inference/media/catalog", "/api/inference/media/engines", "/api/inference/media/providers", imageAPI + "queue", imageAPI + "gallery", videoAPI + "status", videoAPI + "queue", styleAPI + "/status", audioAPI + "catalog", audioAPI + "status", audioAPI + "stt/status", audioAPI + "inputs", audioAPI + "voices", audioAPI + "transcripts", "/api/providers/" + provider + "/speech-models", "/api/models/diffusion-loras", "/api/models/diffusion-controlnets"} {
 		r := httptest.NewRequest("GET", path, nil)
-		r.Header.Set("X-BQ-Studio", "1")
 		rec := httptest.NewRecorder()
-		if !OwnerRoute(path) || !s.Handle(rec, r, c, 123) || rec.Code != 200 {
+		if !s.Handle(rec, r) || rec.Code != 200 {
 			t.Fatalf("incorrect local dispatch %s %d %.150s", path, rec.Code, rec.Body)
 		}
 		if strings.HasSuffix(path, "/media/providers") && (!strings.Contains(rec.Body.String(), provider) || strings.Contains(rec.Body.String(), "legacy") || strings.Contains(rec.Body.String(), "base_url")) {
@@ -384,19 +375,16 @@ func TestMediaNeverFallsThroughToStudio(t *testing.T) {
 	}
 	for _, path := range []string{imageAPI + "invalid", audioAPI + "invalid", videoAPI + "invalid", "/api/inference/media/invalid"} {
 		rec := httptest.NewRecorder()
-		if !s.Handle(rec, httptest.NewRequest("POST", path, nil), c, 123) || rec.Code != 404 {
+		if !s.Handle(rec, httptest.NewRequest("POST", path, nil)) || rec.Code != 404 {
 			t.Fatalf("invalid path passed through %s", path)
 		}
 	}
 	s.OwnerActive = func() bool { return false }
 	for _, path := range []string{imageAPI + "gallery", videoAPI + "status", audioAPI + "stt/download", audioAPI + "stt/download-status", styleAPI + "/status", "/api/inference/media/providers"} {
 		rec := httptest.NewRecorder()
-		if !s.Handle(rec, httptest.NewRequest("GET", path, nil), c, 123) || rec.Code != 403 {
+		if !s.Handle(rec, httptest.NewRequest("GET", path, nil)) || rec.Code != 403 {
 			t.Fatal(path, rec.Code)
 		}
-	}
-	if calls.Load() != 0 {
-		t.Fatalf("unexpected %d Studio requests", calls.Load())
 	}
 }
 func TestMediaArchivedAssetIntegrity(t *testing.T) {

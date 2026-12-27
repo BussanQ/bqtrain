@@ -12,45 +12,18 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 func TestNativeOwnedWorkspace(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("BQTRAIN_PYTHON", "")
-	a := localApp(t, t.TempDir(), studio.Config{StudioInference: true})
-	var hits atomic.Int32
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		http.Error(w, "unexpected workspace proxy", 500)
-	}))
-	defer upstream.Close()
-	c, e := studio.NewClient(upstream.URL)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer c.Close()
-	defer func() {
-		a.mu.Lock()
-		a.client = nil
-		a.local.stopping = false
-		a.state.StudioLogin, a.state.ManagedLogin = false, false
-		a.mu.Unlock()
-	}()
-	for _, phase := range []string{"absent", "starting", "connected", "stopping"} {
-		a.mu.Lock()
-		if phase != "absent" {
-			a.client = c
-		}
-		a.local.stopping = phase == "stopping"
-		a.state.StudioLogin = phase == "starting"
-		a.state.ManagedLogin = phase == "connected" || phase == "stopping"
-		a.mu.Unlock()
+	a := localApp(t, t.TempDir(), hostenv.Config{})
+	for _, phase := range []string{"local"} {
 		for _, p := range []string{"chat/projects", "chat/threads", "library", "hub/datasets/local", "hub/datasets/cached", "data-recipe/recipes", "data-recipe/models", "data-recipe/providers", "inference/media/catalog", "inference/media/providers", "inference/media/engines"} {
 			if code, raw := requestLocal(a.State().Base, "/api/"+p, "GET", nil, true); code != 200 {
 				t.Fatalf("%s %s %d %s", phase, p, code, raw)
@@ -60,9 +33,6 @@ func TestNativeOwnedWorkspace(t *testing.T) {
 			t.Fatalf("%s unexpected fallback %d", phase, code)
 		}
 	}
-	if hits.Load() != 0 {
-		t.Fatalf("owner requests reached Studio %d times", hits.Load())
-	}
 }
 
 func TestNativeRecipePipeline(t *testing.T) {
@@ -70,7 +40,7 @@ func TestNativeRecipePipeline(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("BQTRAIN_PYTHON", "")
-	a := localApp(t, root, studio.Config{})
+	a := localApp(t, root, hostenv.Config{})
 	const prefix = "/api/data-recipe"
 	recipe := data{"columns": []data{
 		{"name": "n", "column_type": "sampler", "sampler_type": "uniform", "params": data{"low": 1, "high": 99, "decimal_places": 0}, "drop": true},
@@ -98,7 +68,7 @@ func TestNativeRecipePipeline(t *testing.T) {
 		t.Fatal(status)
 	}
 	path := status["artifact_path"].(string)
-	if path != filepath.Join(root, "studio", "assets", "datasets", "recipes", "recipe_bq_"+id) {
+	if path != filepath.Join(root, "workspace", "assets", "datasets", "recipes", "recipe_bq_"+id) {
 		t.Fatal(path)
 	}
 	page := parse(t, call(t, a, job+"/dataset?limit=20&offset=20", "GET", nil))
@@ -156,12 +126,12 @@ func TestNativeRecipePipeline(t *testing.T) {
 		t.Fatal("unrelated directory")
 	}
 	if a.State().PID != 0 || a.State().Python != "" {
-		t.Fatal("unexpected Studio")
+		t.Fatal("unexpected training worker")
 	}
 	if err := a.Stop(); err != nil {
 		t.Fatal(err)
 	}
-	a = localApp(t, root, studio.Config{})
+	a = localApp(t, root, hostenv.Config{})
 	history := call(t, a, prefix+"/recipes/math/executions", "GET", nil)
 	if !strings.Contains(history, id) || !strings.Contains(history, "completed") || strings.Contains(history, "计算 ") {
 		t.Fatal(history)
@@ -188,7 +158,7 @@ func TestSidebarBrowser(t *testing.T) {
 	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("BQTRAIN_PYTHON", "")
-	browserFixture(t, localApp(t, t.TempDir(), studio.Config{}), "sidebar")
+	browserFixture(t, localApp(t, t.TempDir(), hostenv.Config{}), "sidebar")
 }
 
 func TestNativeWorkspaceBrowser(t *testing.T) {
@@ -226,10 +196,19 @@ func TestNativeWorkspaceBrowser(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(data{"choices": []data{{"message": data{"content": text}}}, "usage": data{"prompt_tokens": 4, "completion_tokens": 2}})
 	}))
 	defer endpoint.Close()
-	a := localApp(t, t.TempDir(), studio.Config{StudioInference: true})
+	a := localApp(t, t.TempDir(), hostenv.Config{})
 	call(t, a, "/api/providers/", "POST", data{"provider_type": "custom", "display_name": "测试回环", "base_url": endpoint.URL + "/v1", "models": []string{"shell-test"}})
 	browserFixture(t, a, "workspace")
-	if a.State().PID != 0 || a.State().StudioLogin {
-		t.Fatal("unexpected Studio process or login")
+	if a.State().PID != 0 {
+		t.Fatal("unexpected training worker process or login")
 	}
+}
+
+func TestDesktopWorkspaceBrowser(t *testing.T) {
+	if os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
+		t.Skip("requires Playwright and a built frontend")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("BQTRAIN_PYTHON", "")
+	browserFixture(t, localApp(t, t.TempDir(), hostenv.Config{Tools: true}), "desktop")
 }

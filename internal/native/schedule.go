@@ -9,7 +9,7 @@ import (
 )
 
 // Calendar arithmetic uses civil dates. A skipped clock moves forward by the gap;
-// a repeated clock runs only at its first occurrence, matching Studio fold=0.
+// a repeated clock runs only at its first occurrence, matching fold=0.
 type schedule struct {
 	Kind    string   `json:"kind"`
 	At      string   `json:"at,omitempty"`

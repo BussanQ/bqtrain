@@ -8,7 +8,8 @@ import (
 	"runtime"
 	"strings"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
+
 	"github.com/wailsapp/wails/v2"
 	"github.com/wailsapp/wails/v2/pkg/menu"
 	"github.com/wailsapp/wails/v2/pkg/menu/keys"
@@ -53,7 +54,7 @@ func (a *App) deepLink(raw string) {
 	}
 	switch u.Host {
 	case "chat", "models", "data", "train", "runs", "export", "recipes", "library", "tasks", "media", "settings", "monitor", "runtime", "projects", "translate", "assistants", "characters",
-		"knowledge", "connectors", "skills", "prompts", "requests", "more", "studio":
+		"knowledge", "connectors", "skills", "prompts", "requests", "more":
 		params := map[string]string{}
 		for _, k := range []string{"model", "dataset", "prompt", "thread", "tab", "run", "type", "checkpoint", "search", "mode", "text", "id", "project"} {
 			if v := u.Query().Get(k); v != "" {
@@ -80,7 +81,7 @@ func (a *App) reopen(args []string) {
 }
 
 func main() {
-	root, err := studio.Root()
+	root, err := hostenv.Root()
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -102,7 +103,7 @@ func main() {
 		}},
 		Mac: &mac.Options{TitleBar: mac.TitleBarHiddenInset(), OnUrlOpen: a.deepLink, DisableEscapeExitsFullscreen: true,
 			Preferences: &mac.Preferences{TextInteractionEnabled: mac.Enabled, TabFocusesLinks: mac.Enabled, FullscreenEnabled: mac.Enabled},
-			About:       &mac.AboutInfo{Title: "BQTrain", Message: "本地模型训练与推理工作台 · 0.4.0\nGo · Wails · TypeScript · Vue 3\n使用独立安装的 Unsloth Studio 运行时"}},
+			About:       &mac.AboutInfo{Title: "BQTrain", Message: "本地模型训练与推理工作台 · 0.4.0\nGo · Wails · TypeScript · Vue 3\nGo 本机调度 · 独立训练进程"}},
 	})
 	if err != nil {
 		log.Fatal(err)

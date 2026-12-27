@@ -15,8 +15,7 @@ import {
   ServerCog,
   Users,
 } from 'lucide-vue-next'
-import { studioConnected, alertError, engine, navigate, openStudio, route, saveText } from '../api'
-import ServicePrompt from './ServicePrompt.vue'
+import { alertError, engine, navigate, route, saveText } from '../api'
 import Sheet from './Sheet.vue'
 import { prefs } from '../preferences'
 import { pages } from '../navigation'
@@ -64,10 +63,6 @@ const mac = computed(() => engine.value?.platform === 'darwin')
   <div class="page space settings">
     <div class="page-head">
       <h1>设置</h1>
-      <button class="secondary" @click="openStudio('/settings')">
-        Studio 设置
-        <ArrowUpRight :size="15" />
-      </button>
     </div>
     <div class="settings-grid">
       <nav class="options">
@@ -88,8 +83,7 @@ const mac = computed(() => engine.value?.platform === 'darwin')
         </button>
       </nav>
       <div class="section">
-        <ServicePrompt v-if="!studioConnected() && selected.view && (engine?.ownerLocked || !['hub', 'inference', 'providers'].includes(selected.id))" :title="selected.name" />
-        <component :is="selected.view" v-else-if="selected.view" :key="selected.id" />
+        <component :is="selected.view" v-if="selected.view" :key="selected.id" />
         <div v-else class="stack">
           <section class="panel stack">
             <h2>外观</h2>
@@ -165,11 +159,10 @@ const mac = computed(() => engine.value?.platform === 'darwin')
               <span class="badge">0.4.0</span>
             </div>
             <p class="hint">
-              桌面端使用 Go、Wails 和 Vue。本机 Go 网关负责 GGUF、MLX、本机兼容 API、外部模型对话、MCP、搜索、文档检索、下载、监控和定时任务。训练等功能需要单独启动 Studio。
+              桌面端使用 Go、Wails 和 Vue。本机 Go 网关负责 GGUF、MLX、本机兼容 API、外部模型对话、MCP、搜索、文档检索、下载、监控和定时任务。训练和导出由 Go 调度独立计算进程。
             </p>
             <div class="tools">
               <button @click="navigate('runtime')" class="secondary">管理运行环境</button>
-              <button @click="navigate('studio')">打开工作台</button>
               <button @click="showNotices">第三方声明</button>
             </div>
           </section>

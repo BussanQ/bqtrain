@@ -32,7 +32,7 @@ func (s *Service) recipeJobHTTP(w http.ResponseWriter, r *http.Request, p string
 		}
 		return M{"valid": true, "errors": []M{}, "raw_detail": "配方结构校验通过，启动时检查数据源和模型连接。"}, nil
 	case "GET models":
-		return s.inference(w, r, "inference/loaded-models", m, nil)
+		return s.inference(w, r, "inference/loaded-models", m)
 	case "GET providers":
 		return s.recipeProviders()
 	case "POST mcp/tools":

@@ -115,7 +115,7 @@ export function useAudio() {
       )
     )
   })
-  const device = ref('auto')
+  const device = ref(native ? 'default' : 'auto')
   const variant = ref('')
   const contextLength = ref(0)
   const language = ref('')

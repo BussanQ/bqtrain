@@ -34,10 +34,10 @@ export interface Assistant {
 }
 
 export interface CharacterVoice {
-  engine?: 'system' | 'studio' | 'custom'
-  studioModel?: string
-  studioModelVariant?: string
-  studioVoiceId?: string
+  engine?: 'system' | 'local' | 'custom'
+  localModel?: string
+  localModelVariant?: string
+  localVoiceId?: string
   systemVoiceURI?: string
   providerVoice?: string
   providerId?: string

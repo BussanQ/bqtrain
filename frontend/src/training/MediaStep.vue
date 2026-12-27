@@ -24,8 +24,8 @@ const family = computed(() => props.info?.families.find((item) => item.name === 
 const dataset = computed(() => props.info?.datasets.find((d) => [d.name, d.path].includes(m.value.data_dir)))
 const hint = computed(() => suggestedSteps(props.form, family.value, dataset.value))
 const spec = computed(() => family.value?.base_specs?.[m.value.base_model])
-const sdxl = computed(() => family.value?.name === 'sdxl')
-const sdxlCPU = computed(() => sdxl.value && ['cpu', 'mlx', 'xpu'].includes(props.device))
+const sdxl = computed(() => ['sdxl', 'sd15'].includes(family.value?.name || ''))
+const mediaCPU = computed(() => ['cpu', 'mlx', 'xpu'].includes(props.device))
 const swap = computed({
   get: () =>
     m.value.block_swap == null ? 'default' : typeof m.value.block_swap === 'number' ? 'count' : m.value.block_swap,
@@ -60,8 +60,7 @@ function setFamily(f?: Family) {
     data_dir: m.value.data_dir,
     output_dir: m.value.output_dir,
     instance_prompt: m.value.instance_prompt,
-    mixed_precision:
-      f.name === 'sdxl' && ['cpu', 'mlx', 'xpu'].includes(props.device) ? 'no' : fresh.mixed_precision,
+    mixed_precision: ['cpu', 'mlx', 'xpu'].includes(props.device) ? 'no' : fresh.mixed_precision,
   })
   moduleText.value = m.value.lora_target_modules.join(', ')
 }
@@ -141,11 +140,8 @@ async function browse() {
       </div>
       <p v-if="spec?.vram_note || family?.vram_note" class="ft-info">{{ spec?.vram_note || family?.vram_note }}</p>
       <p v-if="family?.note" class="ft-note">{{ family.note }}</p>
-      <p v-if="sdxlCPU" class="ft-warn">
-        当前服务在这台设备上使用 CPU 和 FP32 训练 SDXL，训练与预览可能耗时较长。
-      </p>
-      <p v-else-if="['mlx', 'cpu'].includes(device) && family && !sdxl" class="ft-warn">
-        这台设备支持 SDXL。其他扩散训练需要受支持的 NVIDIA、AMD 或 Intel GPU。
+      <p v-if="mediaCPU" class="ft-warn">
+        当前服务在这台设备上使用 CPU 和 FP32 训练扩散模型，训练与预览可能耗时较长。
       </p>
       <MediaPresets :form="form" :info="info" />
     </section>
@@ -172,11 +168,16 @@ async function browse() {
             ['learning_rate', '学习率', 1e-12, 0.999999, 'any'],
             ['train_batch_size', '每批样本数', 1, family?.max_train_batch_size || 64],
             ['gradient_accumulation_steps', '梯度累积步数', 1, 256],
-            ['resolution', '分辨率', 64, 2048, 8],
+            ['resolution', '分辨率', 64, 2048, sdxl ? 8 : 16],
             ['seed', '随机种子'],
             ['max_grad_norm', '梯度范数上限', 0, undefined, 'any'],
             ['lr_warmup_steps', '预热步数', 0],
           ]"
+        />
+        <Numbers
+          v-if="family?.is_video"
+          :target="m"
+          :fields="[['num_frames', '每段视频采样帧数', 5, 129, 4, '取 4 的倍数加 1，如 17、33 或 49。']]"
         />
         <label class="ft-label">
           调度器
@@ -284,7 +285,7 @@ async function browse() {
         计算设备
       </h2>
       <div class="ft-grid">
-        <p v-if="sdxlCPU" class="ft-note">SDXL 使用 CPU 和 FP32，服务会忽略混合精度。</p>
+        <p v-if="mediaCPU" class="ft-note">当前系列使用 CPU 和 FP32，服务会忽略混合精度。</p>
         <label v-else class="ft-label">
           混合精度
           <select v-model="m.mixed_precision">
@@ -300,7 +301,6 @@ async function browse() {
           </select>
         </label>
         <template v-if="!sdxl">
-          <Numbers :target="m" :fields="[['num_gpus', '数据并行 GPU 数量', 1, 64]]" />
           <label v-if="family?.supports_compile" class="ft-label">
             编译 Transformer
             <select v-model="m.compile_transformer">
@@ -321,10 +321,6 @@ async function browse() {
             </label>
             <Numbers v-if="swap === 'count'" :target="m" :fields="[['block_swap', '卸载层数', 0, 1024]]" />
           </template>
-          <label class="ft-label ft-wide">
-            条件缓存目录
-            <input v-model.trim="m.cond_cache_dir" placeholder="留空使用默认目录，off 仅使用内存" />
-          </label>
         </template>
         <label class="ft-check">
           <input v-model="m.gradient_checkpointing" type="checkbox" />

@@ -13,5 +13,4 @@ frontend/wailsjs/
 __pycache__/
 frontend/package.json.md5
 internal/gateway/bq-mlx-*/
-internal/studio/bq-session-*/
 /bq-gguf-*/

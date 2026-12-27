@@ -17,10 +17,17 @@ export const modes: Record<string, string> = {
   ep: '专家并行',
   custom: '自定义',
 }
+export const trainingBackend = (f: TrainForm, device: string) =>
+  device === 'mlx' &&
+  !(f.mode === 'decision' && f.p.decision_head) &&
+  (f.mode !== 'text' || isRL(f.objective) || f.p.parallel_mode === 'ddp' || f.p.training_backend === 'cpu')
+    ? 'cpu'
+    : device
+export const cpuOptimizer = (name: string) => (['sgd', 'adafactor'].includes(name) ? name : 'adamw_torch')
 export const discreteDevice = (device: string) => ['cuda', 'rocm', 'xpu'].includes(device)
 export const ggufModel = (f: TrainForm) => f.p.model_format === 'gguf' || /gguf/i.test(f.p.model_name)
 export const explicitMulti = (mode: string) => ['ddp', 'fsdp2', 'tp', 'pp', 'cp', 'ep', 'custom'].includes(mode)
-export const asyncUnavailable = (mode: string) => ['fsdp2', 'tp', 'pp', 'ep'].includes(mode)
+export const asyncUnavailable = (mode: string) => ['ddp', 'fsdp2', 'tp', 'pp', 'ep'].includes(mode)
 export const modeSupportsAdapter = (f: TrainForm) => f.mode !== 'diffusion' && f.objective !== 'full'
 export function variantProblem(f: TrainForm, device: string, variant: string) {
   if (!modeSupportsAdapter(f) || !variant || variant === 'use_rslora') return ''
@@ -75,7 +82,18 @@ export function deviceProblems(f: TrainForm, device: string, cap?: Capability, f
       issues.push(mode.reason || '当前服务无法使用所选并行策略')
     if (mode?.min_gpus && p.gpu_ids.length && p.gpu_ids.length < mode.min_gpus)
       issues.push('当前策略至少需要 ' + mode.min_gpus + ' 张显卡')
-    if (p.parallel_mode === 'single' && p.gpu_ids.length > 1) issues.push('单设备模式最多指定一张显卡')
+    if ((p.parallel_mode === 'single' || !['text', 'vision'].includes(f.mode)) && p.gpu_ids.length > 1)
+      issues.push('单设备模式最多指定一张显卡')
+    if (p.parallel_mode === 'ddp' && ['text', 'vision'].includes(f.mode)) {
+      if (p.offload_layers || ggufModel(f)) issues.push('DDP 需要关闭层卸载并使用 Safetensors 基座')
+      if (
+        (mlx || cpu) &&
+        (!Number.isInteger(p.cpu_processes) ||
+          p.cpu_processes < 2 ||
+          p.cpu_processes > (cap?.max_cpu_processes ?? 8))
+      )
+        issues.push('请核对 CPU DDP 进程数')
+    }
     if (
       p.offload_layers === 'auto' &&
       [p.offload_vram_gb, ...p.offload_vram_gb_per_device].some(
@@ -104,7 +122,9 @@ export function resetDeviceChoices(f: TrainForm, device: string) {
     fp8_experts_keep_sm80: false,
     gguf_int8_base: 'auto',
     gpu_ids: [],
+    training_backend: 'auto',
     parallel_mode: 'auto',
+    cpu_processes: 2,
     parallel_spec: '',
     fsdp2_row_sharded_embedding: false,
     block_cuda_graphs: 'auto',

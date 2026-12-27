@@ -13,11 +13,11 @@ import (
 	"strings"
 	"sync"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 // The transport key lives for one desktop session. Persistent secrets use
-// Studio's separate installation key and authenticated provider scope.
+// a separate installation key and authenticated provider scope.
 type credentialEnvelope struct {
 	once sync.Once
 	key  *rsa.PrivateKey
@@ -34,7 +34,7 @@ func (s *Service) EncryptCredential(value string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return studio.SealCredential(&k.PublicKey, value)
+	return hostenv.SealCredential(&k.PublicKey, value)
 }
 
 func (e *credentialEnvelope) public() (M, error) {
@@ -83,7 +83,7 @@ func (e *credentialEnvelope) open(value string) (string, error) {
 	if err != nil || len(data[1]) != a.NonceSize() {
 		return "", invalidCredential
 	}
-	b, err := a.Open(nil, data[1], data[2], []byte("unsloth-studio-provider-key-v1"))
+	b, err := a.Open(nil, data[1], data[2], []byte("bqtrain-provider-key-v1"))
 	if err != nil || len(b) == 0 || strings.ContainsAny(string(b), " \t\r\n\x00") {
 		return "", invalidCredential
 	}

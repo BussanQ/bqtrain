@@ -103,3 +103,9 @@ void BQCloseKeyWindow(void) {
         }
     });
 }
+
+void BQBadge(int count) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSApp.dockTile.badgeLabel = count > 0 ? [NSString stringWithFormat:@"%d",count] : nil;
+    });
+}

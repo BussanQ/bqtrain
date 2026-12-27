@@ -207,7 +207,7 @@ async function action(label: string, fn: () => Promise<void>) {
 function checkSDXL() {
   if (!file.value) return
   return action('sdxl', async () => {
-    sdxl.value = await api<boolean>('/api/hub/sdxl-checkpoint?' + query({ repo_id: repo, filename: file.value }))
+    sdxl.value = await api<boolean>('/api/hub/sdxl-checkpoint?' + query({ repo_id: repo, filename: file.value, hub_source:remote.value?.nativeSource }))
   })
 }
 async function variantsFor(online = false) {
@@ -278,7 +278,7 @@ function remove(variant?: string) {
       if (!repo || !cache) throw new Error('无法明确此缓存副本的位置，请重新扫描。')
       const body = { repo_id: repo, cache_path: cache, variant }
       const impact = await api<DeleteImpact>('/api/hub/delete-impact', body)
-      if (impact.blocked_by.length) throw new Error('依赖此缓存的模型仍在使用它。' + impact.blocked_by.join('、'))
+      if (impact.blocked_by.length) throw new Error(impact.blocked_by.join('、'))
       const copies = impact.delete_with.map((v) => ({
         repo_id: v.repo_id,
         cache_path: v.cache_path || v.cache_ref,
@@ -305,7 +305,7 @@ function remove(variant?: string) {
       await api('/api/hub/delete-cached', { ...body, delete_with: copies }, 'DELETE')
     } else {
       const warning =
-        '此操作会永久删除磁盘上的模型文件及其分片。若目标为目录，目录内的其他文件也会删除。\n来源：' +
+        '此操作会永久删除所选模型的权重文件及其分片。目录中的配置和其他资料会保留。\n来源：' +
         (sources[local.source] || local.source) +
         '\n' +
         local.path
@@ -382,7 +382,7 @@ onMounted(read)
             <Copy :size="15" />
           </button>
           <button
-            v-if="local.source !== 'unsloth'"
+            v-if="local.source !== 'bqtrain'"
             class="icon"
             title="在文件管理器中显示"
             aria-label="在文件管理器中显示"
@@ -508,13 +508,13 @@ onMounted(read)
         <summary>训练兼容性</summary>
         <p class="hint">{{ local.capabilities.train_block_reason }}</p>
       </details>
-      <div v-if="local?.source === 'unsloth'" class="row">
+      <div v-if="local?.source === 'bqtrain'" class="row">
         <button class="link" @click="navigate('export', { checkpoint: id })">
           打开导出面板
           <ChevronRight :size="15" />
         </button>
       </div>
-      <details v-if="local?.capabilities?.can_delete && local.source !== 'unsloth'" class="delete">
+      <details v-if="local?.capabilities?.can_delete && local.source !== 'bqtrain'" class="delete">
         <summary>磁盘清理</summary>
         <div class="wrap-row">
           <button

@@ -944,7 +944,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcuts))
     <CatalogDialog v-else-if="panel === 'code'" title="编辑配方 JSON" :width="780" @close="open('')">
       <form ref="jsonForm" class="stack" @submit.prevent="applyJSON">
         <p class="hint">
-          支持 Studio 配方与 Data Designer 配置。导入第三方文件时，请检查数据来源、服务端点和 MCP 命令。
+          支持 BQTrain 配方与 Data Designer 配置。导入第三方文件时，请检查数据来源、服务端点和 MCP 命令。
         </p>
         <RecipeJson :rows="22" v-model="json" />
         <div v-if="error" class="error-box">{{ error }}</div>

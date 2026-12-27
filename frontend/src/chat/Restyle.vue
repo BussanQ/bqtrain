@@ -191,7 +191,7 @@ function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unl
 }
 </script>
 <template>
-  <div class="studio restyle">
+  <div class="media-workspace restyle">
     <div class="controls panel">
       <div class="between">
         <h3>视频风格迁移</h3>

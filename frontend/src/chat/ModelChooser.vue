@@ -17,7 +17,6 @@ import {
   Wrench,
 } from 'lucide-vue-next'
 import { api, navigate, pick } from '../api'
-import { ensureModelStudio } from './models'
 import { humanError, modelKey, shortName } from './protocol'
 import type { Chat } from './useChat'
 import Dialog from './Dialog.vue'
@@ -57,7 +56,6 @@ async function refreshRemote(id: string) {
   if (!p || refreshing.value) return
   refreshing.value = id
   try {
-    if (p.native === false && !(await ensureModelStudio('同步提供商模型', () => chat.panel === 'choose' && refreshing.value === id))) return
     const found = await api<{ id: string }[]>('/api/providers/models', {
       provider_id: id,
       provider_type: p.provider_type,

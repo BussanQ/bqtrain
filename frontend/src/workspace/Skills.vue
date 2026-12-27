@@ -271,7 +271,7 @@ function inspect(dry: boolean) {
     <Blank v-else :icon="BookOpen" title="暂无匹配技能" :loading="loading" />
     <div class="between spaced">
       <span class="hint">
-        {{ engine?.config.remote ? '由远程服务管理技能' : '个人技能目录 ' + engine?.home + '/skills' }}
+        {{ '在对话开头输入 /技能名 调用。个人技能目录 ' + engine?.home + '/skills' }}
       </span>
       <div class="tools" v-if="!project">
         <button :disabled="busy" @click="setAll(null)">恢复默认</button>
@@ -289,7 +289,7 @@ function inspect(dry: boolean) {
             <Download :size="14" />
             导出 ZIP
           </button>
-          <button v-if="!engine?.config.remote" @click="api(path(selected) + '/reveal', {}, 'POST')">
+          <button  @click="api(path(selected) + '/reveal', {}, 'POST')">
             <FolderOpen :size="14" />
             在文件夹中显示
           </button>
@@ -374,8 +374,8 @@ function inspect(dry: boolean) {
           </label>
         </div>
         <input type="file" v-if="method === 'file'" accept=".zip,.skill" @change="choose" />
-        <input type="url" v-else v-model.trim="link" placeholder="粘贴 GitHub 技能链接" />
-        <p class="callout">技能可能包含脚本。请先检查来源和文件清单，再选择要安装的内容。</p>
+        <input type="url" v-else v-model.trim="link" placeholder="GitHub 上的 SKILL.md 链接" />
+        <p class="callout">导入仅保留 SKILL.md 指令，不安装脚本。请先核对来源。</p>
         <div v-if="preview.length" class="list">
           <div class="between" v-for="s in preview" :key="s.name">
             <input

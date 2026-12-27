@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 func TestProviderLegacy(t *testing.T) {
@@ -48,7 +48,7 @@ func TestProviderLegacy(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	s, e := New(t.Context(), root, studio.Config{}, func(string) {})
+	s, e := New(t.Context(), root, hostenv.Config{}, func(string) {})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -57,7 +57,7 @@ func TestProviderLegacy(t *testing.T) {
 	if e != nil || srv.external.key != "legacy-synthetic" {
 		t.Fatal("legacy credential not usable", e)
 	}
-	if _, e = s.providers(httptest.NewRequest("PUT", "/api/providers/old", nil), "old", M{"display_name": "new"}, nil); e != nil {
+	if _, e = s.providers(httptest.NewRequest("PUT", "/api/providers/old", nil), "old", M{"display_name": "new"}); e != nil {
 		t.Fatal(e)
 	}
 	row, e := one(s.db, "SELECT legacy,display_name FROM llm_providers")
@@ -98,7 +98,7 @@ func TestExternalProtocols(t *testing.T) {
 	defer h.Close()
 	for _, preset := range providerPresets {
 		for _, protocol := range []string{"responses", "chat_completions"} {
-			v, e := s.providers(httptest.NewRequest("POST", "/api/providers/", nil), "", M{"provider_type": preset.kind, "base_url": h.URL + "/v1", "api_type": protocol, "display_name": "fixture", "max_output_tokens": 32}, nil)
+			v, e := s.providers(httptest.NewRequest("POST", "/api/providers/", nil), "", M{"provider_type": preset.kind, "base_url": h.URL + "/v1", "api_type": protocol, "display_name": "fixture", "max_output_tokens": 32})
 			if e != nil {
 				t.Fatal(e)
 			}
@@ -106,7 +106,7 @@ func TestExternalProtocols(t *testing.T) {
 			for _, stream := range []bool{true, false} {
 				req := M{"provider_id": p["id"], "session_id": "private", "external_model": "test", "temperature": 0.4, "max_tokens": 128, "stream": stream, "response_format": M{"type": "json_object"}, "messages": []any{M{"role": "user", "content": []any{M{"type": "image_url", "image_url": M{"url": "data:image/png;base64,AA=="}}, M{"type": "text", "text": "hello"}}}}}
 				rec := httptest.NewRecorder()
-				_, e = s.chat(rec, httptest.NewRequest("POST", "/", nil), "inference/chat/completions", req, nil)
+				_, e = s.chat(rec, httptest.NewRequest("POST", "/", nil), "inference/chat/completions", req)
 				result := rec.Body.String()
 				if e != sent || !strings.Contains(result, `"content":"text"`) || !strings.Contains(result, `"completion_tokens":1`) || stream != strings.Contains(result, "[DONE]") {
 					t.Fatal(protocol, e, result)
@@ -143,7 +143,7 @@ func TestExternalRunRecovery(t *testing.T) {
 		t.Fatal(e)
 	}
 	for _, mode := range []string{"fail", "cancel"} {
-		v, e := s.providers(httptest.NewRequest("POST", "/", nil), "", M{"provider_type": "custom", "base_url": h.URL + "/" + mode, "display_name": "fixture"}, nil)
+		v, e := s.providers(httptest.NewRequest("POST", "/", nil), "", M{"provider_type": "custom", "base_url": h.URL + "/" + mode, "display_name": "fixture"})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -152,7 +152,7 @@ func TestExternalRunRecovery(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
 			rec := httptest.NewRecorder()
-			_, e := s.chat(rec, httptest.NewRequestWithContext(ctx, "POST", "/", nil), "inference/chat-runs"+path, req, nil)
+			_, e := s.chat(rec, httptest.NewRequestWithContext(ctx, "POST", "/", nil), "inference/chat-runs"+path, req)
 			if e != nil && e != sent {
 				t.Fatal(e)
 			}
@@ -202,31 +202,31 @@ func TestExternalTimerOwnership(t *testing.T) {
 		fmt.Fprint(w, `{"output":[{"content":[{"type":"output_text","text":"timer result"}]}]}`)
 	}))
 	defer h.Close()
-	p, e := s.providers(httptest.NewRequest("POST", "/", nil), "", M{"provider_type": "custom", "api_type": "responses", "base_url": h.URL, "display_name": "timer"}, nil)
+	p, e := s.providers(httptest.NewRequest("POST", "/", nil), "", M{"provider_type": "custom", "api_type": "responses", "base_url": h.URL, "display_name": "timer"})
 	if e != nil {
 		t.Fatal(e)
 	}
 	owner := false
-	q := &taskScheduler{service: s, worker: "go", access: func() (bool, string) { return owner, "studio" }}
+	q := &taskScheduler{service: s, worker: "go", access: func() bool { return owner }}
 	s.scheduler = q
 	model := "external::" + str(obj(p), "id") + "::test%2Fmodel"
 	task := taskAPI(t, s, "POST", "", M{"title": "timer", "model": model, "timezone": "UTC", "prompt": "test", "notify": "none", "schedule": M{"kind": "hourly", "hours": 1}}, 201)
-	if task["requiresStudio"] != false {
+	if task["blockedReason"] != nil {
 		t.Fatal(task)
 	}
 	if _, e = s.db.Exec("UPDATE scheduled_tasks SET next_run_at=?", now()-7200000); e != nil {
 		t.Fatal(e)
 	}
-	if _, run, e := q.claim(now(), "studio"); e != nil || run != nil {
+	if _, run, e := q.claim(now()); e != nil || run != nil {
 		t.Fatal("claimed without owner", e)
 	}
 	owner = true
-	task, run, e := q.claim(now(), "studio")
+	task, run, e := q.claim(now())
 	if e != nil || run == nil {
 		t.Fatal("external task was not claimed by Go", e)
 	}
 	q.execute(task, run)
-	if _, next, e := q.claim(now(), "studio"); e != nil || next != nil {
+	if _, next, e := q.claim(now()); e != nil || next != nil {
 		t.Fatal("duplicated missed occurrences", e)
 	}
 	result, e := one(s.db, "SELECT worker_id,status,model,thread_id FROM scheduled_task_runs")

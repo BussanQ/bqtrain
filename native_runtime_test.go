@@ -11,10 +11,10 @@ import (
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
-// Opt-in, synthetic local fixtures only. No Studio, provider or online requests.
+// Opt-in, synthetic local fixtures only. No hosted provider or online requests.
 func TestNativeDualEngine(t *testing.T) {
 	dir, file, mlx := os.Getenv("BQ_NATIVE_ENGINE"), os.Getenv("BQ_NATIVE_FIXTURE"), os.Getenv("BQ_NATIVE_MLX")
 	if dir == "" || file == "" || mlx == "" {
@@ -22,7 +22,7 @@ func TestNativeDualEngine(t *testing.T) {
 	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("HF_HUB_CACHE", t.TempDir())
-	a := localApp(t, t.TempDir(), studio.Config{LlamaDir: dir})
+	a := localApp(t, t.TempDir(), hostenv.Config{LlamaDir: dir})
 	const runtime = "/api/settings/native-runtime"
 	call(t, a, runtime, "PUT", data{"python": os.Getenv("BQTRAIN_MLX_PYTHON"), "idle_seconds": 0})
 	call(t, a, "/api/hub/scan-folders", "POST", data{"path": mlx})
@@ -42,7 +42,7 @@ func TestNativeDualEngine(t *testing.T) {
 	call(t, a, "/api/inference/load", "POST", data{"model_path": file, "alongside": true, "max_seq_length": 512})
 	cfg := parse(t, call(t, a, runtime, "POST", data{"action": "enable", "authorize": true, "port": 0}))
 	if a.State().PID != 0 || len(cfg["models"].([]any)) != 2 {
-		t.Fatal("expected both engines without Studio")
+		t.Fatal("expected both engines without a training process")
 	}
 	client := &http.Client{Timeout: 30 * time.Second}
 	endpoint := cfg["url"].(string)
@@ -75,12 +75,12 @@ func TestNativeDualEngine(t *testing.T) {
 		if row.(data)["context_length"] != float64(512) {
 			t.Fatal(row)
 		}
-		body := `{"model":"` + id + `","messages":[{"role":"user","content":"apple"}],"max_tokens":8`
+		body := `{"model":"` + id + `","messages":[{"role":"user","content":"apple"}],"temperature":0,"max_tokens":8`
 		res = request("/chat/completions", body+"}")
 		raw, _ = io.ReadAll(res.Body)
 		res.Body.Close()
 		if res.StatusCode != 200 || !strings.Contains(string(raw), id) || !strings.Contains(string(raw), "choices") {
-			t.Fatal(string(raw))
+			t.Fatal(id, string(raw), a.Logs())
 		}
 		res = request("/chat/completions", body+`,"stream":true}`)
 		scan := bufio.NewScanner(res.Body)
@@ -127,11 +127,11 @@ func TestRuntimeBrowser(t *testing.T) {
 	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("HF_HUB_CACHE", t.TempDir())
-	a := localApp(t, t.TempDir(), studio.Config{})
+	a := localApp(t, t.TempDir(), hostenv.Config{})
 	call(t, a, "/api/hub/scan-folders", "POST", data{"path": os.Getenv("BQ_NATIVE_MLX")})
 	call(t, a, "/api/chat/settings", "PUT", data{"inferenceParams": data{"maxTokens": 8}})
 	browserFixture(t, a, "runtime")
 	if a.State().PID != 0 {
-		t.Fatal("unexpected Studio process")
+		t.Fatal("unexpected training worker process")
 	}
 }

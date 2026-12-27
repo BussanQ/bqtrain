@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 const qwenSnapshot = "Qwen/Qwen3.5-0.8B"
@@ -142,7 +142,7 @@ func setupSnapshot(t *testing.T, source string) (*App, *snapshotFixture, string)
 	t.Cleanup(h.Close)
 	base := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = base })
-	a := localApp(t, root, studio.Config{ShareHub: true})
+	a := localApp(t, root, hostenv.Config{ShareHub: true})
 	call(t, a, "/api/settings/hub", "PUT", data{"hf_endpoint": h.URL})
 	call(t, a, "/api/settings/hugging-face-token", "PUT", data{"token": "hf_synthetic_only"})
 	call(t, a, "/api/settings/hub/source", "PUT", data{"source": source})
@@ -280,12 +280,12 @@ func TestLocalSnapshotMatrix(t *testing.T) {
 			call(t, a, "/api/hub/download/cancel", "POST", data{"repo_id": repo, "generation": started["generation"]})
 			waitSnapshot(t, a, repo, "", "cancelled")
 			if a.State().PID != 0 {
-				t.Fatal("Studio launched")
+				t.Fatal("unexpected training worker")
 			}
 			if err := a.Stop(); err != nil {
 				t.Fatal(err)
 			}
-			a = localApp(t, root, studio.Config{ShareHub: true})
+			a = localApp(t, root, hostenv.Config{ShareHub: true})
 			if !strings.Contains(call(t, a, "/api/hub/active-downloads?history=true", "GET", nil), repo) {
 				t.Fatal("missing history")
 			}
@@ -332,7 +332,7 @@ func TestPublicSnapshotConfig(t *testing.T) {
 	for _, source := range []string{"modelscope", "huggingface"} {
 		t.Run(source, func(t *testing.T) {
 			root := t.TempDir()
-			a := localApp(t, root, studio.Config{})
+			a := localApp(t, root, hostenv.Config{})
 			call(t, a, "/api/settings/hub/source", "PUT", data{"source": source})
 			plan := parse(t, call(t, a, "/api/hub/transport-status?plan=true&repo_id="+qwenSnapshot, "GET", nil))
 			t.Log("metadata only for snapshot:", plan["file_count"], plan["expected_bytes"])
@@ -361,73 +361,6 @@ func TestPublicSnapshotConfig(t *testing.T) {
 	}
 }
 
-func TestSnapshotRouting(t *testing.T) {
-	// Simulate an already authenticated Studio, without invoking its launcher.
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/auth/login" {
-			fmt.Fprint(w, `{"access_token":"only_remote"}`)
-			return
-		}
-		if r.Header.Get("Authorization") != "Bearer only_remote" {
-			t.Error("missing remote auth")
-		}
-		if r.Method == "POST" {
-			var input data
-			if json.NewDecoder(r.Body).Decode(&input) != nil || input["transport_mode"] != "xet" {
-				t.Error("altered remote download")
-			}
-		}
-		fmt.Fprint(w, `{"remote":true}`)
-	}))
-	defer server.Close()
-	input := data{"repo_id": qwenSnapshot, "transport_mode": "xet"}
-	remote := remoteApp(t, t.TempDir(), server.URL, "user", "mock")
-	checkProxy := func(a *App) {
-		t.Helper()
-		for _, path := range []string{"/api/hub/transport-status?repo_id=" + qwenSnapshot, "/api/hub/active-downloads", "/api/hub/download-status?repo_id=" + qwenSnapshot} {
-			if !strings.Contains(call(t, a, path, "GET", nil), "remote") {
-				t.Fatal(path)
-			}
-		}
-		if !strings.Contains(call(t, a, "/api/hub/download", "POST", input), "remote") {
-			t.Fatal("did not forward download")
-		}
-	}
-	checkProxy(remote)
-	client, err := studio.NewClient(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = client.Login(t.Context(), "test", "mock"); err != nil {
-		t.Fatal(err)
-	}
-	a, _, _ := setupSnapshot(t, "huggingface")
-	a.mu.Lock()
-	a.client = client
-	a.local.cfg.StudioInference = true
-	a.state.ManagedLogin = true
-	a.mu.Unlock()
-	defer func() {
-		a.mu.Lock()
-		a.client = nil
-		a.mu.Unlock()
-		client.Close()
-	}()
-	plan := parse(t, call(t, a, "/api/hub/transport-status?plan=true&repo_id="+qwenSnapshot, "GET", nil))
-	if plan["file_count"] != float64(7) {
-		t.Fatal(plan)
-	}
-	call(t, a, "/api/hub/download", "POST", data{"repo_id": qwenSnapshot})
-	waitSnapshot(t, a, qwenSnapshot, "", "complete")
-	if !strings.Contains(call(t, a, "/api/hub/cached-models", "GET", nil), qwenSnapshot) {
-		t.Fatal("missing managed owner snapshot")
-	}
-	a.mu.Lock()
-	a.state.ManagedLogin = false
-	a.mu.Unlock()
-	checkProxy(a)
-}
-
 func TestSpeechSnapshot(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	a, _, _ := setupSnapshot(t, "huggingface")
@@ -453,6 +386,6 @@ func TestSpeechSnapshot(t *testing.T) {
 		}
 	}
 	if a.State().PID != 0 {
-		t.Fatal("started Studio")
+		t.Fatal("started a training process")
 	}
 }

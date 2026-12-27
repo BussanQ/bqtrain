@@ -10,7 +10,7 @@ import (
 )
 
 // Pin the selected resident for the request. Dataset helpers never implicitly
-// load a model, call a Studio tool or change the active chat.
+// load a model, call a desktop tool or change the active chat.
 func (s *Service) localDataCompletion(ctx context.Context, model, quant string, request M) (M, error) {
 	return s.dataModelRequest(ctx, model, quant, "/v1/chat/completions", request)
 }

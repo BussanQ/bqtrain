@@ -9,7 +9,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 func TestChatStatsSnapshots(t *testing.T) {
@@ -62,7 +62,7 @@ func TestChatStatsSnapshots(t *testing.T) {
 func TestChatStatsReopen(t *testing.T) {
 	root := t.TempDir()
 	open := func() *Service {
-		s, err := New(t.Context(), root, studio.Config{}, func(string) {})
+		s, err := New(t.Context(), root, hostenv.Config{}, func(string) {})
 		if err != nil {
 			t.Fatal(err)
 		}

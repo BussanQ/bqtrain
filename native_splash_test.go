@@ -16,10 +16,10 @@ import (
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
-// Opt in only with disposable local fixtures. No Hub, Studio or provider.
+// Opt in only with disposable local fixtures. No Hub, training environment or provider.
 func splashFixture(t *testing.T) (*App, string) {
 	t.Helper()
 	target := os.Getenv("BQ_SPLASH_TARGET")
@@ -28,7 +28,7 @@ func splashFixture(t *testing.T) (*App, string) {
 	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("HF_HUB_CACHE", t.TempDir())
-	a := localApp(t, t.TempDir(), studio.Config{})
+	a := localApp(t, t.TempDir(), hostenv.Config{})
 	call(t, a, "/api/hub/scan-folders", "POST", data{"path": target})
 	return a, target
 }
@@ -214,7 +214,7 @@ func TestSplashBrowser(t *testing.T) {
 	call(t, a, "/api/chat/settings", "PUT", data{"inferenceParams": data{"maxTokens": 128, "temperature": 0}})
 	browserFixture(t, a, "splash")
 	if a.State().PID != 0 || a.State().ModelCount != 0 {
-		t.Fatal("unexpected Studio or resident process")
+		t.Fatal("unexpected training worker or resident process")
 	}
 }
 
@@ -227,7 +227,7 @@ func TestSplashAlongsideGGUF(t *testing.T) {
 	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("HF_HUB_CACHE", t.TempDir())
-	a := localApp(t, t.TempDir(), studio.Config{LlamaDir: dir})
+	a := localApp(t, t.TempDir(), hostenv.Config{LlamaDir: dir})
 	call(t, a, "/api/settings/native-runtime", "PUT", data{"idle_seconds": 0, "splash": os.Getenv("BQ_SPLASH_CLI")})
 	call(t, a, "/api/inference/load", "POST", data{"model_path": other, "max_seq_length": 512})
 	opts := data{"engine": "splash", "splash_draft": os.Getenv("BQ_SPLASH_DRAFT"), "model_path": gguf, "max_seq_length": 4096, "n_parallel": 1, "splash_memory_gib": 24, "alongside": true}

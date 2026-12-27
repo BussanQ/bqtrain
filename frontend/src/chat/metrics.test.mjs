@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { acceptEvent, settleMessage, turnMetrics } from './events.ts'
-import { mergeStats, metricsText, studioMetrics } from './metrics.ts'
+import { mergeStats, metricsText, legacyMetrics } from './metrics.ts'
 import { readHistory } from './history.ts'
 
 const original = () => ({
@@ -90,8 +90,8 @@ test('Studio 外部工具将合计用量和末轮计时同帧发出时，只保�
 
 test('旧 Studio 记录只采用可靠统计，忽略可能由字符数估计的 tokenCount 与预填充回退时间', () => {
   const timing = { totalStreamTime: 5500, tokenCount: 200, firstTokenTime: 900 }
-  assert.equal(metricsText(studioMetrics({ timing })), '总耗时 5.5s')
-  assert.equal(metricsText(studioMetrics({
+  assert.equal(metricsText(legacyMetrics({ timing })), '总耗时 5.5s')
+  assert.equal(metricsText(legacyMetrics({
     timing,
     contextUsage: { completionTokens: 101 },
     serverTimings: { predicted_n: 101, predicted_per_second: 50, predicted_ms: 2000 },

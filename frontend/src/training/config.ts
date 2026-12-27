@@ -1,4 +1,4 @@
-// Studio's API uses a flat payload. Keep UI choices separate from API keys so
+// The training API uses a flat payload. Keep UI choices separate from API keys so
 // switching source, training mode or precision cannot submit a hidden old value.
 export type Mode = 'text' | 'vision' | 'audio' | 'embedding' | 'decision' | 'diffusion'
 export type Objective = 'sft' | 'cpt' | 'full' | 'dpo' | 'orpo' | 'kto' | 'grpo'
@@ -9,7 +9,7 @@ export const modes: Record<Mode, string> = {
   vision: '视觉语言',
   audio: '音频',
   embedding: '嵌入',
-  decision: '决策模型',
+  decision: '决策与分类',
   diffusion: '图像与视频',
 }
 export const objectives: Record<Objective, string> = {
@@ -92,6 +92,7 @@ export function settings() {
     gguf_variant: '',
     model_subfolder: '',
     decision_head: '',
+    decision_head_width: unset(),
     vision_image_size: unset(),
     max_seq_length: 2048,
     hf_dataset: '',
@@ -143,7 +144,9 @@ export function settings() {
     label_smoothing_factor: unset(),
     neftune_noise_alpha: unset(),
     gpu_ids: [] as number[],
+    training_backend: 'auto',
     parallel_mode: 'auto',
+    cpu_processes: 2,
     parallel_spec: '',
     fsdp2_row_sharded_embedding: false,
     offload_layers: null as 'auto' | number | null,
@@ -175,6 +178,7 @@ export function diffusion() {
     model_family: '',
     instance_prompt: '',
     resolution: 1024,
+    num_frames: 17,
     train_steps: 500,
     num_epochs: 1,
     learning_rate: 1e-4,
@@ -303,6 +307,7 @@ export interface Capability {
   gpus: { index: number; name: string; total_gb: number; free_gb: number }[]
   modes: { mode: string; available: boolean; reason?: string; min_gpus?: number }[]
   multi_process?: boolean
+  max_cpu_processes?: number
   multi_process_reason?: string
   identical_gpus?: boolean
   distributed_backend?: string
@@ -322,6 +327,7 @@ export interface Hardware {
   devices: Device[]
 }
 export interface Plan {
+  backend?: string
   mode: string
   world_size: number
   gpu_ids?: number[]
@@ -389,8 +395,8 @@ export interface MediaInfo {
   outputs_root: string
 }
 
-export function headers(token: string, kind: 'studio' | 'export' = 'studio'): Record<string, string> {
-  return token.trim() ? { [kind === 'studio' ? 'X-Unsloth-HF-Token' : 'X-HF-Token']: token.trim() } : {}
+export function headers(token: string): Record<string, string> {
+  return token.trim() ? { 'X-HF-Token': token.trim() } : {}
 }
 export function compact<T extends Json>(obj: T): Partial<T> {
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v != null && v !== '')) as Partial<T>
@@ -552,7 +558,8 @@ export function applyRoute(f: TrainForm, params: Record<string, string>) {
 export const supportsRoles = (f: TrainForm) => ['text', 'vision', 'audio'].includes(f.mode)
 export const quantEnabled = (f: TrainForm) => !isRL(f.objective) && ['text', 'vision'].includes(f.mode)
 export const force16Bit = (f: TrainForm) =>
-  f.mode === 'embedding' || (f.mode === 'decision' && (f.decisionLayout === 'laya' || !!f.p.model_subfolder))
+  f.mode === 'embedding' ||
+  (f.mode === 'decision' && (f.p.decision_head === 'd1' || f.decisionLayout === 'laya' || !!f.p.model_subfolder))
 export function canMask(f: TrainForm) {
   return (
     !isRL(f.objective) &&
@@ -636,7 +643,7 @@ export function trainPayload(f: TrainForm, includeSecrets = false): Json {
     format_type: cpt ? 'raw' : rl || !supportsRoles(f) ? 'auto' : p.format_type,
     custom_format_mapping: customMap(f),
     train_on_completions: canMask(f) && p.train_on_completions,
-    packing: !rl && ['text', 'vision'].includes(f.mode) && p.packing,
+    packing: !rl && f.mode === 'text' && p.packing,
     use_lora: !full,
     num_epochs: f.bySteps ? 0 : p.num_epochs,
     max_steps: f.bySteps ? p.max_steps : 0,
@@ -652,9 +659,12 @@ export function trainPayload(f: TrainForm, includeSecrets = false): Json {
     is_embedding: f.mode === 'embedding',
     model_subfolder:
       f.mode === 'decision' && !['llm', 'clef'].includes(f.decisionLayout) ? p.model_subfolder : null,
-    decision_head: f.mode === 'decision' && !['laya', 'clef'].includes(f.decisionLayout) ? p.decision_head : null,
+    decision_head: f.mode === 'decision' && f.decisionLayout !== 'laya' ? p.decision_head : null,
+    decision_head_width: f.mode === 'decision' && p.decision_head === 'clef' ? p.decision_head_width : null,
     vision_image_size: f.mode === 'vision' ? p.vision_image_size : null,
-    parallel_mode: rl ? 'single' : p.parallel_mode,
+    training_backend: !rl && f.mode === 'text' ? p.training_backend : 'auto',
+    parallel_mode: rl || !['text', 'vision'].includes(f.mode) ? 'single' : p.parallel_mode,
+    cpu_processes: !rl && p.parallel_mode === 'ddp' ? p.cpu_processes : null,
     parallel_spec: !rl && layerSpec ? p.parallel_spec : null,
     fsdp2_row_sharded_embedding:
       !rl && (p.parallel_mode === 'fsdp2' || layerSpec) && p.fsdp2_row_sharded_embedding,
@@ -676,7 +686,7 @@ export function trainPayload(f: TrainForm, includeSecrets = false): Json {
     approved_remote_code_fingerprint: includeSecrets ? f.trustFingerprint : '',
   })
   if (f.variant && Object.hasOwn(variants, f.variant) && !full) payload[f.variant] = true
-  if (f.drafter.enabled && !rl && !cpt) payload.drafter = compact(f.drafter)
+  if (f.drafter.enabled && !rl && !cpt && f.mode === 'text') payload.drafter = compact(f.drafter)
   if (rl) payload.rl_method = f.objective
   if (pref) {
     const kto = f.objective === 'kto'

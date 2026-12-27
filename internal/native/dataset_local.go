@@ -42,7 +42,7 @@ func (s *Service) datasetDir(sub string, create bool) (*os.Root, error) {
 		return nil, err
 	}
 	defer root.Close()
-	dir := join("studio", "assets", "datasets", sub)
+	dir := join(s.dataDir, "assets", "datasets", sub)
 	if create {
 		if err = cacheDir(root, dir); err != nil {
 			return nil, err
@@ -52,7 +52,7 @@ func (s *Service) datasetDir(sub string, create bool) (*os.Root, error) {
 }
 
 func (s *Service) datasetUploadDir() string {
-	return join(s.root, "studio", "assets", "datasets", "uploads")
+	return join(s.root, s.dataDir, "assets", "datasets", "uploads")
 }
 
 func (d *datasetRows) readFile(ctx context.Context, f *os.File, name string) error {

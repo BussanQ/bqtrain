@@ -9,16 +9,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
-
-	"bqtrain/internal/studio"
 )
 
-// Same owner workspace and columns used by Studio. Never replace an existing
-// table. Studio remains responsible for its additional migrations and indexes.
+// Preserve the existing owner tables. Additive migrations are handled by
+// ownerSchema and the module initializers in this package.
 const schema = `
 CREATE TABLE IF NOT EXISTS bq_download_history(job TEXT PRIMARY KEY,generation INTEGER NOT NULL,details TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS app_settings(key TEXT PRIMARY KEY,value_json TEXT NOT NULL,updated_at TEXT NOT NULL);
@@ -94,7 +91,7 @@ func (s *Service) secret(store secretStore, kind, scope, save string) (string, e
 			return "", e
 		}
 	}
-	path := filepath.Join(s.root, "studio", "auth", "auth.db")
+	path := filepath.Join(s.root, s.dataDir, "auth", "auth.db")
 	if save == "" {
 		if _, e := os.Stat(path); e != nil {
 			return "", e
@@ -131,7 +128,11 @@ func (s *Service) secret(store secretStore, kind, scope, save string) (string, e
 	if e != nil {
 		return "", e
 	}
-	aad := []byte("unsloth-studio-credential\x00" + kind + "\x00" + scope)
+	domain := "bqtrain-credential"
+	if s.dataDir == "studio" {
+		domain = "unsloth-studio-credential"
+	}
+	aad := []byte(domain + "\x00" + kind + "\x00" + scope)
 	if save == "" {
 		if len(nonce) != a.NonceSize() {
 			return "", errors.New("令牌格式错误")
@@ -185,12 +186,9 @@ func (s *Service) override(id, q string) (M, string) {
 	return M{}, ""
 }
 
-func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (any, error) {
+func (s *Service) settings(r *http.Request, p string, m M) (any, error) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	if c != nil && p != "settings/multi-model" && p != "settings/openai-auto-switch/overrides" && p != "settings/hub" && p != "settings/hub/source" && p != "settings/hugging-face-token" && p != "settings/download-transport" && p != "settings/download-speed-limit" && p != "settings/llama-cpp-path" {
-		return nil, pass
-	}
 	put := r.Method == "PUT"
 	var key, field string
 	var def any
@@ -320,11 +318,7 @@ func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (an
 	case "settings/hugging-face-cache":
 		key, field, def = "hugging_face_cache_home", "cache_home", ""
 	case "settings/projects-home":
-		if put {
-			r.Header.Set("X-BQ-Studio", "1")
-			return nil, pass
-		}
-		return M{"projects_home": s.get("projects_home", "")}, nil
+		key, field, def = "projects_home", "projects_home", ""
 	default:
 		return nil, pass
 	}
@@ -370,35 +364,4 @@ func (s *Service) settings(r *http.Request, p string, m M, c *studio.Client) (an
 		out["xet_unavailable_reason"] = "本机通过 HTTP 下载，包括 Xet 托管文件，不使用原生 Xet 加速。"
 	}
 	return out, nil
-}
-
-// These lists are fetched while opening chat. Read only non-secret metadata;
-// knowledge bases and MCP execution still require Studio.
-func (s *Service) catalogResources(p string) (any, error) {
-	query := func(q string) ([]M, error) {
-		v, e := rows(s.db, q)
-		if e != nil && strings.Contains(e.Error(), "no such table") {
-			return []M{}, nil
-		}
-		return v, e
-	}
-	switch p {
-	case "mcp/servers/":
-		return query("SELECT id,display_name,is_enabled FROM mcp_servers")
-	case "rag/knowledge-bases":
-		path := join(s.root, "studio/rag/rag.db")
-		if _, e := os.Stat(path); os.IsNotExist(e) {
-			return M{"knowledgeBases": []M{}}, nil
-		}
-		u := url.URL{Scheme: "file", Path: filepath.ToSlash(path)}
-		db, e := sql.Open("sqlite3", u.String()+"?mode=ro&_busy_timeout=1000")
-		if e != nil {
-			return nil, e
-		}
-		defer db.Close()
-		v, e := rows(db, "SELECT k.id,k.name,count(d.id) documentCount,count(CASE WHEN d.num_chunks>0 THEN 1 END) indexedCount FROM knowledge_bases k LEFT JOIN documents d ON k.id=d.kb_id GROUP BY k.id")
-		return M{"knowledgeBases": v}, e
-
-	}
-	return nil, pass
 }

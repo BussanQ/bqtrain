@@ -1,4 +1,4 @@
-// Data contracts follow the installed Studio hub APIs. All identifiers are opaque
+// Data contracts follow the local model catalog. All identifiers are opaque
 // except a repo ID explicitly typed for a public online lookup.
 export type Kind = 'models' | 'datasets'
 export type TransferMode = 'auto' | 'http' | 'xet'
@@ -214,7 +214,7 @@ export const sources: Record<string, string> = {
   ollama: 'Ollama',
   hermes: 'Hermes',
   custom: '自定义目录',
-  unsloth: '微调与导出',
+  bqtrain: '微调与导出',
   upload: '本地上传',
   recipe: '数据配方',
   cache: 'Hub 缓存',

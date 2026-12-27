@@ -203,7 +203,7 @@ async function run() {
         >
           <FileJson :size="24" />
           <b>选择或拖入 JSON / JSONL</b>
-          <span>Studio 备份、ChatGPT、Claude、ShareGPT、OpenAI 消息</span>
+          <span>BQTrain 备份、ChatGPT、Claude、ShareGPT、OpenAI 消息</span>
         </button>
         <input ref="file" hidden type="file" accept=".json,.jsonl,.ndjson" @change="choose" />
       </template>

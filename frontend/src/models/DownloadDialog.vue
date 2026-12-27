@@ -12,7 +12,7 @@ import {
   type TransferOptions,
 } from './catalog'
 import CatalogDialog from './CatalogDialog.vue'
-import StudioFolder from './StudioFolder.vue'
+import FolderBrowser from './FolderBrowser.vue'
 import type { Transfers } from './transfers'
 
 const props = defineProps<{ kind: Kind; input: DownloadInput; bytes?: number; queue: Transfers }>()
@@ -29,7 +29,7 @@ const isModel = computed(() => props.kind === 'models')
 const isBusy = computed(() => props.queue.busy.value)
 const updating = computed(() => !!props.input.update_cache_path)
 async function choose() {
-  if (engine.value?.config.remote || engine.value?.platform === 'windows') {
+  if (engine.value?.platform === 'windows') {
     browse.value = true
     return
   }
@@ -56,7 +56,7 @@ async function prepare() {
   partial.value = undefined
   const { repo_id, gguf_variant, update_cache_path, engram_precision, hub_source, revision } = props.input
   const base = isModel.value ? '/api/hub' : '/api/hub/datasets'
-  const native = !!(current.value?.native_models && !engine.value?.config.remote)
+  const native = !!(current.value?.native_models)
   planning.value = native
   const params = query({
     repo_id, gguf_variant, update_cache_path,
@@ -161,7 +161,7 @@ async function start() {
         </div>
         <span v-if="override" class="hint">此位置也会加入自定义扫描目录。</span>
       </div>
-      <StudioFolder
+      <FolderBrowser
         v-if="browse"
         :initial="override || folder"
         create

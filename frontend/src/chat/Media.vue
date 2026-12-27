@@ -3,8 +3,8 @@ import { ref, watch } from 'vue'
 import { AudioLines, Image, Video, Box, WandSparkles } from 'lucide-vue-next'
 import { api, navigate, nativeOwner, route } from '../api'
 import { type Medium } from './media'
-import VisualStudio from './VisualStudio.vue'
-import AudioStudio from './AudioStudio.vue'
+import VisualWorkspace from './VisualWorkspace.vue'
+import AudioWorkspace from './AudioWorkspace.vue'
 import Restyle from './Restyle.vue'
 
 const tools = ref<Record<string, boolean>>({})
@@ -84,9 +84,9 @@ watch(
       </button>
     </nav>
     <KeepAlive>
-      <AudioStudio v-if="kind === 'audio'" />
+      <AudioWorkspace v-if="kind === 'audio'" />
       <Restyle v-else-if="kind === 'restyle'" />
-      <VisualStudio v-else :key="kind" :kind="kind" />
+      <VisualWorkspace v-else :key="kind" :kind="kind" />
     </KeepAlive>
   </div>
 </template>
@@ -139,7 +139,7 @@ watch(
   background: currentColor;
   border-radius: 2px;
 }
-.media :deep(.studio) {
+.media :deep(.media-workspace) {
   display: grid;
   grid-template-columns: minmax(310px, 36%) minmax(0, 1fr);
   gap: 20px;
@@ -264,7 +264,7 @@ watch(
   user-select: text;
 }
 @container (max-width:850px) {
-  .media :deep(.studio) {
+  .media :deep(.media-workspace) {
     grid-template-columns: minmax(285px, 42%) minmax(0, 1fr);
     gap: 14px;
   }
@@ -273,7 +273,7 @@ watch(
   }
 }
 @container (max-width:655px) {
-  .media :deep(.studio) {
+  .media :deep(.media-workspace) {
     grid-template-columns: 1fr;
   }
 }

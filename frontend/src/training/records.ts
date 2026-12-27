@@ -18,8 +18,8 @@ export function fromRecord(d: RunDetail, resume: boolean) {
     form.parent = run.id
     if (typeof d.config.model_snapshot_path === 'string') form.modelSnapshot = d.config.model_snapshot_path
     if (typeof d.config.dataset_snapshot_path === 'string') form.datasetSnapshot = d.config.dataset_snapshot_path
-  } else if (run.diffusion) {
-    form.media.output_dir = ''
   }
+  // Each run, including a resumed one, gets a fresh output directory.
+  if (run.diffusion) form.media.output_dir = ''
   return form
 }

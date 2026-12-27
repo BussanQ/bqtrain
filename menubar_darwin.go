@@ -1,7 +1,10 @@
 package main
 
 /*
+#cgo CFLAGS: -fblocks
+#cgo LDFLAGS: -framework Cocoa
 #include <stdlib.h>
+void BQBadge(int count);
 void BQCloseKeyWindow(void);
 void BQMenuEnabled(int value);
 void BQMenuTitle(const char *title);
@@ -9,9 +12,7 @@ void BQMenuTitle(const char *title);
 import "C"
 
 import (
-	"context"
 	"sync/atomic"
-	"time"
 	"unsafe"
 
 	wails "github.com/wailsapp/wails/v2/pkg/runtime"
@@ -46,13 +47,11 @@ func BQMenuAction(tag C.int) {
 			}
 			defer readingMenu.Store(false)
 			a.mu.Lock()
-			s, c := a.state, a.client
+			s, l := a.state, a.local
 			a.mu.Unlock()
-			ctx, cancel := context.WithTimeout(a.ctx, 2*time.Second)
-			defer cancel()
 			title := menuPhase(s)
-			if s.Phase == "running" && c != nil {
-				if status := trainingSummary(ctx, c); status != "" {
+			if s.Phase == "running" && l != nil && !l.ownerLocked {
+				if status := l.native.TrainingSummary(); status != "" {
 					title = status
 				}
 			}
@@ -81,3 +80,5 @@ func BQMenuAction(tag C.int) {
 		}
 	}()
 }
+
+func (a *App) NotificationCount(count int) { C.BQBadge(C.int(max(0, min(count, 99)))) }

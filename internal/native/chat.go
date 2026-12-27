@@ -13,8 +13,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"bqtrain/internal/studio"
 )
 
 type run struct {
@@ -80,7 +78,7 @@ func (j *run) follow(w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 }
 
-func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c *studio.Client) (any, error) {
+func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M) (any, error) {
 	const base = "inference/chat-runs"
 	if p == "inference/active-generations" {
 		s.mu.Lock()
@@ -89,9 +87,6 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 			ids = append(ids, id)
 		}
 		s.mu.Unlock()
-		if c != nil && len(ids) == 0 {
-			return nil, pass
-		}
 		return M{"count": len(ids), "active": ids}, nil
 	}
 	if strings.HasPrefix(p, base+"/") {
@@ -126,9 +121,6 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 		s.mu.Lock()
 		g := s.active[str(m, "cancel_id")]
 		s.mu.Unlock()
-		if g == nil && c != nil {
-			return nil, pass
-		}
 		if g != nil {
 			g.cancel()
 		}
@@ -153,7 +145,7 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 	if p == "/v1/chat/completions" && (req["enable_tools"] == true || req["native_tools"] == true || req["mcp_enabled"] == true) {
 		return nil, noAccess
 	}
-	if c == nil && req["enable_tools"] == true && req["native_tools"] == nil && p != "inference/chat/count_tokens" {
+	if req["enable_tools"] == true && req["native_tools"] == nil && p != "inference/chat/count_tokens" {
 		req["native_tools"] = true
 	}
 	nativeTools := req["native_tools"] == true && req["enable_tools"] == true
@@ -162,6 +154,18 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 	}
 	if nativeTools && (!s.owner() || !s.cfg.Tools) {
 		return nil, noAccess
+	}
+	if p == base {
+		external := str(req, "provider_id") != "" || str(req, "external_model") != ""
+		if text := strings.TrimSpace(s.chatInstructions(str(m, "threadId"), external) + "\n" + s.skillInstructions(req)); text != "" {
+			messages := list(req["messages"])
+			if len(messages) > 0 && obj(messages[0])["role"] == "system" && str(obj(messages[0]), "content") != "" {
+				system := obj(messages[0])
+				system["content"] = text + "\n" + str(system, "content")
+			} else {
+				req["messages"] = append([]any{M{"role": "system", "content": text}}, messages...)
+			}
+		}
 	}
 	model := str(req, "model")
 	var srv *server
@@ -188,10 +192,6 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 	}
 	s.mu.Lock()
 	if srv == nil {
-		if !projectContext && req["native_engine"] != "splash" && !nativeTools && c != nil && s.cfg.StudioInference && len(s.models) == 0 && s.loading == nil {
-			s.mu.Unlock()
-			return nil, pass
-		}
 		srv = s.resident(model)
 		if req["native_engine"] == "splash" && (srv == nil || srv.engine != "splash") {
 			s.mu.Unlock()
@@ -200,9 +200,6 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M, c 
 	}
 	if srv == nil {
 		s.mu.Unlock()
-		if !projectContext && !nativeTools && c != nil && !gguf(model) {
-			return nil, pass
-		}
 		return nil, errors.New("请求的本地模型未加载，请先加载模型")
 	}
 	if s.active[id] != nil || s.runs[id] != nil {
@@ -366,13 +363,7 @@ func (s *Service) complete(ctx context.Context, srv *server, m M) (*http.Respons
 		return srv.external.complete(ctx, m)
 	}
 	if m["enable_tools"] == true {
-		if srv.engine == "splash" {
-			return nil, errors.New("Splash 不支持 Studio 工具转发，请关闭代码工具并使用本机工具")
-		}
-		if srv.engine == "mlx-lm" {
-			return nil, errors.New("独立 MLX 仅支持文本对话，请关闭工具")
-		}
-		return s.toolCompletion(ctx, srv, m)
+		return nil, unsupportedTools
 	}
 	m["model"] = srv.alias
 	if srv.engine != "splash" {
@@ -436,6 +427,7 @@ func (s *Service) complete(ctx context.Context, srv *server, m M) (*http.Respons
 }
 
 func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg M, release func()) {
+	finishMonitor := s.trackRequest(j.id, "/api/inference/chat-runs", srv.id, false)
 	req["stream"] = true
 	if srv.external == nil {
 		req["timings_per_token"] = true
@@ -572,6 +564,7 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 		j.problem = e.Error()
 	}
 	release()
+	finishMonitor(j.status, M{"prompt_tokens": usage["promptTokens"], "completion_tokens": usage["tokens"]})
 	j.emit("status", M{"status": j.status, "error": j.problem}, j.ended)
 	j.mu.Unlock()
 	// Keep completed runs for reconnects. Settled history is already on disk.

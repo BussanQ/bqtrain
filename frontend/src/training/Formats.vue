@@ -1,29 +1,46 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
 import { Check, FolderOpen, PackageOpen } from 'lucide-vue-next'
-import { alertError, pick } from '../api'
+import { alertError, api, pick } from '../api'
 import {
+  calibrating,
   canNpu,
   canReap,
-  cudaMethods,
+  compressionMethods,
   formats,
   ggufTypes,
   needsMatrix,
-  torchMethods,
   type Analysis,
   type ExportForm,
   type Method,
   type Platform,
+  type Probe,
 } from './exporting'
 const props = defineProps<{ f: ExportForm; platform?: Platform; analysis?: Analysis }>()
 const more = ref(false)
-const methods: Method[] = ['fp16', 'fp4', ...torchMethods]
+const probing = ref(false)
+const compression = ref<Probe>()
+const methods = computed<Method[]>(() => {
+  if (decision.value) return ['fp16']
+  const available: Method[] = cuda.value ? ['fp16', 'fp4'] : ['fp16']
+  return available.concat(
+    compressionMethods.filter((m) => compression.value?.methods?.includes(m) || props.f.methods.includes(m))
+  )
+})
+async function inspectCompression() {
+  probing.value = true
+  try {
+    const data = await api<Probe>('/api/export/llm-compressor-probe')
+    compression.value = data
+    props.f.methods = props.f.methods.filter((m) => !compressionMethods.includes(m) || data.methods?.includes(m))
+  } catch (err) {
+    alertError(err)
+  } finally {
+    probing.value = false
+  }
+}
 const cuda = computed(() => props.platform?.device_backend === 'cuda')
-const quants = computed(
-  () =>
-    props.analysis?.decision?.quantizations ||
-    ggufTypes.filter((q, i) => more.value || i < 6 || props.f.quants.includes(q))
-)
+const quants = computed(() => ggufTypes.filter((q, i) => more.value || i < 6 || props.f.quants.includes(q)))
 const decision = computed(() => props.analysis?.decision)
 const mlx = computed(() => props.platform?.device_backend === 'mlx')
 const adapterOnly = computed(
@@ -50,6 +67,14 @@ async function matrix() {
     alertError(e)
   }
 }
+async function calibration(quantize = false) {
+  try {
+    const path = await pick('dataset', '选择校准数据')
+    if (path) props.f[quantize ? 'calibrationFile' : 'dataset'] = path
+  } catch (e) {
+    alertError(e)
+  }
+}
 </script>
 <template>
   <section class="ft-main panel formats">
@@ -59,20 +84,23 @@ async function matrix() {
         导出格式
       </h2>
       <span v-if="decision" class="badge">决策模型 · {{ decision.layout }}</span>
-      <span v-else-if="!f.original" class="ft-note">可多选，共用一次加载</span>
+      <span v-else-if="!f.original" class="ft-note">可多选，按顺序导出</span>
     </div>
     <p v-if="decision" class="ft-info">
-      {{ decision.reason || '将按训练目录中的配置转换为 GGUF。' }}
-      <br />
-      输出到 {{ decision.output_dir }}
+      导出时会保留决策头。{{ decision.adapter ? '可选择原生适配器或合并权重。' : '请选择合并权重。' }}
     </p>
     <label v-if="!decision && !adapterOnly" class="ft-check">
       <input v-model="f.original" type="checkbox" />
-      完整模型原样导出（无适配器）
+      导出完整模型（不合并适配器）
     </label>
     <template v-if="!f.original">
-      <div v-if="!decision" class="ft-choice">
-        <button :class="{ selected: f.adapter }" :aria-pressed="f.adapter" @click="toggle('adapter')">
+      <div class="ft-choice">
+        <button
+          v-if="!decision || decision.adapter"
+          :class="{ selected: f.adapter }"
+          :aria-pressed="f.adapter"
+          @click="toggle('adapter')"
+        >
           <strong>
             LoRA
             <Check v-if="f.adapter" :size="15" />
@@ -92,6 +120,7 @@ async function matrix() {
           <small>合并权重并选择精度</small>
         </button>
         <button
+          v-if="!decision"
           :disabled="adapterOnly"
           :class="{ selected: f.gguf }"
           :aria-pressed="f.gguf"
@@ -104,7 +133,7 @@ async function matrix() {
           <small>llama.cpp 本地推理</small>
         </button>
       </div>
-      <template v-if="f.adapter">
+      <template v-if="f.adapter && !decision">
         <div class="ft-grid adapter-options">
           <label class="ft-label">
             适配器格式
@@ -130,44 +159,52 @@ async function matrix() {
         </div>
       </template>
       <div v-if="f.merged" class="ft-column ft-detail">
-        <h3>合并精度</h3>
+        <div class="ft-split">
+          <h3>合并精度</h3>
+          <button v-if="!decision" class="ft-link" :disabled="probing" @click="inspectCompression">
+            {{ probing ? '检查中…' : '检查压缩格式' }}
+          </button>
+        </div>
         <div class="ft-pills">
           <button
             v-for="m in methods"
             :key="m"
             :class="{ active: f.methods.includes(m) }"
             :aria-pressed="f.methods.includes(m)"
-            :disabled="torchMethods.includes(m) && platform?.torchao_export_supported === false"
             @click="toggleOption(f.methods, m)"
           >
             {{ formats[m] }}
           </button>
         </div>
-        <p v-if="f.methods.includes('qat')" class="ft-note">
-          仅适用于使用量化感知训练的适配器，完成其他格式后再执行 QAT 导出。
-        </p>
-        <details>
-          <summary>压缩张量 · NVIDIA CUDA</summary>
-          <div class="ft-pills">
-            <button
-              v-for="m in cudaMethods"
-              :key="m"
-              :class="{ active: f.methods.includes(m) }"
-              :aria-pressed="f.methods.includes(m)"
-              :disabled="!cuda && !f.methods.includes(m)"
-              @click="toggleOption(f.methods, m)"
-            >
-              {{ formats[m] }}
-            </button>
+        <small v-if="compression && !decision">
+          {{
+            compression.ready
+              ? '已列出可用压缩格式。批量转换会临时保存一份 16 位权重。'
+              : '当前环境缺少可用的压缩库。'
+          }}
+          {{ compression.blocked_reason || '' }}
+        </small>
+        <div v-if="calibrating(f)" class="ft-grid">
+          <label class="ft-label">
+            量化校准样本数
+            <input type="number" min="8" max="4096" step="1" v-model.number="f.calibrationSamples" />
+          </label>
+          <div class="ft-label ft-wide">
+            本地量化校准数据
+            <div class="ft-row">
+              <input
+                readonly
+                aria-label="本地量化校准数据"
+                :value="f.calibrationFile"
+                placeholder="选择包含文本或对话的文件"
+              />
+              <button class="secondary" @click="calibration(true)">
+                <FolderOpen :size="15" />
+                选择
+              </button>
+            </div>
           </div>
-          <p class="ft-note">
-            {{
-              cuda
-                ? '导出前检查 llm-compressor，缺少依赖时会先征求安装许可。'
-                : '当前设备不支持 CUDA 压缩张量导出。'
-            }}
-          </p>
-        </details>
+        </div>
         <p v-if="analysis?.diffusion_lm?.reason" class="ft-warn">{{ analysis.diffusion_lm.reason }}</p>
       </div>
       <div v-if="f.gguf" class="ft-column ft-detail">
@@ -188,7 +225,14 @@ async function matrix() {
             {{ q }}
           </button>
         </div>
-        <template v-if="!decision">
+        <p class="ft-note" v-if="!cuda">
+          Apple Silicon 可以直接转换部分 Llama 模型。其他模型需要配置 llama.cpp 源码目录。量化另需 llama-quantize。
+        </p>
+        <label v-if="platform?.q4nx_converter" class="ft-check">
+          <input v-model="f.npu" type="checkbox" :disabled="!f.npu && (!canNpu(f) || f.push)" />
+          同时转换 AMD Q4NX（本地 Q4_0、Q4_1 或 Q4_K_M）
+        </label>
+        <template v-if="!decision && !cuda">
           <label class="ft-check">
             <input
               type="checkbox"
@@ -200,7 +244,7 @@ async function matrix() {
           </label>
           <div v-if="f.imatrix || needsMatrix(f)" class="ft-label">
             <span class="ft-row">
-              <input v-model="f.imatrixPath" aria-label="重要性矩阵文件" placeholder="留空会自动下载预置矩阵" />
+              <input v-model="f.imatrixPath" aria-label="重要性矩阵文件" placeholder="选择已有的重要性矩阵文件" />
               <button class="secondary" @click="matrix">
                 <FolderOpen :size="15" />
                 选择
@@ -208,48 +252,42 @@ async function matrix() {
             </span>
             <small v-if="needsMatrix(f)">IQ 量化需要重要性矩阵。</small>
           </div>
-          <label class="ft-check">
-            <input v-model="f.npu" type="checkbox" :disabled="!canNpu(f) && !f.npu" />
-            另存 AMD Ryzen AI NPU 的 Q4NX 副本
-          </label>
         </template>
       </div>
     </template>
-    <details v-if="canReap(f) && !decision" class="ft-detail">
-      <summary>混合专家裁剪 · REAP{{ f.reap ? ' · 已启用' : '' }}</summary>
-      <div class="ft-column">
-        <label class="ft-check">
-          <input v-model="f.reap" type="checkbox" />
-          通过校准样本裁剪低贡献的专家
-        </label>
+    <div v-if="!decision && canReap(f)" class="ft-column ft-detail">
+      <label class="ft-check">
+        <input v-model="f.reap" type="checkbox" />
+        REAP 专家裁剪（MoE 模型）
+      </label>
+      <template v-if="f.reap">
         <p class="ft-note">
-          {{
-            analysis?.num_experts
-              ? '专家数 ' +
-                analysis.num_experts +
-                '，每个词元路由至 ' +
-                (analysis.top_k || '未知数量的') +
-                ' 个专家。'
-              : '适用于 MoE 模型。可通过上方的模型检查获取专家数量。'
-          }}
+          使用 Unsloth 核心库逐层校准。仅修改导出的模型，保留原始检查点。请为完整的 16 位模型预留内存。
         </p>
-        <div v-if="f.reap" class="ft-grid">
+        <div class="ft-grid">
           <label class="ft-label">
             裁剪比例
-            <input v-model.number="f.sparsity" type="number" min="0.01" max="0.99" step=".01" />
+            <input v-model.number="f.sparsity" type="number" min="0.01" max="0.99" step="0.01" />
           </label>
           <label class="ft-label">
             校准样本数
-            <input v-model.number="f.samples" type="number" min="8" max="4096" />
+            <input v-model.number="f.samples" type="number" min="8" max="4096" step="1" />
           </label>
-          <label class="ft-label ft-wide">
-            校准数据集
-            <input v-model.trim="f.dataset" placeholder="可选，填写 Hugging Face 数据集 ID" />
-          </label>
-          <p class="ft-note ft-wide">校准可能需要下载数据集，额外占用显存与时间。</p>
         </div>
-      </div>
-    </details>
+        <div class="ft-row">
+          <input
+            v-model.trim="f.dataset"
+            aria-label="REAP 校准数据"
+            placeholder="选择本地数据或填写 Hub 数据集 ID"
+          />
+          <button class="secondary" @click="calibration()">
+            <FolderOpen :size="15" />
+            选择
+          </button>
+        </div>
+        <small>支持含 text、messages 或 input_ids 的样本。GGUF 还需独立 llama.cpp 转换器。</small>
+      </template>
+    </div>
   </section>
 </template>
 <style scoped>

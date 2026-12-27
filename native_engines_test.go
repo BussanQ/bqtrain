@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 // A disposable executable that supports both probe contracts and the
@@ -26,6 +26,8 @@ if "--version" in args:
 if len(args) == 3:
     print("0.42.0")
     sys.exit()
+if args[-1] in ("mlx-lm","transformers"):
+    args=args[:-1]
 alias = args[args.index("--alias")+1] if "--alias" in args else args[-3]
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -51,7 +53,6 @@ func engineFixture(t *testing.T) (*App, string, string, string) {
 	t.Setenv("HF_HUB_CACHE", t.TempDir())
 	t.Setenv("BQTRAIN_MLX_PYTHON", "")
 	t.Setenv("BQTRAIN_PYTHON", "")
-	t.Setenv("UNSLOTH_STUDIO_HOME", "")
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	// Node and a real llama-server may share a Homebrew bin directory.
 	tools := t.TempDir()
@@ -84,7 +85,7 @@ func engineFixture(t *testing.T) (*App, string, string, string) {
 			t.Fatal(err)
 		}
 	}
-	a := localApp(t, root, studio.Config{})
+	a := localApp(t, root, hostenv.Config{})
 	call(t, a, "/api/settings/native-runtime", "PUT", data{"idle_seconds": 90, "splash": ""})
 	return a, bin, text, gguf
 }
@@ -96,7 +97,7 @@ func TestEngineManagerBrowser(t *testing.T) {
 	a, _, _, _ := engineFixture(t)
 	browserFixture(t, a, "engines")
 	if a.State().PID != 0 {
-		t.Fatal("Studio started")
+		t.Fatal("unexpected training worker")
 	}
 }
 
@@ -121,7 +122,7 @@ func TestEngineRoutes(t *testing.T) {
 	if err := a.Stop(); err != nil {
 		t.Fatal(err)
 	}
-	cfg, err := studio.Load(a.State().Home)
+	cfg, err := hostenv.Load(a.State().Home)
 	if err != nil || cfg.LlamaDir != bin {
 		t.Fatal(cfg, err)
 	}
@@ -164,7 +165,7 @@ func TestEngineRoutes(t *testing.T) {
 		}
 	}
 	if a.State().PID != 0 {
-		t.Fatal("unexpected Studio")
+		t.Fatal("unexpected training worker")
 	}
 	check(path, "PUT", data{"path": ""}, "path", "")
 }
@@ -182,7 +183,7 @@ func TestEngineOwnerIsolation(t *testing.T) {
 	}
 	// A locked workspace must not expose the native manager or change settings.
 	a.mu.Lock()
-	a.local.loginRequired = true
+	a.local.ownerLocked = true
 	a.mu.Unlock()
 	for _, p := range []string{path, "/api/settings/default-engine", "/api/settings/native-runtime", "/api/inference/engine-route", "/api/llama/backend"} {
 		for _, method := range []string{"GET", "PUT", "POST"} {
@@ -192,7 +193,7 @@ func TestEngineOwnerIsolation(t *testing.T) {
 		}
 	}
 	a.mu.Lock()
-	a.local.loginRequired = false
+	a.local.ownerLocked = false
 	a.mu.Unlock()
 	if a.State().Config.LlamaDir != bin || parse(t, call(t, a, "/api/settings/default-engine", "GET", nil))["engine"] != "auto" {
 		t.Fatal("unauthorized write")

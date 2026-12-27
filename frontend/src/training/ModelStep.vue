@@ -33,7 +33,7 @@ import { fmt, size } from './metrics'
 import { enc, message } from './session'
 import RemoteCode from './RemoteCode.vue'
 
-const props = defineProps<{ form: TrainForm; device: string }>()
+const props = defineProps<{ form: TrainForm; device: string; host: string }>()
 const f = computed(() => props.form)
 const p = computed(() => f.value.p)
 type ModelInfo = {
@@ -69,11 +69,6 @@ const options = computed(() =>
   )
 )
 const gguf = computed(() => ggufModel(f.value))
-const decision = computed(() => f.value.decisionLayout)
-const isLaya = computed(() => decision.value === 'laya')
-const selectedCheckpoint = computed(() =>
-  info.value?.decision_checkpoints?.find((c) => c.subfolder === p.value.model_subfolder)
-)
 const longContext = computed(
   () => !!info.value?.max_position_embeddings && p.value.max_seq_length > info.value.max_position_embeddings
 )
@@ -121,7 +116,12 @@ async function local() {
   scanning.value = true
   localError.value = ''
   try {
-    locals.value = (await api<{ models: LocalModel[] }>('/api/hub/local')).models
+    const [local, cache, gguf] = await Promise.all([
+      api<{ models: LocalModel[] }>('/api/hub/local'),
+      api<{ cached: LocalModel[] }>('/api/hub/cached-models'),
+      api<{ cached: LocalModel[] }>('/api/hub/cached-gguf'),
+    ])
+    locals.value = [...local.models, ...cache.cached, ...gguf.cached]
   } catch (e) {
     localError.value = message(e)
   } finally {
@@ -149,7 +149,8 @@ async function read() {
     if (s !== readSeq) return
     info.value = response
     f.value.decisionLayout = response.decision_layout || ''
-    if (f.value.mode === 'decision' && isLaya.value) current.load_in_4bit = false
+    if (f.value.mode === 'decision' && response.decision_layout === 'clef')
+      current.decision_head = 'clef_checkpoint'
     if (response.training_gguf_quant && !current.gguf_variant) current.gguf_variant = response.training_gguf_quant
   } catch (e) {
     if (s === readSeq) failure.value = message(e)
@@ -163,8 +164,10 @@ function apply() {
   const training = cfg.config?.training || {}
   const adapter = cfg.config?.lora || {}
   const current = f.value
-  if (cfg.is_decision) current.mode = 'decision'
-  else if (cfg.is_embedding) current.mode = 'embedding'
+  if (cfg.is_decision) {
+    current.mode = 'decision'
+    if (cfg.decision_layout === 'clef') current.p.decision_head = 'clef_checkpoint'
+  } else if (cfg.is_embedding) current.mode = 'embedding'
   else if (cfg.is_vision) current.mode = 'vision'
   else if (cfg.is_audio) current.mode = 'audio'
   // Recommendations come from training recipes and may include inference settings.
@@ -202,8 +205,6 @@ function apply() {
   applyFields(current.p, Object.fromEntries(allowed.map((key) => [key, recommended[key]])))
   const method = (Object.keys(variants) as TrainForm['variant'][]).find((k) => adapter[k] === true)
   if (method && !variantProblem(current, props.device, method)) current.variant = method
-  if (cfg.decision_layout === 'laya' && !current.p.model_subfolder && cfg.decision_checkpoints?.length === 1)
-    current.p.model_subfolder = cfg.decision_checkpoints[0].subfolder
   if (training.max_steps || training.num_epochs) current.bySteps = Number(training.max_steps) > 0
   if (training.warmup_steps != null || training.warmup_ratio != null)
     current.warmupBySteps = training.warmup_steps != null
@@ -252,6 +253,13 @@ function objective(obj: Objective) {
         任务类型
         <select v-model="f.mode">
           <option v-for="(name, key) in modes" :key="key" :value="key">{{ name }}</option>
+        </select>
+      </label>
+      <label v-if="host === 'mlx' && f.mode === 'text' && !isRL(f.objective)" class="ft-label ft-wide">
+        文本训练后端
+        <select v-model="p.training_backend" :disabled="p.parallel_mode === 'ddp'">
+          <option value="auto">{{ p.parallel_mode === 'ddp' ? 'PyTorch · CPU 分布式' : '自动 · MLX' }}</option>
+          <option value="cpu">PyTorch · CPU（适用于 MLX 未适配的架构）</option>
         </select>
       </label>
       <div class="ft-label ft-wide">
@@ -322,12 +330,15 @@ function objective(obj: Objective) {
           应用推荐
         </button>
       </div>
+      <p v-if="device === 'mlx' && f.mode === 'text' && f.objective === 'full'" class="ft-warn ft-wide">
+        MLX 全量微调使用 FP32 保存训练参数和优化器状态。请使用未量化基座，并为梯度、优化器及激活值预留统一内存。
+      </p>
       <p v-if="longContext" class="ft-warn ft-wide">
         当前序列长度超过模型标注的上下文长度，请确认支持长上下文扩展。
       </p>
       <label class="ft-label">
         最大序列长度
-        <input v-model.number="p.max_seq_length" type="number" min="1" max="2000000" />
+        <input v-model.number="p.max_seq_length" type="number" min="2" max="2000000" />
       </label>
       <label v-if="gguf" class="ft-label">
         GGUF 量化版本或文件名
@@ -336,6 +347,18 @@ function objective(obj: Objective) {
       <label v-else-if="force16Bit(f)" class="ft-label">
         加载精度
         <input value="由训练框架以非 QLoRA 方式加载" disabled />
+      </label>
+      <label
+        v-else-if="
+          !advanced &&
+          (isRL(f.objective) ||
+            device === 'cpu' ||
+            (f.mode !== 'text' && !(f.mode === 'decision' && p.decision_head)))
+        "
+        class="ft-label"
+      >
+        加载精度
+        <input disabled value="CPU · 原始权重" />
       </label>
       <label v-else-if="f.objective !== 'full'" class="ft-label">
         加载精度
@@ -355,30 +378,35 @@ function objective(obj: Objective) {
         />
       </label>
       <template v-if="f.mode === 'decision'">
-        <label v-if="!decision || decision === 'llm'" class="ft-label">
-          决策头
+        <label class="ft-label">
+          决策任务
           <select v-model="p.decision_head">
-            <option value="">自动</option>
-            <option value="clef">Clef</option>
+            <option value="">标签分类 · Transformers</option>
+            <option value="clef" :disabled="device === 'cpu'">新增 Clef 决策头</option>
+            <option value="clef_checkpoint" :disabled="device === 'cpu'">已有本机 Clef 检查点</option>
             <option value="d1" :disabled="device !== 'mlx'">d1 · MLX</option>
           </select>
         </label>
-        <label v-if="!decision || isLaya" class="ft-label">
-          模型子目录
-          <input v-model.trim="p.model_subfolder" list="ft-decision" placeholder="仅用于 Laya" />
-          <datalist id="ft-decision">
-            <option v-for="item in info?.decision_checkpoints" :key="item.subfolder" :value="item.subfolder">
-              {{ item.name }}
-            </option>
-          </datalist>
+        <label v-if="p.decision_head === 'clef'" class="ft-label">
+          决策头宽度
+          <input
+            v-model.number="p.decision_head_width"
+            type="number"
+            min="64"
+            max="4096"
+            step="64"
+            placeholder="自动"
+          />
         </label>
-        <p class="ft-note ft-wide">
-          {{
-            selectedCheckpoint?.description ||
-            (isLaya
-              ? 'Laya 采用 16 位权重。'
-              : '可从已有 Clef、Laya 检查点开始，或在语言模型上增加决策头。请先读取推荐配置，核对模型类型。')
-          }}
+        <label class="ft-label">
+          模型子目录
+          <input v-model.trim="p.model_subfolder" placeholder="可选，填写相对路径" />
+        </label>
+        <p v-if="p.decision_head" class="ft-note ft-wide">
+          使用 Unsloth 的结构化决策接口，按每条记录中的问题和候选项训练。d1 需要兼容的 LFM3 模型。
+        </p>
+        <p v-else class="ft-note ft-wide">
+          使用序列分类模型和整数标签。选择结构化任务时，需要支持 FastDecisionModel 的 Unsloth 核心库。
         </p>
       </template>
     </div>
@@ -424,7 +452,6 @@ function objective(obj: Objective) {
           <button
             v-for="key in alignment"
             :key="key"
-            :disabled="!advanced"
             :class="{ active: f.objective === key }"
             @click="objective(key)"
           >
@@ -433,7 +460,7 @@ function objective(obj: Objective) {
         </div>
       </div>
       <p v-if="!advanced" class="ft-note">
-        当前 {{ device.toUpperCase() }} 服务不支持偏好与强化学习。连接支持这些方法的 GPU 服务后可用。
+        偏好与强化学习使用 PyTorch 和 TRL，在本机 CPU 上运行。请选用小型模型并留意内存，生成式训练可能较慢。
       </p>
     </template>
   </section>

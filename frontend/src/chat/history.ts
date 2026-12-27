@@ -1,4 +1,4 @@
-import { studioMetrics } from './metrics.ts'
+import { legacyMetrics } from './metrics.ts'
 import {
   defaults,
   newID,
@@ -145,7 +145,7 @@ function parseMessage(v: unknown, threadId: string, created: number): Message | 
   if (!content.length && !files.length) return
   const meta = row(m.metadata)
   const character = row(meta.roleplay)
-  const usage = meta.bq ? row(meta.bq) : { ...studioMetrics(meta), model: undefined }
+  const usage = meta.bq ? row(meta.bq) : { ...legacyMetrics(meta), model: undefined }
   const metadata: NonNullable<Message['metadata']> = {}
   if (text(character.speakerName) || ['opening', 'turn'].includes(text(character.kind)))
     metadata.roleplay = {
@@ -278,7 +278,7 @@ export function readHistory(raw: string, fileName: string): ImportBatch {
     })
   }
   if (Array.isArray(value.threads)) {
-    batch.format = 'Studio'
+    batch.format = 'BQTrain'
     const byThread = new Map<string, unknown[]>()
     for (const item of list(value.messages)) {
       const id = text(row(item).threadId)
@@ -324,7 +324,7 @@ export function readHistory(raw: string, fileName: string): ImportBatch {
       }
   }
   if (!batch.conversations.length)
-    throw new Error('没有找到可导入的对话。支持 Studio 备份、ChatGPT、Claude、ShareGPT 和 OpenAI 消息列表。')
+    throw new Error('没有找到可导入的对话。支持 BQTrain 备份、ChatGPT、Claude、ShareGPT 和 OpenAI 消息列表。')
   return batch
 }
 

@@ -3,29 +3,18 @@ import { EventDecoder } from './events'
 
 export interface Config {
   python: string
-  studioInference?: boolean
-  remote: string
-  port: number
   tools: boolean
-  autoStart: boolean
   shareHub: boolean
   cacheDir?: string
   llamaDir?: string
-  embedBackend?: string
 }
 export interface Engine {
-  studioStarting?: boolean
-  studioStopping?: boolean
   ownerLocked?: boolean
   modelCount?: number
   modelLoading?: boolean
-  studioLogin?: boolean
-  passwordRequired?: boolean
-  managedLogin?: boolean
-  phase: 'stopped' | 'starting' | 'running' | 'stopping' | 'error' | 'login' | 'installing'
+  phase: 'stopped' | 'starting' | 'running' | 'stopping' | 'error' | 'installing'
   error: string
   base: string
-  origin: string
   python: string
   home: string
   pid: number
@@ -46,23 +35,16 @@ interface Desktop {
   ValidateConfig(config: Config): Promise<void>
   Configure(config: Config): Promise<void>
   Start(): Promise<void>
-  StartStudio(): Promise<void>
-  StopStudio(): Promise<void>
-  Install(component: 'studio' | 'llama', config: Config): Promise<void>
+  Install(component: 'training' | 'llama', config: Config): Promise<void>
   Stop(): Promise<void>
-  Login(username: string, password: string): Promise<void>
-  ChangePassword(current: string, next: string): Promise<void>
   Logs(): Promise<string[]>
-  PickFolderGrant(): Promise<string>
   PickWorkspaceFolder(): Promise<string>
   Pick(kind: string, title: string): Promise<string>
   External(url: string): Promise<void>
-  OpenStudio(path: string): Promise<void>
   OpenHome(): Promise<void>
   SaveText(filename: string, value: string): Promise<boolean>
   Download(path: string, filename: string, body: string): Promise<boolean>
   EncryptCredential(value: string): Promise<string>
-  EncryptStudioCredential(value: string): Promise<string>
   Confirm(message: string, title: string): Promise<boolean>
 }
 declare global {
@@ -88,17 +70,7 @@ export async function refreshState() {
 }
 let stateRequest = 0
 export const connected = () => engine.value?.phase === 'running'
-export const studioConnected = () =>
-  connected() && !!(engine.value?.config.remote || (engine.value?.pid && !engine.value.studioLogin && !engine.value.studioStopping))
-export const nativeOwner = () =>
-  connected() && !engine.value?.config.remote && !engine.value?.ownerLocked &&
-  (!studioConnected() || !!engine.value?.managedLogin)
-export const workspacePages = new Set(['projects', 'media', 'library', 'data', 'recipes'])
-// Only explicit Studio pages should opt into its inference and model catalog.
-export const nativePages = new Set([
-  ...workspacePages, 'chat', 'models',
-  'monitor', 'settings', 'runtime', 'more', 'tasks', 'knowledge', 'connectors',
-])
+export const nativeOwner = () => connected() && !engine.value?.ownerLocked
 export const route = reactive({ page: 'chat', params: {} as Record<string, string>, key: 0 })
 export function navigate(page: string, params: Record<string, string> = {}) {
   Object.assign(route, { page, params, key: route.key + 1 })
@@ -137,33 +109,6 @@ export async function pick(kind: 'file' | 'dataset' | 'directory' | 'save', titl
 export async function external(url: string) {
   if (!/^https?:\/\//i.test(url)) throw new Error('仅支持打开 HTTP 或 HTTPS 链接')
   return desktop().External(url)
-}
-export const studioStarting = ref(false)
-export async function startStudio() {
-  if (studioStarting.value || engine.value?.studioStopping) return false
-  studioStarting.value = true
-  try {
-    await desktop().StartStudio()
-    await refreshState()
-    return true
-  } catch (error) {
-    alertError(error)
-    await refreshState()
-    return false
-  } finally {
-    studioStarting.value = false
-  }
-}
-export async function openStudio(path = '/') {
-  try {
-    if (!studioConnected()) {
-      if (engine.value?.studioLogin || !engine.value?.python) return navigate('runtime')
-      if (!(await confirmAction('打开工作台将启动 Python Studio，等待它的定时任务也可能开始。', '启动 Studio？')) || !(await startStudio())) return
-    }
-    await desktop().OpenStudio(path)
-  } catch (e) {
-    alertError(e)
-  }
 }
 export async function saveText(name: string, text: string) {
   if (await desktop().SaveText(name, text)) notify('文件已保存')
@@ -208,12 +153,6 @@ export async function request(
   signal?: AbortSignal
 ) {
   const h = new Headers(headers)
-  // Routing hint only for a ready, explicitly selected Studio service.
-  if (studioConnected() && !engine.value?.config.remote &&
-      !nativePages.has(route.page) &&
-      !path.startsWith('/api/scheduled-tasks')) {
-    h.set('X-BQ-Studio', '1')
-  }
   const init: RequestInit = {
     method: method ?? (body === undefined ? 'GET' : 'POST'),
     headers: h,
@@ -277,7 +216,7 @@ export async function stream(
   method?: string
 ) {
   const headers: Record<string, string> = { Accept: 'text/event-stream' }
-  if (path.startsWith('/api/inference/')) headers['X-Unsloth-Events'] = '1'
+  if (path.startsWith('/api/inference/')) headers['X-BQTrain-Events'] = '1'
   const response = await request(path, body, method, headers, signal)
   if (response.headers.get('content-type')?.includes('application/json')) {
     onEvent(await response.text(), 'message')

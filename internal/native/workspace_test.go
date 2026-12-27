@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 func workspaceRequest(t *testing.T, s *Service, method, path string, m M, want int) M {
@@ -37,7 +37,7 @@ func workspaceRequest(t *testing.T, s *Service, method, path string, m M, want i
 func workspaceCall(t *testing.T, s *Service, req *http.Request, want int) *httptest.ResponseRecorder {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	if !s.Handle(rec, req, nil, 0) || rec.Code != want {
+	if !s.Handle(rec, req) || rec.Code != want {
 		t.Fatalf("%s %s: expected %d, got %d %s", req.Method, req.URL, want, rec.Code, rec.Body.String())
 	}
 	return rec
@@ -170,7 +170,7 @@ func TestWorkspaceProjectFiles(t *testing.T) {
 
 func TestWorkspaceFolderGrants(t *testing.T) {
 	root := t.TempDir()
-	s, e := New(t.Context(), root, studio.Config{}, func(string) {})
+	s, e := New(t.Context(), root, hostenv.Config{}, func(string) {})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -182,7 +182,7 @@ func TestWorkspaceFolderGrants(t *testing.T) {
 	if _, e = s.GrantFolder(root); e == nil {
 		t.Fatal("app folder granted")
 	}
-	if _, e = s.GrantFolder(join(root, "studio")); e == nil {
+	if _, e = s.GrantFolder(join(root, "workspace")); e == nil {
 		t.Fatal("database folder granted")
 	}
 	workspaceRequest(t, s, "PUT", attach, M{"serverPath": chosen}, 400)
@@ -206,7 +206,7 @@ func TestWorkspaceFolderGrants(t *testing.T) {
 	workspaceRequest(t, s, "PATCH", project, M{"folderSkills": true, "folderSkillsFor": "elsewhere"}, 409)
 	workspaceRequest(t, s, "PATCH", project, M{"folderSkills": true, "folderSkillsFor": linked["workingFolder"]}, 200)
 	s.Close()
-	s, e = New(t.Context(), root, studio.Config{}, func(string) {})
+	s, e = New(t.Context(), root, hostenv.Config{}, func(string) {})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -253,7 +253,7 @@ func TestWorkspaceOwnerAndLegacyProjects(t *testing.T) {
 	if _, e := s.GrantFolder(s.root); e == nil {
 		t.Fatal("允许直接关联内部目录")
 	}
-	if _, e := s.GrantFolder(join(s.root, "studio")); e == nil {
+	if _, e := s.GrantFolder(join(s.root, "workspace")); e == nil {
 		t.Fatal("允许关联数据库目录")
 	}
 	if _, e := s.db.Exec("INSERT INTO chat_projects(id,name,created_at,updated_at) VALUES('old','旧项目',1,1)"); e != nil {
@@ -298,7 +298,7 @@ func TestWorkspaceOwnerAndLegacyProjects(t *testing.T) {
 	}
 }
 
-func TestWorkspaceRoutingWithStudio(t *testing.T) {
+func TestWorkspaceRouting(t *testing.T) {
 	s := testService(t)
 	workspaceRequest(t, s, "POST", testProjects, M{"id": "a", "name": "项目"}, 200)
 	workspaceRequest(t, s, "POST", testProjects, M{"id": "b", "name": "其他项目"}, 200)
@@ -311,13 +311,11 @@ func TestWorkspaceRoutingWithStudio(t *testing.T) {
 	}{
 		{"chat/projects", true}, {"chat/projects/a/files", true}, {"library", true},
 		{"rag/projects/a/documents", true}, {"rag/threads/thread/documents", true},
-		{"rag/linked-folders?scope_type=project&scope_id=a", true}, {"rag/knowledge-bases", false},
-		{"rag/threads/other/documents", false},
+		{"rag/linked-folders?scope_type=project&scope_id=a", true}, {"rag/knowledge-bases", true},
 	} {
 		req := httptest.NewRequest("GET", "/api/"+tc.path, nil)
-		req.Header.Set("X-BQ-Studio", "1")
 		rec := httptest.NewRecorder()
-		if got := s.Handle(rec, req, &studio.Client{}, 0); got != tc.local || got && rec.Code != 200 {
+		if got := s.Handle(rec, req); got != tc.local || got && rec.Code != 200 {
 			t.Fatalf("%s got native=%v %d %s", tc.path, got, rec.Code, rec.Body)
 		}
 	}

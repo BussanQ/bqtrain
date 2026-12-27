@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 const recipePrefix = "data-recipe/"
@@ -102,7 +102,7 @@ func TestRecipeStorage(t *testing.T) {
 func TestRecipeInterrupted(t *testing.T) {
 	root := t.TempDir()
 	open := func() *Service {
-		s, err := New(t.Context(), root, studio.Config{}, func(string) {})
+		s, err := New(t.Context(), root, hostenv.Config{}, func(string) {})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -153,7 +153,7 @@ func TestRecipeSeedDocuments(t *testing.T) {
 	recipeRequest(t, s, "GET", job+"/dataset?processor=../", nil, 400)
 	recipeRequest(t, s, "DELETE", "seed/unstructured-file/"+block+"/"+str(added, "file_id"), nil, 200)
 	recipeRequest(t, s, "POST", "seed/inspect-upload", src, 400)
-	if _, _, e := s.documentSeeds(t.Context(), M{"path": join(s.root, "studio", "studio.db")}, 10); e == nil {
+	if _, _, e := s.documentSeeds(t.Context(), M{"path": join(s.root, "workspace", "bqtrain.db")}, 10); e == nil {
 		t.Fatal("non-document read")
 	}
 	legacy := recipeRequest(t, s, "POST", "seed/inspect-upload", M{"filename": "old.csv", "content_base64": base64.StdEncoding.EncodeToString([]byte("input,output\nq,a\n"))}, 200)
@@ -261,7 +261,7 @@ func TestRecipeResident(t *testing.T) {
 func TestRecipeRecoverStaging(t *testing.T) {
 	root := t.TempDir()
 	open := func() *Service {
-		s, err := New(t.Context(), root, studio.Config{}, func(string) {})
+		s, err := New(t.Context(), root, hostenv.Config{}, func(string) {})
 		if err != nil {
 			t.Fatal(err)
 		}

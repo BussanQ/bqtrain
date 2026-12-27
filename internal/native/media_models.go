@@ -96,6 +96,16 @@ func (s *Service) mediaAdapters(control bool) M {
 		key = "controlnets"
 	}
 	items := []M{}
+	if !control {
+		data, _ := rows(s.db, "SELECT record AS run_json FROM bq_train_runs WHERE media=1 ORDER BY started DESC")
+		for _, v := range data {
+			run := obj(v["run"])
+			path := str(run, "lora_path")
+			if info, e := os.Stat(path); e == nil && info.Mode().IsRegular() {
+				items = append(items, M{"id": path, "source": "local", "display_name": filepath.Base(filepath.Dir(path)), "format": "safetensors", "families": []string{str(run, "family")}, "size_bytes": info.Size(), "weight_default": 1})
+			}
+		}
+	}
 	for _, w := range s.inventory() {
 		for _, f := range w.parts {
 			base := strings.ToLower(w.repo + "/" + filepath.Base(w.path) + "/" + filepath.Base(f))
@@ -168,6 +178,10 @@ func (s *Service) mediaSTTStatus() M {
 	gguf := M{"available": mediaBinary("whisper-cli") != "", "models": whisperNames, "downloaded_models": downloaded, "default_model": "base"}
 	if model := s.selectedMedia("stt"); model.id != "" {
 		gguf["loaded_model"] = model.id
+		gguf["device"] = "auto"
+		if slices.Contains(model.args, "-ng") {
+			gguf["device"] = "cpu"
+		}
 	}
 	return M{"gguf": gguf, "native": true}
 }
@@ -539,8 +553,16 @@ func (s *Service) loadMedia(r *http.Request, kind string, m M) (M, error) {
 		default:
 			err = checkMediaWeight(model.path, true)
 		}
-		if str(m, "device") == "cpu" {
+		device := str(m, "device")
+		if device == "" || device == "default" {
+			device, _ = s.get("bq_stt_device", "auto").(string)
+		}
+		switch device {
+		case "cpu":
 			model.args = []string{"-ng"}
+		case "auto":
+		default:
+			err = errors.New("不支持的转写设备")
 		}
 	default:
 		err = s.prepareVisual(r.WithContext(ctx), kind, m, load, &model)

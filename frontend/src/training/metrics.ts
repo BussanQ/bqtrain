@@ -30,6 +30,7 @@ export interface Series {
   final_num_tokens?: number
 }
 export interface Peaks {
+  backend?: string
   gpu_peak_allocated_bytes?: number
   gpu_peak_reserved_bytes?: number
   host_peak_rss_bytes?: number
@@ -41,7 +42,17 @@ export interface Sample {
   prompt: string
   seed?: number
 }
+export interface Drafter {
+  strategy: string
+  status: string
+  path?: string
+  step?: number
+  total_steps?: number
+  loss?: number
+  samples?: number
+}
 export interface Progress {
+  backend?: string
   step: number
   total_steps: number
   loss?: number
@@ -56,10 +67,12 @@ export interface Progress {
   rl_metrics?: Json
   memory_peaks?: Peaks
   job_id?: string
-  drafter?: Json
+  drafter?: Drafter
   model_download_repo_id?: string
 }
 export interface Live {
+  stopping?: boolean
+  save_requested?: boolean
   job_id: string
   start_request_id?: string
   start_request_state?: string
@@ -74,6 +87,8 @@ export interface Live {
   memory_peaks?: Peaks
 }
 export interface MediaLive extends Progress {
+  stopping?: boolean
+  save_requested?: boolean
   job_id: string
   active: boolean
   status: string
@@ -99,6 +114,8 @@ export interface MediaLive extends Progress {
   resume_blocked_reason?: string
 }
 export interface Run extends Peaks {
+  drafter?: Drafter
+  legacy?: boolean
   id: string
   status: string
   model_name: string
@@ -118,6 +135,8 @@ export interface Run extends Peaks {
   resume_blocked_reason?: string
   resumed_later?: boolean
   artifacts_available: boolean
+  can_delete_artifacts?: boolean
+  artifact_path?: string
   preview_ref?: string
   preview_sig?: string
   diffusion?: boolean
@@ -142,6 +161,9 @@ export interface MediaRun extends Peaks {
   base_model?: string
   adapter?: string
   saved: boolean
+  display_name?: string
+  can_delete_artifacts?: boolean
+  artifact_path?: string
   catalog_path?: string
   step: number
   total_steps: number
@@ -241,10 +263,13 @@ export function mediaDetail(d: MediaRun): RunDetail {
   return {
     run: {
       id: d.job_id,
+      backend: d.backend,
       diffusion: true,
       status: d.status,
       model_name: d.base_model || d.family || '图像与视频',
-      display_name: d.adapter,
+      display_name: d.display_name || d.adapter,
+      can_delete_artifacts: d.can_delete_artifacts,
+      artifact_path: d.artifact_path,
       dataset_name: String(d.config?.data_dir || d.family || ''),
       started_at: d.started_at || '',
       ended_at: d.ended_at,

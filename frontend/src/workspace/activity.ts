@@ -1,4 +1,4 @@
-/** The Studio cursor is inclusive. New completions can share a millisecond
+/** The activity cursor is inclusive. New completions can share a millisecond
  * with the final item on the previous page. Track those IDs across requests. */
 export type TaskResult = {
   id: string

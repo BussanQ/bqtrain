@@ -261,7 +261,7 @@ func TestRecipeSavedConnection(t *testing.T) {
 	base := srv.URL + "/v1"
 	saved, err := s.providers(httptest.NewRequest("POST", "/", nil), "", M{
 		"provider_type": "custom", "display_name": "fixture", "base_url": base, "models": []any{"test"}, "extra_headers": M{"X-Fixture": "saved-only"},
-	}, nil)
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

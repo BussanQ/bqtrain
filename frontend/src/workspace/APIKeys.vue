@@ -1,13 +1,12 @@
 <script setup lang="ts">
-import { computed, onDeactivated, ref } from 'vue'
+import { onDeactivated, ref } from 'vue'
 import { Copy, Eye, EyeOff, KeyRound, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
-import { api, copy, confirmAction, engine, navigate, notify } from '../api'
+import { api, copy, confirmAction, navigate, notify } from '../api'
 import { date, useAction, useLoad } from './common'
 import Sheet from './Sheet.vue'
 import Blank from './Blank.vue'
-const root = '/api/auth/api-keys',
-  modelPath = '/api/settings/connection-models'
-type Scope = 'inference' | 'inference_switch' | 'full'
+const root = '/api/auth/api-keys'
+type Scope = 'inference'
 type Key = {
   id: number
   name: string
@@ -17,17 +16,18 @@ type Key = {
   created_at: string
   is_active: boolean
   access: Scope
-  purpose?: string
+  models: string[]
+  member_id?: string
+  member_name?: string
 }
-type ModelInfo = { connection: string; model: string }
-const items = ref<Key[]>([]),
-  models = ref<Record<string, ModelInfo>>({}),
-  grants = ref<{ id: number; models: string[] }[]>([])
-const accessLabels: Record<Scope, string> = {
-  inference: '仅推理',
-  inference_switch: '推理和切换模型',
-  full: '完整 API 权限',
-}
+const items = ref<Key[]>([])
+const members = ref<{ id: string; name: string; active: boolean; models: string[] }[]>([])
+const memberID = ref('')
+const endpoint = ref('')
+const loadedModels = ref<string[]>([])
+const grantModels = ref<string[]>([])
+const limited = ref(false)
+const accessLabels = { inference: '仅本机推理' }
 const modal = ref(''),
   selected = ref<Key>(),
   secret = ref(''),
@@ -37,13 +37,12 @@ const modal = ref(''),
   scope = ref<Scope>('inference')
 const { busy, perform } = useAction()
 const { reload, error, loading } = useLoad(async () => {
-  const [r, a] = await Promise.all([api(root), api(modelPath).catch(() => null)])
-  items.value = r.api_keys
-  grants.value = a?.keys || []
-  models.value = a?.models || {}
+  const data = await api(root)
+  items.value = data.api_keys
+  members.value = data.accounts
+  endpoint.value = data.endpoint
+  loadedModels.value = data.models
 })
-const authorized = computed(() => grants.value.find((g) => g.id === selected.value?.id))
-const endpoint = computed(() => (engine.value?.origin || '') + '/v1')
 function close() {
   modal.value = secret.value = ''
   visible.value = false
@@ -51,7 +50,10 @@ function close() {
 onDeactivated(close)
 function edit(k?: Key) {
   selected.value = k
+  memberID.value = k?.member_id || ''
   title.value = k?.name || ''
+  grantModels.value = [...(k?.models || [])]
+  limited.value = grantModels.value.length > 0
   days.value = 30
   scope.value = k?.access || 'inference'
   modal.value = 'edit'
@@ -59,19 +61,18 @@ function edit(k?: Key) {
 function save() {
   perform(async () => {
     const k = selected.value
-    const body = { name: title.value.trim(), access: scope.value }
-    if (
-      scope.value === 'full' &&
-      k?.access !== 'full' &&
-      !(await confirmAction('完整权限可访问管理和写入接口。仅授予可信的客户端，确定继续？'))
-    )
-      return
+    if (limited.value && !grantModels.value.length) throw new Error('请勾选此密钥可用的模型')
+    const body = { name: title.value.trim(), access: scope.value, models: limited.value ? grantModels.value : [] }
     if (k) {
       await api(root + '/' + k.id, body, 'PATCH')
       notify('密钥已更新')
       close()
     } else {
-      const created = await api(root, { ...body, expires_in_days: days.value ? Number(days.value) : null })
+      const created = await api(root, {
+        ...body,
+        member_id: memberID.value,
+        expires_in_days: days.value ? Number(days.value) : null,
+      })
       secret.value = created.key
       modal.value = 'secret'
     }
@@ -86,25 +87,6 @@ function revoke(k: Key) {
     notify('已撤销密钥')
   })
 }
-function consent(model: string) {
-  perform(async () => {
-    if (!selected.value) return
-    const enabled = !authorized.value?.models.includes(model)
-    if (
-      enabled &&
-      !(await confirmAction(
-        '允许此密钥使用 ' +
-          models.value[model].connection +
-          ' 的 ' +
-          models.value[model].model +
-          '？调用可能产生费用。'
-      ))
-    )
-      return
-    await api(modelPath, { key_id: selected.value.id, model, enabled }, 'PATCH')
-    await reload()
-  })
-}
 </script>
 <template>
   <div class="stack">
@@ -116,16 +98,18 @@ function consent(model: string) {
       <div>
         <p class="hint">Base URL</p>
         <div class="between subtle">
-          <span class="mono">{{ endpoint }}</span>
-          <button class="icon" title="复制地址" @click="copy(endpoint)"><Copy :size="15" /></button>
+          <span class="mono">{{ endpoint || '本机 API 未开启' }}</span>
+          <button class="icon" title="复制地址" :disabled="!endpoint" @click="copy(endpoint)">
+            <Copy :size="15" />
+          </button>
         </div>
       </div>
-      <p v-if="!engine?.config.remote && !engine?.config.port" class="hint">
-        当前使用动态端口，重启服务后地址可能改变。固定端口可在
-        <button class="flat-btn" @click="navigate('runtime')">运行环境</button>
-        中设置。
+      <p class="hint">
+        密钥仅允许使用已加载的模型。可在
+        <button class="flat-btn" @click="navigate('settings', { tab: 'inference' })">推理与资源</button>
+        开启或关闭回环 API，设置监听端口。关闭接口后，已创建的长期密钥仍保留，可在此撤销。
       </p>
-      <details>
+      <details v-if="endpoint">
         <summary>请求示例</summary>
         <pre class="code">
 curl "{{ endpoint }}/models" \
@@ -133,7 +117,7 @@ curl "{{ endpoint }}/models" \
         <p class="hint">先取得模型 ID，再使用 /chat/completions 发送消息。将密钥保存在客户端环境变量中。</p>
       </details>
       <div class="end">
-        <button class="secondary" @click="navigate('settings', { tab: 'inference' })">自动切换与模型别名</button>
+        <button class="secondary" @click="navigate('settings', { tab: 'inference' })">推理与资源</button>
       </div>
     </div>
     <div class="between">
@@ -155,27 +139,17 @@ curl "{{ endpoint }}/models" \
           <div class="row">
             <b class="truncate">{{ k.name }}</b>
             <span class="badge">{{ accessLabels[k.access] }}</span>
+            <span class="badge" v-if="k.member_name">{{ k.member_name }}</span>
             <span class="badge danger" v-if="!k.is_active">已失效</span>
           </div>
           <div class="mono hint">{{ k.key_prefix }}…</div>
           <p class="hint">
+            {{ k.models.length ? k.models.join('、') : k.member_id ? '沿用成员权限' : '所有已加载模型' }} ·
             上次使用 {{ date(k.last_used_at) }} ·
             {{ k.expires_at ? '到期 ' + new Date(k.expires_at).toLocaleDateString() : '长期有效' }}
           </p>
         </div>
         <div class="row">
-          <button
-            class="secondary"
-            v-if="grants.some((g) => g.id === k.id) && Object.keys(models).length"
-            @click="
-              () => {
-                selected = k
-                modal = 'models'
-              }
-            "
-          >
-            授权模型
-          </button>
           <button class="icon" v-if="k.is_active" @click="edit(k)" title="编辑密钥"><Pencil :size="15" /></button>
           <button class="icon danger" :disabled="busy" @click="revoke(k)" title="撤销密钥">
             <Trash2 :size="15" />
@@ -196,6 +170,16 @@ curl "{{ endpoint }}/models" \
           密钥名称
           <input required autofocus maxlength="128" v-model.trim="title" placeholder="例如 本机编辑器" />
         </label>
+        <label v-if="members.length">
+          所属成员
+          <select v-model="memberID" :disabled="!!selected">
+            <option value="">独立密钥</option>
+            <option v-for="member in members" :key="member.id" :value="member.id" :disabled="!member.active">
+              {{ member.name }}{{ member.active ? '' : ' · 已停用' }}
+            </option>
+          </select>
+        </label>
+        <p v-if="memberID" class="hint">仅对该成员已获授权的模型有效。要更换所属成员，请撤销并重新创建密钥。</p>
         <label>
           访问权限
           <select v-model="scope">
@@ -204,9 +188,22 @@ curl "{{ endpoint }}/models" \
         </label>
         <label v-if="!selected">
           有效天数
-          <input type="number" min="1" max="36500" v-model.number="days" placeholder="留空表示永不过期" />
+          <input type="number" min="1" max="3650" v-model.number="days" placeholder="留空表示永不过期" />
         </label>
-        <p class="hint">仅推理权限适用于对话、文本补全、嵌入与列出模型。</p>
+        <label class="row">
+          <input type="checkbox" v-model="limited" />
+          只允许访问指定模型
+        </label>
+        <div v-if="limited" class="stack">
+          <p v-if="!loadedModels.length" class="hint">请先在模型库加载所需模型，再刷新本页。</p>
+          <label class="row" v-for="model in new Set([...loadedModels, ...grantModels])" :key="model">
+            <input type="checkbox" v-model="grantModels" :value="model" />
+            <span class="mono truncate">{{ model }}</span>
+          </label>
+        </div>
+        <p class="hint">
+          支持列出已加载模型、对话补全和嵌入计算。未限定模型的独立密钥可访问当前以及以后加载的所有本机模型。
+        </p>
       </form>
       <template #footer>
         <button class="secondary" @click="close">取消</button>
@@ -228,25 +225,6 @@ curl "{{ endpoint }}/models" \
         </div>
       </div>
       <template #footer><button class="primary" @click="close">完成</button></template>
-    </Sheet>
-    <Sheet v-if="modal === 'models'" title="授权使用已连接模型" :busy="busy" @close="close">
-      <div class="list">
-        <div class="between" v-for="(x, key) in models">
-          <div class="col fill">
-            <b>{{ x.connection }} · {{ x.model }}</b>
-            <span class="mono hint">{{ key }}</span>
-          </div>
-          <label class="check">
-            <input
-              type="checkbox"
-              :checked="authorized?.models.includes(String(key))"
-              :disabled="busy"
-              @click.prevent="consent(String(key))"
-            />
-            允许调用
-          </label>
-        </div>
-      </div>
     </Sheet>
   </div>
 </template>

@@ -13,7 +13,7 @@ import (
 
 type taskScheduler struct {
 	service     *Service
-	access      func() (bool, string)
+	access      func() bool
 	wake        chan struct{}
 	busy        atomic.Bool
 	init        sync.Mutex
@@ -21,7 +21,7 @@ type taskScheduler struct {
 	worker      string
 }
 
-func (s *Service) StartScheduler(access func() (bool, string)) {
+func (s *Service) StartScheduler(access func() bool) {
 	q := &taskScheduler{service: s, access: access, wake: make(chan struct{}, 1), worker: "bq-go-" + randomID()}
 	s.scheduler = q
 	s.wg.Go(q.loop)
@@ -44,39 +44,6 @@ func (q *taskScheduler) signal() {
 	}
 }
 
-// StudioExited runs after the managed process has exited and its reservation
-// has been withdrawn from access(). A reassigned or settled run is left alone.
-func (s *Service) StudioExited(reservation string) error {
-	q := s.scheduler
-	if q == nil || reservation == "" {
-		return nil
-	}
-	defer q.signal()
-	q.init.Lock()
-	initialized := q.initialized
-	q.init.Unlock()
-	if !initialized {
-		// No claims yet. In particular, don't open a locked owner's tables.
-		return nil
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	_, err = tx.Exec(`UPDATE scheduled_task_runs
- SET status='failed',finished_at=?,error_code='interrupted',error='Studio 已退出，请检查结果后手动重试'
- WHERE status='running' AND (worker_id=? OR (id,worker_id) IN
- (SELECT run_id,worker_id FROM bq_studio_handoffs WHERE reservation=?))`, now(), reservation, reservation)
-	if err != nil {
-		return err
-	}
-	if _, err = tx.Exec("DELETE FROM bq_studio_handoffs WHERE reservation=?", reservation); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
 func (q *taskScheduler) loop() {
 	s := q.service
 	tick := time.NewTicker(time.Second)
@@ -88,7 +55,7 @@ func (q *taskScheduler) loop() {
 		case <-tick.C:
 		case <-q.wake:
 		}
-		owner, studio := q.access()
+		owner := q.access()
 		if !owner || s.ctx.Err() != nil {
 			continue
 		}
@@ -96,7 +63,7 @@ func (q *taskScheduler) loop() {
 			s.log("无法初始化任务表：" + e.Error())
 			continue
 		}
-		task, run, e := q.claim(now(), studio)
+		task, run, e := q.claim(now())
 		if e != nil {
 			s.log("任务调度失败：" + e.Error())
 			continue
@@ -127,23 +94,23 @@ func (s *Service) taskBlocked(t M) bool {
 }
 
 // Use the same decision for dispatch, saved tasks and unsaved drafts.
-func (s *Service) taskStudioReason(db reader, t M) string {
+func (s *Service) taskUnavailableReason(db reader, t M) string {
 	if usesAgent(t) {
 		return ""
 	}
 	switch {
 	case t["access"] == "full":
-		return "完全访问需由 Studio 验证权限。"
+		return "本机任务仅允许沙盒访问。"
 	case taskUsesTools(t):
-		return "所选工具、技能或连接器需要 Studio 执行。"
-	case t["studioContext"] == true:
-		return "学习记忆或项目目录上下文需要 Studio 处理。"
+		return "请在本机工具中选择并授权工具或连接器。"
+	case t["legacyContext"] == true:
+		return "本机任务不支持此旧版项目上下文。"
 	case strings.HasPrefix(str(t, "model"), "external::"):
 		id, _ := externalTarget(str(t, "model"))
 		if p, e := providerByID(db, id); e == nil && p["native"] == true {
 			return ""
 		}
-		return "此提供商需要 Studio，或连接已移除。"
+		return "此提供商不可用，或连接已移除。"
 	}
 	id, q := taskModel(t)
 	s.mu.Lock()
@@ -152,12 +119,7 @@ func (s *Service) taskStudioReason(db reader, t M) string {
 	if loaded {
 		return ""
 	}
-	// Explicit GGUF targets always work with the native backend, even if
-	// compatibility mode was previously selected for a different model.
 	if id == "" {
-		if s.cfg.StudioInference {
-			return "当前推理配置需要 Studio 提供模型。"
-		}
 		return ""
 	}
 	// The scheduler can hold a DB transaction here. Resolve local paths
@@ -183,12 +145,12 @@ func (s *Service) taskStudioReason(db reader, t M) string {
 			info, _ = v.metadata()
 		}
 		switch chooseEngine(v, info, prefs, str(setting, "value")).Engine {
-		case "mlx-lm", "splash", "llama.cpp":
+		case "mlx-lm", "transformers", "splash", "llama.cpp":
 			return ""
 		}
 	}
 	if !gguf(id) && q == "" && !strings.Contains(strings.ToLower(id), "gguf") {
-		return "所选模型需要 Studio 推理。"
+		return "请先加载所选模型或指定可用的本机权重。"
 	}
 	return ""
 }
@@ -196,7 +158,7 @@ func (s *Service) taskStudioReason(db reader, t M) string {
 // BEGIN IMMEDIATE serializes manual and timed claims across all desktop
 // processes. Advancing next_run_at and claiming the occurrence are atomic.
 // Stale work is reported as interrupted, never replayed as a second side effect.
-func (q *taskScheduler) claim(ts int64, studioWorker string) (M, M, error) {
+func (q *taskScheduler) claim(ts int64) (M, M, error) {
 	// Do not acquire the SQLite writer lock for an idle poll.
 	var pending bool
 	if e := q.service.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM scheduled_tasks WHERE enabled=1 AND next_run_at<=?)
@@ -223,12 +185,7 @@ func (q *taskScheduler) claim(ts int64, studioWorker string) (M, M, error) {
 		return nil, nil, e
 	}
 	for _, t := range candidates {
-		delegate := q.service.taskStudioReason(tx, t) != ""
-		if !usesAgent(t) && studioWorker != "" && str(t, "model") == "" {
-			count, _ := q.service.ModelState()
-			delegate = delegate || count == 0
-		}
-		if q.service.taskBlocked(t) || delegate && studioWorker == "" {
+		if q.service.taskBlocked(t) || q.service.taskUnavailableReason(tx, t) != "" {
 			continue
 		}
 		id := str(t, "id")
@@ -236,17 +193,8 @@ func (q *taskScheduler) claim(ts int64, studioWorker string) (M, M, error) {
 		var load bool
 		e = tx.QueryRow("SELECT id,allow_model_load FROM scheduled_task_runs WHERE task_id=? AND status='queued' ORDER BY created_at,rowid LIMIT 1", id).Scan(&rid, &load)
 		worker := q.worker
-		if delegate {
-			// The loop's snapshot may predate shutdown. Recheck inside the
-			// write transaction so an exit either sees this claim or fences it.
-			if owner, current := q.access(); !owner || current != studioWorker {
-				return nil, nil, nil
-			}
-			worker = studioWorker
-		} else if q.access != nil {
-			if owner, _ := q.access(); !owner {
-				return nil, nil, nil
-			}
+		if q.access != nil && !q.access() {
+			return nil, nil, nil
 		}
 		switch e {
 		case nil:
@@ -277,20 +225,8 @@ func (q *taskScheduler) claim(ts int64, studioWorker string) (M, M, error) {
 		if e != nil {
 			return nil, nil, e
 		}
-		if delegate {
-			// Publish only after advancing the schedule, under the same
-			// writer lock. No subsequent save may reuse this reservation.
-			if _, e = tx.Exec(`INSERT INTO bq_studio_pending
- (run_id,task_id,reservation,task_updated_at,allow_model_load) VALUES(?,?,?,?,?)`,
-				rid, id, worker, t["updatedAt"], load); e != nil {
-				return nil, nil, e
-			}
-		}
 		if e = tx.Commit(); e != nil {
 			return nil, nil, e
-		}
-		if delegate {
-			return nil, nil, nil
 		}
 		return t, M{"id": rid, "load": load, "startedAt": ts}, nil
 	}
@@ -313,7 +249,7 @@ func (q *taskScheduler) execute(task, run M) {
 				return
 			case <-timer.C:
 			}
-			owner, _ := q.access()
+			owner := q.access()
 			res, e := s.db.Exec("UPDATE scheduled_task_runs SET heartbeat_at=? WHERE id=? AND worker_id=? AND status='running'", now(), id, q.worker)
 			if !owner || e != nil {
 				cancel()

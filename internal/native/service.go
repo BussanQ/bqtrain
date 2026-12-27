@@ -1,5 +1,4 @@
 // Package native serves the local owner workspace behind the desktop gateway.
-// Remote sessions never construct a Service.
 package native
 
 import (
@@ -17,7 +16,7 @@ import (
 	"sync"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -60,10 +59,16 @@ func respond(w http.ResponseWriter, status int, v any) {
 
 func fail(w http.ResponseWriter, status int, err error) { respond(w, status, M{"detail": err.Error()}) }
 
-var pass = errors.New("Studio route")
+var pass = errors.New("unknown route")
 var sent = errors.New("stream handled")
 
 type Service struct {
+	publishedTools               map[string]bool
+	embedding                    embeddingState
+	research                     researchState
+	requests                     requestMonitor
+	dataDir                      string
+	training                     trainingState
 	workspace                    workspaceState
 	media                        mediaState
 	datasets                     datasetState
@@ -81,7 +86,7 @@ type Service struct {
 	ctx                          context.Context
 	cancel                       context.CancelFunc
 	root                         string
-	cfg                          studio.Config
+	cfg                          hostenv.Config
 	db                           *sql.DB
 	log                          func(string)
 	mu                           sync.Mutex
@@ -89,10 +94,9 @@ type Service struct {
 	closing                      bool
 	settingsMu, scanMu, engineMu sync.Mutex
 	historyMu                    sync.Mutex
-	latest                       studio.Release
+	latest                       hostenv.Release
 	releaseCheck                 *releaseCheck
-	fetchLatest                  func(context.Context) (studio.Release, error)
-	ToolClient                   func(context.Context) (*studio.Client, error)
+	fetchLatest                  func(context.Context) (hostenv.Release, error)
 	version, versionDir          string
 	update                       M
 	models                       []*server
@@ -124,8 +128,25 @@ func openDB(path string) (*sql.DB, error) {
 	return db, e
 }
 
-func New(parent context.Context, root string, cfg studio.Config, log func(string)) (*Service, error) {
-	db, e := openDB(filepath.Join(root, "studio", "studio.db"))
+func New(parent context.Context, root string, cfg hostenv.Config, log func(string)) (*Service, error) {
+	// Keep existing file identities, paths and credentials intact on upgrade.
+	dir, name := "workspace", "bqtrain.db"
+	if _, err := os.Lstat(filepath.Join(root, dir, name)); os.IsNotExist(err) {
+		if info, oldErr := os.Lstat(filepath.Join(root, "studio", "studio.db")); oldErr == nil {
+			if !info.Mode().IsRegular() {
+				return nil, errors.New("旧工作区数据库必须为普通文件")
+			}
+			dir, name = "studio", "studio.db"
+		} else if !os.IsNotExist(oldErr) {
+			return nil, oldErr
+		}
+	}
+	for _, path := range []string{filepath.Join(root, dir), filepath.Join(root, dir, name)} {
+		if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+			return nil, errors.New("工作区和数据库不能是符号链接")
+		}
+	}
+	db, e := openDB(filepath.Join(root, dir, name))
 	if e != nil {
 		return nil, e
 	}
@@ -156,7 +177,7 @@ func New(parent context.Context, root string, cfg studio.Config, log func(string
 	}
 	s := &Service{
 		transfers: make(chan struct{}, transferWorkers),
-		root:      root, fetchLatest: studio.Latest,
+		root:      root, dataDir: dir, fetchLatest: hostenv.Latest,
 		cfg:        cfg,
 		ctx:        ctx,
 		cancel:     cancel,
@@ -178,7 +199,7 @@ func New(parent context.Context, root string, cfg studio.Config, log func(string
 	for i := range s.fileLocks {
 		s.fileLocks[i] = make(chan struct{}, 1)
 	}
-	for _, init := range []func() error{s.initWorkspace, s.initDatasets, s.initRecipes, s.initMedia} {
+	for _, init := range []func() error{s.initDesktop, s.initEmbedding, s.initResearch, s.initTraining, s.importLegacy, s.initWorkspace, s.initDatasets, s.initRecipes, s.initMedia} {
 		if err := init(); err != nil {
 			s.Close()
 			return nil, err
@@ -195,7 +216,16 @@ func (s *Service) ModelState() (int, bool) {
 }
 
 func (s *Service) Busy() bool {
-	if s.mediaBusy() || s.datasetsBusy() || s.recipesBusy() {
+	s.research.Lock()
+	running := len(s.research.running) > 0
+	s.research.Unlock()
+	s.embedding.Lock()
+	indexing := s.embedding.cancel != nil
+	s.embedding.Unlock()
+	if running || indexing || len(s.embedding.gate) > 0 {
+		return true
+	}
+	if s.trainingBusy() || s.mediaBusy() || s.datasetsBusy() || s.recipesBusy() {
 		return true
 	}
 	if s.scheduler != nil && s.scheduler.busy.Load() {
@@ -232,7 +262,7 @@ func (s *Service) Close() {
 	s.db.Close()
 }
 
-func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Client, pid int) bool {
+func (s *Service) Handle(w http.ResponseWriter, r *http.Request) bool {
 	s.mu.Lock()
 	if s.closing {
 		s.mu.Unlock()
@@ -243,8 +273,6 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 	s.mu.Unlock()
 	defer s.wg.Done()
 	p := strings.TrimPrefix(r.URL.Path, "/api/")
-	// The shared MCP and RAG routes belong to Studio while connected. The
-	// native scheduler always requires the owner's own resource IDs.
 	if p == "scheduled-tasks/native-resources" {
 		if r.Method != "GET" || !s.owner() {
 			fail(w, 403, noAccess)
@@ -268,15 +296,15 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 		return true
 	}
 	if p == "scheduled-tasks" || strings.HasPrefix(p, "scheduled-tasks/") {
-		return s.tasksHTTP(w, r, strings.TrimPrefix(p, "scheduled-tasks"), c)
+		return s.tasksHTTP(w, r, strings.TrimPrefix(p, "scheduled-tasks"))
 	}
 	m := M{}
-	workspace := nativeWorkspacePath(p)
+	workspace := nativeWorkspacePath(p) || trainingPath(p) || desktopPath(p)
 	if workspace && !s.owner() {
 		fail(w, http.StatusForbidden, noAccess)
 		return true
 	}
-	// Preserve the original body when a shared endpoint belongs to Studio.
+	// Uploads are streamed by their handlers.
 	if r.Body != nil && r.Body != http.NoBody && r.Method != "GET" && (workspace || sharedJSONRoute(p)) && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 		b, e := io.ReadAll(io.LimitReader(r.Body, (128<<20)+1))
 		if e != nil || len(b) > 128<<20 {
@@ -292,7 +320,7 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request, c *studio.Clien
 			return false
 		}
 	}
-	v, e := s.route(w, r, p, m, c, pid)
+	v, e := s.route(w, r, p, m)
 	switch e {
 	case pass:
 		if workspace {
@@ -327,8 +355,12 @@ func nativeWorkspacePath(p string) bool {
 	return projectLibraryRoute(p) || mediaRoute(p) || strings.HasPrefix(p, "hub/datasets/") || strings.HasPrefix(p, "data-recipe/")
 }
 
-func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c *studio.Client, pid int) (any, error) {
+func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M) (any, error) {
 	switch {
+	case trainingPath(p):
+		return s.trainingHTTP(w, r, p, m)
+	case desktopPath(p):
+		return s.desktopHTTP(w, r, p, m)
 	case projectLibraryRoute(p):
 		return s.workspaceHTTP(w, r, p, m)
 	case mediaRoute(p):
@@ -344,13 +376,10 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c
 	case "settings/native-runtime":
 		return s.runtimeSettings(r, m)
 	case "system", "system/live", "system/hardware":
-		if c != nil && r.Header.Get("X-BQ-Studio") == "1" && p == "system/hardware" {
-			return nil, pass
-		}
-		return s.system(p, pid)
+		return s.system(p, s.TrainingPID())
 	case "health":
-		if r.URL.Query().Get("detect_hardware") == "true" || r.Header.Get("X-BQ-Studio") == "1" {
-			return nil, pass
+		if r.URL.Query().Get("detect_hardware") == "true" {
+			return s.trainingHealth(), nil
 		}
 		source := s.source()
 		if source == "modelscope" {
@@ -359,9 +388,6 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c
 		return M{"status": "ok", "hub_source": source, "hub_proxy": "/api/hub/proxy/native", "native": true, "mirror": s.endpoint() != "https://huggingface.co"}, nil
 	}
 	if strings.HasPrefix(p, "rag/") || strings.HasPrefix(p, "mcp/servers/") || p == "settings/web-search" {
-		if (c != nil || r.Header.Get("X-BQ-Studio") != "") && !s.workspaceKnowledgeRoute(r, p, m) {
-			return nil, pass
-		}
 		if !s.owner() {
 			return nil, errors.New("仅桌面属主可用")
 		}
@@ -370,49 +396,19 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M, c
 		}
 		return s.connectors(r, p, m)
 	}
-	if strings.HasPrefix(p, "characters/chats/") && r.Method == "GET" && c == nil {
-		var exists bool
-		s.db.QueryRow("SELECT EXISTS(SELECT 1 FROM chat_scene WHERE thread_id=?)", strings.TrimPrefix(p, "characters/chats/")).Scan(&exists)
-		if !exists {
-			return nil, nil
-		}
-		r.Header.Set("X-BQ-Studio", "1")
-	}
 	switch {
 	case strings.HasPrefix(p, "llama/"):
 		return s.engine(r, p, m)
 	case strings.HasPrefix(p, "settings/"):
-		return s.settings(r, p, m, c)
+		return s.settings(r, p, m)
 	case strings.HasPrefix(p, "providers/"):
-		return s.providers(r, strings.TrimPrefix(p, "providers/"), m, c)
+		return s.providers(r, strings.TrimPrefix(p, "providers/"), m)
 	case strings.HasPrefix(p, "chat/"):
 		return s.history(r, p, m)
 	case strings.HasPrefix(p, "hub/"), strings.HasPrefix(p, "models/"):
-		return s.hub(w, r, p, m, c)
+		return s.hub(w, r, p, m)
 	case strings.HasPrefix(p, "inference/"), strings.HasPrefix(p, "/v1/"), strings.HasPrefix(p, "picker/"):
-		return s.inference(w, r, p, m, c)
+		return s.inference(w, r, p, m)
 	}
 	return nil, pass
-}
-
-func merged(c *studio.Client, r *http.Request, field string, rows []M) []M {
-	if c == nil {
-		return rows
-	}
-	var more map[string]json.RawMessage
-	if e := c.Get(r.Context(), r.URL.RequestURI(), &more); e == nil {
-		local := map[string]bool{}
-		for _, row := range rows {
-			local[str(row, "id")] = true
-		}
-		var data []M
-		if json.Unmarshal(more[field], &data) == nil {
-			for _, v := range data {
-				if v["model_format"] != "gguf" && v["is_gguf"] != true && !local[str(v, "id")] && !local[str(v, "path")] {
-					rows = append(rows, v)
-				}
-			}
-		}
-	}
-	return rows
 }

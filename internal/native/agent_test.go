@@ -17,7 +17,7 @@ import (
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 func agentAPI(t *testing.T, s *Service, method, path string, m M, want int) M {
@@ -28,7 +28,7 @@ func agentAPI(t *testing.T, s *Service, method, path string, m M, want int) M {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
-	if !s.Handle(w, req, nil, 0) || w.Code != want {
+	if !s.Handle(w, req) || w.Code != want {
 		t.Fatalf("%s %s %d %s", method, path, w.Code, w.Body)
 	}
 	var out M
@@ -50,7 +50,7 @@ func agentUpload(t *testing.T, s *Service, scope, filename, text string, want in
 	r := httptest.NewRequest("POST", "/api/rag/"+scope+"/documents", &b)
 	r.Header.Set("Content-Type", form.FormDataContentType())
 	w := httptest.NewRecorder()
-	if !s.Handle(w, r, nil, 0) || w.Code != want {
+	if !s.Handle(w, r) || w.Code != want {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	var out M
@@ -60,7 +60,7 @@ func agentUpload(t *testing.T, s *Service, scope, filename, text string, want in
 func TestAgentKnowledge(t *testing.T) {
 	root := t.TempDir()
 	open := func() *Service {
-		s, e := New(t.Context(), root, studio.Config{Tools: true}, func(string) {})
+		s, e := New(t.Context(), root, hostenv.Config{Tools: true}, func(string) {})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -326,13 +326,13 @@ func TestAgentTask(t *testing.T) {
 	s.cfg.Tools = true
 	srv := toolModel(t)
 	s.models = []*server{srv}
-	s.StartScheduler(func() (bool, string) { return true, "" })
+	s.StartScheduler(func() bool { return true })
 	id := str(agentAPI(t, s, "POST", "rag/knowledge-bases", M{"name": "task"}, 200), "id")
 	agentUpload(t, s, "knowledge-bases/"+id, "source.txt", "steam rail", 200)
 	create := M{"nativeTools": true, "tools": []string{"search_knowledge_base"}, "knowledgeId": id, "model": "test.gguf", "title": "search", "prompt": "steam", "enabled": false, "timezone": "UTC", "schedule": M{"kind": "hourly", "hours": 1}}
 	task := taskAPI(t, s, "POST", "", create, 201)
 	path := "/" + str(task, "id")
-	if task["blockedReason"] == nil || task["requiresStudio"] != false {
+	if task["blockedReason"] == nil {
 		t.Fatal(task)
 	}
 	taskAPI(t, s, "POST", path+"/run", M{}, 403)
@@ -380,7 +380,7 @@ func TestAgentTaskMCP(t *testing.T) {
 	id := str(config, "id")
 	agentAPI(t, s, "POST", base+id+"/refresh", M{}, 200)
 	s.models = []*server{toolModel(t)}
-	s.StartScheduler(func() (bool, string) { return true, "" })
+	s.StartScheduler(func() bool { return true })
 	payload := M{"nativeTools": true, "authorizeTools": true, "mcpServerIds": []string{id}, "title": "test", "prompt": "steam", "model": "test.gguf", "enabled": false, "timezone": "UTC", "schedule": M{"kind": "hourly", "hours": 1}}
 	taskAPI(t, s, "POST", "", payload, 422)
 	agentAPI(t, s, "PUT", base+id, M{"tool_permissions": M{"read": "allow"}}, 200)
@@ -427,7 +427,7 @@ func TestAgentTaskSearchCancel(t *testing.T) {
 		t.Fatal("credential exposure")
 	}
 	s.models = []*server{toolModel(t)}
-	s.StartScheduler(func() (bool, string) { return true, "" })
+	s.StartScheduler(func() bool { return true })
 	task := taskAPI(t, s, "POST", "", M{"nativeTools": true, "authorizeTools": true, "tools": []string{"web_search"}, "model": "test.gguf", "title": "test", "prompt": "steam", "enabled": false, "timezone": "UTC", "schedule": M{"kind": "hourly", "hours": 1}}, 201)
 	path := "/" + str(task, "id")
 	taskAPI(t, s, "POST", path+"/run", M{}, 202)
@@ -621,14 +621,14 @@ func TestAgentTaskEditGrant(t *testing.T) {
 		"timezone": "UTC", "schedule": M{"kind": "hourly", "hours": 3},
 	}, 201)
 	path := "/" + str(original, "id")
-	// Full access must never send a native grant to the Studio editor,
+	// Full access must never transfer a native grant to another task,
 	// even if the previous client did not provide the nativeTools flag.
 	fullAccess := func(native bool) {
 		req := httptest.NewRequest("PATCH", "/api/scheduled-tasks"+path, strings.NewReader(`{"access":"full"}`))
 		rec := httptest.NewRecorder()
-		handled := s.Handle(rec, req, &studio.Client{}, 1)
+		handled := s.Handle(rec, req)
 		if handled != native || handled && rec.Code != 403 {
-			t.Fatal("incorrect Studio delegation", native, handled, rec.Code)
+			t.Fatal("incorrect task routing", native, handled, rec.Code)
 		}
 	}
 	fullAccess(true)
@@ -659,10 +659,10 @@ func TestAgentTaskEditGrant(t *testing.T) {
 		"mcpServerIds": []string{"studio-only"}, "skills": "*", "sandboxLevel": "low",
 	}, 200)
 	off := taskAPI(t, s, "GET", path, nil, 200)
-	if s.validTaskGrant(authorized) == nil || off["nativeTools"] != false || off["toolGrant"] != "" || usesAgent(off) || taskUsesTools(off) || off["sandboxLevel"] != "high" || off["requiresStudio"] != false {
+	if s.validTaskGrant(authorized) == nil || off["nativeTools"] != false || off["toolGrant"] != "" || usesAgent(off) || taskUsesTools(off) || off["sandboxLevel"] != "high" {
 		t.Fatal(off)
 	}
-	fullAccess(false)
+	fullAccess(true)
 	taskAPI(t, s, "PATCH", path, M{"nativeTools": true, "knowledgeId": book, "tools": original["tools"]}, 200)
 	taskAPI(t, s, "POST", path+"/run", M{}, 403)
 }

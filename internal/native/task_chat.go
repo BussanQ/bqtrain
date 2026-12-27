@@ -44,9 +44,9 @@ func (s *Service) scheduledAnswer(ctx context.Context, t, r M) (M, error) {
 		var checkpoint *weight
 		switch plan.Engine {
 		case "splash":
-		case "mlx-lm":
+		case "mlx-lm", "transformers":
 			v, ok := s.checkpoint(id, quant)
-			if !ok || v.partial || !v.nativeMLX(plan.Engine) {
+			if !ok || v.partial || !v.supportsTextEngine(plan.Engine) {
 				return nil, errors.New("独立 mlx-lm 需要完整的 MLX 或 Safetensors 文本模型，请检查加载偏好")
 			}
 			opts["n_parallel"] = 1

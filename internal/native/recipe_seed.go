@@ -120,7 +120,7 @@ func (s *Service) recipeSeedHTTP(w http.ResponseWriter, r *http.Request, action 
 }
 
 func (s *Service) recipeDocsDir() string {
-	return join(s.root, "studio", "assets", "datasets", recipeDocs)
+	return join(s.root, s.dataDir, "assets", "datasets", recipeDocs)
 }
 
 func (s *Service) uploadRecipeDocument(w http.ResponseWriter, r *http.Request) (M, error) {

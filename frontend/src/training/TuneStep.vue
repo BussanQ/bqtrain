@@ -17,30 +17,32 @@ import Numbers from './Numbers.vue'
 const props = defineProps<{ form: TrainForm; device: string }>()
 const f = computed(() => props.form)
 const p = computed(() => f.value.p)
-const mlx = computed(() => props.device === 'mlx')
+const mlx = computed(() => props.device === 'mlx' && !rl.value && f.value.mode === 'text')
 const rl = computed(() => isRL(f.value.objective))
 const optimizers = computed(() =>
   mlx.value
     ? ['adamw', 'adam', 'sgd', 'adafactor', 'muon', 'lion']
-    : [
-        'adamw_8bit',
-        'adamw_bnb_8bit',
-        'adamw_torch',
-        'adamw_torch_fused',
-        'adamw_4bit_unsloth',
-        'adamw_torch_8bit',
-        'adamw_torch_4bit',
-        'paged_adamw_8bit',
-        'paged_adamw_32bit',
-        'lion_8bit',
-        'ademamix_8bit',
-        'muon_8bit',
-        'adafactor',
-        'sgd',
-      ]
+    : props.device === 'cpu' || props.device === 'mlx'
+      ? ['adamw_torch', 'adafactor', 'sgd']
+      : [
+          'adamw_8bit',
+          'adamw_bnb_8bit',
+          'adamw_torch',
+          'adamw_torch_fused',
+          'adamw_4bit_unsloth',
+          'adamw_torch_8bit',
+          'adamw_torch_4bit',
+          'paged_adamw_8bit',
+          'paged_adamw_32bit',
+          'lion_8bit',
+          'ademamix_8bit',
+          'muon_8bit',
+          'adafactor',
+          'sgd',
+        ]
 )
 const optim = computed({
-  get: () => (mlx.value && !optimizers.value.includes(p.value.optim) ? 'adamw' : p.value.optim),
+  get: () => (!optimizers.value.includes(p.value.optim) ? optimizers.value[0] : p.value.optim),
   set: (v) => (p.value.optim = v),
 })
 const custom = ref('')
@@ -117,7 +119,7 @@ function add() {
       />
     </div>
     <div v-if="!rl && ['vision', 'text'].includes(f.mode)" class="ft-wrap">
-      <label class="ft-check">
+      <label v-if="f.mode === 'text'" class="ft-check">
         <input v-model="p.packing" type="checkbox" />
         序列打包
       </label>
@@ -260,7 +262,7 @@ function add() {
       </div>
     </template>
   </section>
-  <Alignment v-if="rl" :form="f" />
+  <Alignment v-if="rl" :form="f" :device="device" />
 </template>
 <style scoped>
 .modules button {

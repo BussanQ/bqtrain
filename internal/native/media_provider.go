@@ -17,8 +17,7 @@ import (
 	"time"
 )
 
-// The general provider panel can merge entries from a connected Studio
-// session. Local media needs only the owner's Go-managed, enabled entries.
+// Local media uses only enabled providers from the current workspace.
 func (s *Service) mediaProviders() ([]M, error) {
 	rows, err := providerRows(s.db, " WHERE is_enabled=1 ORDER BY created_at,id")
 	if err != nil {

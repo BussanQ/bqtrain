@@ -1,14 +1,13 @@
 <script setup lang="ts">
-import { computed, onActivated, ref, watch } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { AlarmClock, Clock3, Copy, History, Pause, Pencil, Play, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
-import { alertError, api, engine, studioConnected, confirmAction, navigate, notify, route } from '../api'
+import { alertError, api, engine, confirmAction, navigate, notify, route } from '../api'
 import { keyOf, type Model } from '../chat/protocol'
 import { useModels } from '../chat/models'
 import { date, duration, esc, lines, useAction, useLoad } from './common'
 import { describeSchedule, frequencies, scheduleDraft, toSchedule, weekdays } from './schedule'
 import Sheet from './Sheet.vue'
 import Blank from './Blank.vue'
-import TaskStudioHint from './TaskStudioHint.vue'
 const root = '/api/scheduled-tasks'
 const stateLabel: Record<string, string> = {
   active: '已启用',
@@ -20,12 +19,10 @@ const stateLabel: Record<string, string> = {
   failed: '失败',
 }
 const reasoning = ['off', 'lowest', 'highest', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']
-const toolOptions = { web_search: '联网搜索', code: '执行代码', computer: '操作电脑' }
 const list = ref<any[]>([]),
   runs = ref<any[]>([]),
   active = ref(0),
-  next = ref(0),
-  computer = ref('')
+  next = ref(0)
 const { choices, refresh } = useModels()
 const books = ref<any[]>([])
 const projects = ref<any[]>([]),
@@ -47,12 +44,9 @@ const schedule = ref(scheduleDraft())
 const today = Date.now()
 const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 const timezones = Array.from(new Set([zone, 'UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])]))
-const local = computed(() => !engine.value?.config.remote)
-const studioOffline = computed(() => local.value && !engine.value?.ownerLocked && !studioConnected())
 const { busy, perform } = useAction()
 const form = ref(reset())
-const owner = computed(() => local.value && !engine.value?.ownerLocked &&
-  (!studioConnected() || !!engine.value?.managedLogin))
+const owner=computed(()=>!engine.value?.ownerLocked)
 const originallyNative = ref(false)
 const disablingNative = computed(() => originallyNative.value && !form.value.nativeTools)
 function switchTools() {
@@ -66,14 +60,14 @@ const skills = computed(() => {
   const names = lines(form.value.skills)
   return form.value.skills.trim() === '*' ? '*' : names.length ? names : null
 })
-type Requirements = { requiresStudio: boolean; studioReason: string; blockedReason?: string }
+type Requirements = { blockedReason?: string }
 const requirements = ref<Requirements>()
 const previewFailed = ref(false)
 const retry = ref(0)
 // Only send dependency fields to the native gateway. A late response must
 // never re-enable the action for a discarded selection or another draft.
 const draft = computed(() => {
-  if (!modal.value || !studioOffline.value) return
+  if (!modal.value || !owner.value) return
   const { projectId, threadId, model, tools, mcpServerIds, access, nativeTools, knowledgeId, authorizeTools, sandboxLevel } = form.value
   return { projectId, threadId, model, tools, mcpServerIds, access, nativeTools, knowledgeId, authorizeTools, sandboxLevel, skills: skills.value }
 })
@@ -88,18 +82,6 @@ watch([draft, retry], async ([value], _, cleanup) => {
     if (!controller.signal.aborted) requirements.value = info
   } catch {
     if (!controller.signal.aborted) previewFailed.value = true
-  }
-})
-let resumeEditor = false
-function configureStudio() {
-  resumeEditor = modal.value
-  modal.value = false
-  navigate('runtime')
-}
-onActivated(() => {
-  if (resumeEditor) {
-    resumeEditor = false
-    modal.value = true
   }
 })
 function reset(t?: any) {
@@ -136,18 +118,10 @@ const shownRuns = computed(() => runs.value.filter((t) => match(t.taskTitle + ' 
 const { reload, error, loading } = useLoad(async () => {
   const [response, activity] = await Promise.all([api(root), api(root + '/runs')])
   list.value = response.tasks
-  computer.value = response.computerUseUnavailable || ''
   active.value = activity.activeRuns
   next.value = activity.nextRunAt
   if (history.value) await loadHistory()
 }, 10000)
-watch(studioConnected, () => {
-  if (!local.value || route.page !== 'tasks') return
-  // useLoad skips a refresh while polling. Fetch the new policy after any
-  // in-flight response so the editor never keeps an old permission state.
-  if (loading.value) watch(loading, reload, { once: true })
-  else void reload()
-})
 async function loadHistory() {
   const have = new Map<string, any>()
   let cursor = lastOpened.value
@@ -183,9 +157,9 @@ function edit(t?: any, duplicate = false) {
   schedule.value = scheduleDraft(t?.schedule)
   modal.value = true
 }
-// Resource selection is independent of Studio's project/model refresh.
+// Resource selection is independent of the project/model refresh.
 // Discard even a late response from the previous mode, task or session.
-watch([modal, form, studioConnected, owner, () => form.value.nativeTools, () => engine.value?.base],
+watch([modal, form, owner, () => form.value.nativeTools, () => engine.value?.base],
   async ([open], _, cleanup) => {
     connectors.value = []
     books.value = []
@@ -204,16 +178,13 @@ watch([modal, form, studioConnected, owner, () => form.value.nativeTools, () => 
         if (signal.aborted) return
         books.value = data.knowledgeBases
         connectors.value = data.servers
-      } else if (studioConnected()) {
-        const data = await api('/api/mcp/servers/', undefined, 'GET', {}, signal)
-        if (!signal.aborted) connectors.value = data.servers || data
       }
     } catch (err) {
       if (!signal.aborted && form.value.nativeTools) alertError(err)
     }
   }
 )
-watch([modal, studioConnected], async ([open], _, cleanup) => {
+watch([modal], async ([open], _, cleanup) => {
   if (!open) return
   let stale = false
   cleanup(() => (stale = true))
@@ -297,7 +268,7 @@ function action(t: any, kind: string) {
     <div class="page-head">
       <div>
         <h1>定时任务</h1>
-        <p>按指定时间运行提示词，结果会保存在对话中。{{ local ? '本机任务需保持 BQTrain 运行。错过多次的同一计划恢复后只执行一次。' : '远端任务由远程 Studio 调度。' }}</p>
+        <p>按指定时间运行提示词，结果会保存在对话中。本机任务需保持 BQTrain 运行。错过多次的同一计划恢复后只执行一次。</p>
       </div>
       <button class="primary" @click="edit()">
         <Plus :size="16" />
@@ -370,14 +341,6 @@ function action(t: any, kind: string) {
             </div>
           </div>
           <p class="failure" v-if="t.blockedReason">{{ t.blockedReason }}</p>
-          <TaskStudioHint
-            v-else-if="studioOffline && t.requiresStudio && t.lastRun?.status !== 'running' &&
-              (t.status === 'active' || t.lastRun?.status === 'queued')"
-            :reason="t.studioReason"
-            :queued="t.lastRun?.status === 'queued'"
-            :busy="busy"
-            @configure="configureStudio"
-          />
           <p class="muted excerpt">{{ t.prompt }}</p>
           <div class="tools hint">
             <Clock3 :size="14" />
@@ -577,32 +540,14 @@ function action(t: any, kind: string) {
         <details>
           <summary>工具、权限与执行限制</summary>
           <div class="stack">
-            <div class="grid2">
-              <label>
-                访问级别
-                <select v-model="form.access" :disabled="disablingNative">
-                  <option value="sandboxed">沙盒</option>
-                  <option value="full">完全访问</option>
-                </select>
-              </label>
-              <label v-if="form.access === 'sandboxed'">
-                沙盒限制
-                <select v-model="form.sandboxLevel" :disabled="disablingNative">
-                  <option value="high">严格</option>
-                  <option value="low">宽松</option>
-                </select>
-              </label>
-            </div>
-            <p class="failure" v-if="form.access === 'full'">
-              完全访问可在无人值守时修改文件或执行命令，仅用于信任的任务。
-            </p>
-            <label v-if="owner && (studioOffline || originallyNative || form.nativeTools)" class="check">
+            <label v-if="owner" class="check">
               <input v-model="form.nativeTools" type="checkbox" @change="switchTools" />
-              使用本机工具（无需 Studio）
+              使用本机工具
             </label>
             <p class="hint" v-if="disablingNative">保存后将撤回授权并移除工具、知识库和连接器。任务将按普通对话运行。</p>
             <div v-if="form.nativeTools" class="stack callout">
               <p>请指定支持工具的模型并使用严格沙盒。仅启用联网搜索、检索和所选连接器中已设为始终允许的工具。变更权限后需重新授权。</p>
+              <label class="check"><input v-model="form.tools" type="checkbox" value="web_search" />联网搜索</label>
               <label class="check"><input v-model="form.tools" type="checkbox" value="search_knowledge_base" />检索知识库</label>
               <select v-if="form.tools.includes('search_knowledge_base')" v-model="form.knowledgeId" :required="form.authorizeTools">
                 <option value="">请选择知识库</option>
@@ -613,21 +558,6 @@ function action(t: any, kind: string) {
                 明确允许此任务无人值守调用所选工具，并允许向所选服务或外部模型发送参数、文档片段和结果。未勾选保存会撤回授权。
               </label>
             </div>
-            <div v-if="!disablingNative" class="tools">
-              <label class="check" v-for="(label, k) in toolOptions" :title="k === 'computer' ? computer : ''">
-                <input
-                  type="checkbox"
-                  v-model="form.tools"
-                  :value="k"
-                  :disabled="k === 'computer' && !form.tools.includes(k) && (!!computer || form.access !== 'full')"
-                />
-                {{ label }}
-              </label>
-            </div>
-            <label v-if="!disablingNative">
-              允许的技能
-              <input v-model="form.skills" placeholder="名称以逗号分隔，* 代表全部" />
-            </label>
             <div v-if="connectors.length" class="tools">
               <span>连接器</span>
               <label class="check" v-for="m in connectors">
@@ -651,12 +581,6 @@ function action(t: any, kind: string) {
       <template #footer>
         <div class="stack fill">
           <p class="failure" v-if="requirements?.blockedReason">{{ requirements.blockedReason }}</p>
-          <TaskStudioHint
-            v-else-if="studioOffline && requirements?.requiresStudio"
-            :reason="requirements.studioReason"
-            :busy="busy"
-            @configure="configureStudio"
-          />
           <div v-else-if="previewFailed" class="tools hint">
             暂时无法检查此任务的运行要求。
             <button class="secondary" type="button" @click="retry++">重试</button>

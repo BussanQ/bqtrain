@@ -388,7 +388,7 @@ func (sel *datasetSelection) parseSeedPath() error {
 	if query.Has("revision") && !revision.MatchString(sel.revision) || query.Has("source") && sel.source != "huggingface" && sel.source != "modelscope" {
 		return datasetNotAllowed
 	}
-	// Imported Studio recipe seeds may contain a repository-relative glob.
+	// Imported recipe seeds may contain a repository-relative glob.
 	if len(parts) == 4 && parts[3] != "" {
 		sel.pattern = parts[3]
 		if strings.Contains(sel.pattern, "..") || strings.ContainsAny(sel.pattern, "\\:\x00") || len(sel.pattern) > 1024 {

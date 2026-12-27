@@ -10,10 +10,12 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"bqtrain/internal/hostenv"
 )
 
-//go:embed mlx_worker.py
-var mlxWorker string
+//go:embed inference_worker.py
+var inferenceWorker string
 
 func (s *Service) mlxPython() string {
 	if py := str(obj(s.get("bq_runtime", nil)), "python"); py != "" {
@@ -26,7 +28,7 @@ func (s *Service) mlxPython() string {
 	if _, err := os.Stat(py); err == nil {
 		return py
 	}
-	return ""
+	return hostenv.Interpreter(s.root, s.cfg)
 }
 
 func mlxEnv() []string {

@@ -18,8 +18,8 @@ def notices():
 
     items = ["BQTrain · 第三方组件与许可声明",
              "下列文本来自构建所用的 Go 组件和前端依赖，部分组件仅供构建使用。",
-             "Unsloth Studio、llama.cpp、Python 运行时与模型权重另行获取，不包含在桌面安装包中。",
-             "当前默认的外部 Studio Python 包标注为 AGPL-3.0-only。详见所安装包的 LICENSE.AGPL-3.0。"]
+             "Python、训练库（包括 Unsloth 和 MLX）、llama.cpp 和模型权重另行获取，不包含在桌面安装包中。",
+             "使用外部组件和模型时，请遵守各项目或模型随附的许可条款。"]
     groups = {}
 
     def record(text, source):
@@ -62,16 +62,16 @@ def notices():
 
 def source():
     fixed = """
-    .gitignore Makefile README.md go.mod go.sum wails.json
+    .gitignore LICENSE Makefile README.md go.mod go.sum wails.json
     build/appicon.png build/darwin/Info.dev.plist build/darwin/Info.plist
     frontend/package.json frontend/package-lock.json frontend/index.html
     frontend/.prettierrc.json frontend/tsconfig.json frontend/vite.config.ts
     frontend/public/mark.svg frontend/public/third-party.txt
-    internal/studio/launch.py
     """.split()
     paths = [ROOT / path for path in fixed]
     for pattern in (
-        "*.go", "*.m", "internal/studio/*.go", "internal/gateway/*.go", "internal/native/*.go", "internal/recipe/*.go",
+        "*.go", "*.m", "internal/hostenv/*.go", "internal/gateway/*.go", "internal/native/*.go", "internal/recipe/*.go",
+        "internal/native/*.py", "internal/native/worker/*.py", "internal/native/*.json",
         "scripts/*.py", "scripts/*.cjs", "docs/*.md", "frontend/tests/*.mjs",
         "frontend/src/**/*.ts", "frontend/src/**/*.vue", "frontend/src/**/*.css",
         "frontend/src/**/*.mjs", "frontend/src/**/*.mts",

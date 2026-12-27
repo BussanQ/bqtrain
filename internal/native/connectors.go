@@ -155,7 +155,7 @@ func (s *Service) connectors(r *http.Request, p string, m M) (any, error) {
 		id = str(m, "server_id")
 	}
 	if id != "" && !strings.HasPrefix(id, "bqm-") && !search {
-		return nil, errors.New("不支持该连接方式，请手动启动 Studio")
+		return nil, errors.New("不支持该连接方式")
 	}
 	tx, e := s.db.BeginTx(r.Context(), nil)
 	if e != nil {
@@ -252,7 +252,7 @@ func (s *Service) connectors(r *http.Request, p string, m M) (any, error) {
 		return nil, errors.New("连接器操作无效")
 	}
 	if m["use_oauth"] == true {
-		return nil, errors.New("OAuth 需手动启动 Studio")
+		return nil, errors.New("请配置访问令牌")
 	}
 	if op == "clear-data" {
 		m = M{"headers": nil}

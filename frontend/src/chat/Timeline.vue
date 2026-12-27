@@ -23,7 +23,7 @@ import {
 } from 'lucide-vue-next'
 import { api, blobURL, copy, download, external } from '../api'
 import { contentParts, textOf, visibleMessage, type Message, type Tool } from './protocol'
-import { metricsText, studioMetrics } from './metrics'
+import { metricsText, legacyMetrics } from './metrics'
 import { pathID, type Lane } from './generation'
 import { attachmentURL } from './attachments'
 import type { Chat } from './useChat'
@@ -364,7 +364,7 @@ function retry(m: Message) {
               <GitFork :size="14" />
             </button>
             <span v-if="m.role === 'assistant' && m.metadata" class="usage">{{
-              metricsText(m.metadata.bq ?? studioMetrics(m.metadata))
+              metricsText(m.metadata.bq ?? legacyMetrics(m.metadata))
             }}</span>
           </div>
         </article>

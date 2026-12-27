@@ -1,21 +1,6 @@
-import { api, engine, studioConnected } from '../api'
-
-export function localOwner() {
-  const state = engine.value
-  return (
-    !!state &&
-    state.phase === 'running' &&
-    !state.config.remote &&
-    !state.ownerLocked &&
-    !state.studioLogin &&
-    !state.studioStopping &&
-    (!state.pid || !!state.managedLogin)
-  )
-}
-
-export function nativeInference() {
-  return localOwner() && !(studioConnected() && engine.value?.config.studioInference)
-}
+import { api,nativeOwner } from '../api'
+export const localOwner=nativeOwner
+export const nativeInference=nativeOwner
 
 export interface EngineChoice {
   engine: string

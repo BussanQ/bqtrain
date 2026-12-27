@@ -2,7 +2,6 @@ package native
 
 import (
 	"bytes"
-	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -14,10 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 	"unicode/utf8"
-
-	"bqtrain/internal/studio"
 )
 
 // Use the existing account database in place. The field list drives both
@@ -64,9 +60,6 @@ func taskSchema(db *sql.DB) error {
 	_, e = tx.Exec(schema + `);
  CREATE TABLE IF NOT EXISTS scheduled_task_runs(
  id TEXT NOT NULL PRIMARY KEY,task_id TEXT NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,source TEXT NOT NULL,status TEXT NOT NULL,scheduled_for INTEGER,created_at INTEGER NOT NULL,started_at INTEGER,finished_at INTEGER,heartbeat_at INTEGER,worker_id TEXT,thread_id TEXT REFERENCES chat_threads(id) ON DELETE SET NULL,model TEXT,error_code TEXT,error TEXT,allow_model_load INTEGER NOT NULL DEFAULT 0);
- CREATE TABLE IF NOT EXISTS bq_studio_handoffs(
- run_id TEXT PRIMARY KEY REFERENCES scheduled_task_runs(id) ON DELETE CASCADE,
- reservation TEXT NOT NULL,worker_id TEXT NOT NULL);
  CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_next_run ON scheduled_tasks(next_run_at);
  CREATE INDEX IF NOT EXISTS bq_task_history ON scheduled_task_runs(task_id,created_at);
  CREATE INDEX IF NOT EXISTS bq_task_status ON scheduled_task_runs(status);
@@ -101,43 +94,16 @@ func taskSchema(db *sql.DB) error {
 			}
 		}
 	}
-	// The pending row is a single-use authorization for this occurrence.
-	// Every task write (including Studio's own edits) invalidates it in the
-	// writer's transaction, even for same-millisecond edits or a mode ABA.
-	// A transfer to a real worker consumes it before any later edit can act.
-	_, e = tx.Exec(`
- CREATE TABLE IF NOT EXISTS bq_studio_pending(
- run_id TEXT PRIMARY KEY REFERENCES scheduled_task_runs(id) ON DELETE CASCADE,
- task_id TEXT NOT NULL,reservation TEXT NOT NULL,task_updated_at INTEGER NOT NULL,
- allow_model_load INTEGER NOT NULL);
- CREATE TRIGGER IF NOT EXISTS bq_consume_studio_pending
- AFTER UPDATE OF status,worker_id,task_id ON scheduled_task_runs
- WHEN NEW.status!='running' OR NEW.worker_id IS NOT OLD.worker_id OR NEW.task_id IS NOT OLD.task_id
- BEGIN
-   DELETE FROM bq_studio_pending WHERE run_id=OLD.id;
- END;
- CREATE TRIGGER IF NOT EXISTS bq_invalidate_studio_pending
- AFTER UPDATE ON scheduled_tasks
- BEGIN
-   UPDATE scheduled_task_runs SET status='failed',error_code='task_changed',
-     error='任务已修改，已取消尚未领取的 Studio 运行，请确认后手动重试',
-     finished_at=CAST((julianday('now')-2440587.5)*86400000 AS INTEGER)
-   WHERE task_id=OLD.id AND status='running' AND (id,worker_id) IN
-     (SELECT run_id,reservation FROM bq_studio_pending WHERE task_id=OLD.id);
- END;`)
-	if e != nil {
-		return e
-	}
 	return tx.Commit()
 }
 
-const taskStudioContext = `EXISTS(SELECT 1 FROM app_settings WHERE key='learned_memory_enabled' AND value_json='true') OR
+const taskLegacyContext = `EXISTS(SELECT 1 FROM app_settings WHERE key='learned_memory_enabled' AND value_json='true') OR
  EXISTS(SELECT 1 FROM chat_projects p WHERE p.id IN (scheduled_tasks.project_id,
  (SELECT project_id FROM chat_threads WHERE id=scheduled_tasks.thread_id AND pair_id IS NULL))
  AND coalesce(p.root_path,'')<>'' AND NOT (` + managedProjectCondition + `))`
 
 func taskRows(tx *sql.Tx, where string, args ...any) ([]M, error) {
-	sel := `SELECT id,next_run_at nextRunAt,created_at createdAt,updated_at updatedAt, ` + taskStudioContext + ` AS studioContext`
+	sel := `SELECT id,next_run_at nextRunAt,created_at createdAt,updated_at updatedAt, ` + taskLegacyContext + ` AS legacyContext`
 	for _, f := range taskFields {
 		key := f.key
 		if strings.HasSuffix(f.col, "_json") {
@@ -156,7 +122,7 @@ func taskRows(tx *sql.Tx, where string, args ...any) ([]M, error) {
 		} else if t["nextRunAt"] == nil {
 			t["status"] = "completed"
 		}
-		t["studioContext"] = num(t, "studioContext") == 1
+		t["legacyContext"] = num(t, "legacyContext") == 1
 		if t["threadId"] != nil {
 			var found bool
 			if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM chat_threads WHERE id=? AND pair_id IS NULL)", t["threadId"]).Scan(&found); e != nil {
@@ -183,8 +149,11 @@ func (s *Service) taskSummary(tx *sql.Tx, t M) error {
 }
 
 func (s *Service) taskRequirements(db reader, t M) M {
-	reason := s.taskStudioReason(db, t)
-	result := M{"requiresStudio": reason != "", "studioReason": reason}
+	reason := s.taskUnavailableReason(db, t)
+	result := M{}
+	if reason != "" {
+		result["blockedReason"] = reason
+	}
 	if usesAgent(t) {
 		if err := taskPermission(db, t); err != nil && !(err == grantNeeded && t["id"] == nil && t["authorizeTools"] == true) {
 			result["blockedReason"] = err.Error()
@@ -344,7 +313,7 @@ func saveTask(tx *sql.Tx, t, changes M, create bool) error {
 	return e
 }
 
-func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string, c *studio.Client) bool {
+func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string) bool {
 	if s.scheduler == nil {
 		fail(w, 503, errors.New("任务服务不可用"))
 		return true
@@ -360,16 +329,16 @@ func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string,
 	}
 	if path == "/requirements" && r.Method == "POST" {
 		// Read-only draft preview. Never grant permissions, persist the
-		// draft, wake the scheduler or forward it to Studio.
+		// draft or wake the scheduler.
 		var required bool
-		err := s.db.QueryRowContext(r.Context(), "SELECT "+taskStudioContext+
+		err := s.db.QueryRowContext(r.Context(), "SELECT "+taskLegacyContext+
 			" FROM (SELECT ? AS project_id, ? AS thread_id) scheduled_tasks",
 			str(payload, "projectId"), str(payload, "threadId")).Scan(&required)
 		if err != nil {
 			fail(w, 500, err)
 			return true
 		}
-		payload["studioContext"] = required
+		payload["legacyContext"] = required
 		respond(w, 200, s.taskRequirements(s.db, payload))
 		return true
 	}
@@ -377,27 +346,8 @@ func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string,
 		fail(w, 500, e)
 		return true
 	}
-	// Studio alone authorizes Full access and computer control.
 	if payload["access"] == "full" || slices.Contains(list(payload["tools"]), any("computer")) {
-		if c != nil && payload["nativeTools"] != true && payload["authorizeTools"] != true {
-			// A legacy editor can omit the mode. Do not delegate an edit
-			// of a native grant to Studio, which cannot revoke it.
-			var native bool
-			if r.Method == "PATCH" {
-				if err := s.db.QueryRowContext(r.Context(), "SELECT EXISTS(SELECT 1 FROM scheduled_tasks WHERE owner_subject='unsloth' AND id=? AND bq_native_tools=1)", strings.TrimPrefix(path, "/")).Scan(&native); err != nil {
-					fail(w, 500, err)
-					return true
-				}
-			}
-			if !native {
-				return false
-			}
-		}
-		if c != nil {
-			fail(w, 403, noAccess)
-			return true
-		}
-		fail(w, 403, errors.New("完全访问和操作电脑需先启动 Studio 验证权限"))
+		fail(w, 403, errors.New("本机计划任务仅允许沙盒授权工具"))
 		return true
 	}
 	tx, e := s.db.Begin()
@@ -406,17 +356,6 @@ func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string,
 		return true
 	}
 	defer tx.Rollback()
-	if c != nil && r.Method == "DELETE" {
-		// Let Studio also cancel any active tool or provider operation it owns.
-		var delegated bool
-		if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM scheduled_task_runs WHERE task_id=? AND status='running' AND worker_id NOT LIKE 'bq-go-%')", strings.TrimPrefix(path, "/")).Scan(&delegated); e != nil {
-			fail(w, 500, e)
-			return true
-		}
-		if delegated {
-			return false
-		}
-	}
 	code, result, e := s.taskRequest(tx, r, path, payload)
 	if e != nil {
 		if code < 400 {
@@ -436,26 +375,9 @@ func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string,
 		s.scheduler.signal()
 	}
 	if path == "" && r.Method == "GET" {
-		// Only the running Studio can report its installation's computer
-		// policy. Do not hold the SQLite transaction during this lookup.
-		list := result.(M)
-		list["computerUseUnavailable"], list["computerUseUnavailableCode"] = "请先启动 Studio 验证操作电脑权限", "off"
-		if c != nil {
-			ctx, cancel := context.WithTimeout(r.Context(), time.Second)
-			defer cancel()
-			var policy M
-			if err := c.Get(ctx, "/api/scheduled-tasks", &policy); err == nil {
-				list["computerUseUnavailable"], list["computerUseUnavailableCode"] = policy["computerUseUnavailable"], policy["computerUseUnavailableCode"]
-			} else {
-				list["computerUseUnavailable"], list["computerUseUnavailableCode"] = "暂时无法验证操作电脑权限", "other"
-			}
-		}
+		result.(M)["computerUseUnavailable"] = "本机任务不允许控制电脑"
 	}
-	if code == 204 {
-		w.WriteHeader(code)
-	} else {
-		respond(w, code, result)
-	}
+	respond(w, code, result)
 	return true
 }
 func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload M) (int, any, error) {
@@ -517,6 +439,9 @@ func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload 
 	}
 	switch {
 	case run && method == "POST":
+		if why := s.taskUnavailableReason(tx, t); why != "" {
+			return 422, nil, errors.New(why)
+		}
 		if usesAgent(t) {
 			if !s.cfg.Tools {
 				return 403, nil, noAccess

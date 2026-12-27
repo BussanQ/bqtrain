@@ -15,6 +15,7 @@ import (
 )
 
 type toolSpec struct {
+	files                                   [][2]string
 	name, display, source, revision, remote string
 	schema                                  M
 	description                             string
@@ -33,6 +34,12 @@ func desktopTools(db reader, m M, background bool) (map[string]toolSpec, error) 
 		name, _ := v.(string)
 		t := toolSpec{name: name, display: name, schema: M{"type": "object", "properties": M{"query": M{"type": "string", "minLength": float64(1), "maxLength": float64(1024)}}, "required": []any{"query"}, "additionalProperties": false}}
 		switch name {
+		case "python", "terminal", "edit_file":
+			code, e := codeTool(db, m, name, background)
+			if e != nil {
+				return nil, e
+			}
+			t = code
 		case "web_search":
 			cfg, e := connector(db, "search")
 			if e != nil || cfg["is_enabled"] != true {
@@ -149,6 +156,9 @@ func (s *Service) approve(ctx context.Context, start M, session string, ask bool
 func (s *Service) invoke(ctx context.Context, t toolSpec, args, scope M, budget int) (string, []M, error) {
 	if !s.owner() || ctx.Err() != nil {
 		return "", nil, noAccess
+	}
+	if t.source == "scratch" {
+		return s.runCode(ctx, t, args, budget)
 	}
 	if t.source == "" {
 		scope = maps.Clone(scope)
@@ -500,7 +510,7 @@ func (s *Service) agentLoop(parent context.Context, srv *server, m, task M, emit
 					err = emit(M{"type": "tool_approved", "tool_call_id": id})
 				}
 				var refs []M
-				budget := 12288
+				budget := num(M{"n": s.get("bq_tool_chars", 12288)}, "n")
 				if srv.ctx > 0 {
 					budget = min(budget, srv.ctx/3, srv.ctx-len(encode(messages))-len(encode(schemas))-max(num(m, "max_tokens"), 128))
 				}

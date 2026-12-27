@@ -19,7 +19,7 @@ type connection struct {
 }
 
 // Resolve the endpoint and its key in the same SQLite snapshot, even when
-// Studio is concurrently editing this provider. Never accept routing overrides.
+// the provider settings are being edited. Never accept routing overrides.
 func (s *Service) externalServer(id, model string) (*server, error) {
 	if id == "" || strings.TrimSpace(model) == "" {
 		return nil, errors.New("缺少提供商或模型标识")
@@ -173,7 +173,7 @@ func (c connection) payload(m M) (M, error) {
 		msg := obj(v)
 		role := str(msg, "role")
 		if role != "system" && role != "user" && role != "assistant" && role != "developer" {
-			return nil, errors.New("此消息需要 Studio 工具支持")
+			return nil, errors.New("请启用本机工具")
 		}
 		content := msg["content"]
 		if responses {

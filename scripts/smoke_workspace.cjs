@@ -1,18 +1,12 @@
 // Invoked by TestNativeWorkspaceBrowser. All fixtures and requests stay on loopback.
 const assert = require('node:assert/strict')
 module.exports = async function verifyWorkspace(page, state, requests, errors) {
-  page.on('request', (req) => {
-    if (req.headers()['x-bq-studio']) errors.push('unexpected Studio routing hint')
-  })
   await page.addInitScript(() =>
     localStorage.setItem('bq-prefs', JSON.stringify({ landing: 'recipes', requestStats: false }))
   )
   await page.goto('http://localhost:34115/')
   await page.evaluate((base) => {
     window.saved = []
-    window.go.main.App.StartStudio = async () => {
-      throw new Error('Unexpected Studio launch')
-    }
     window.go.main.App.Download = async (path, name, body) => {
       const r = await fetch(base + path, {
         method: body ? 'POST' : 'GET',

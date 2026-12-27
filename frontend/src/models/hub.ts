@@ -1,4 +1,4 @@
-import { api, ApiError, blobURL, engine, external } from '../api'
+import { api, ApiError, blobURL, external } from '../api'
 import { query, repoId, type HubRecord, type Kind } from './catalog'
 
 interface Health {
@@ -15,14 +15,10 @@ export interface HubSource {
   native?: boolean
   links?: Health['modelscope_pages']
 }
-// Errors can come from the local gateway, a remote Studio or an arbitrary
+// Errors can come from the local gateway, or an arbitrary
 // mirror. Only known public diagnostics may be displayed verbatim.
 const publicReasons = new Set([
-  '此功能需要 Studio，请先在运行环境启动 Studio',
-  '请在运行环境登录本地 Studio 或完成密码重设',
   '运行环境不可用',
-  'Studio 连接中断，请在运行环境中检查服务',
-  'Studio 返回意外重定向，请检查请求路径',
   '正在退出',
   '无法连接模型源，请检查网络和镜像地址',
   '无法连接 ModelScope，请检查网络连接',
@@ -36,7 +32,7 @@ const publicReasons = new Set([
   '无效的 ModelScope 仓库 ID',
 ])
 function serviceName() {
-  return engine.value?.config.remote ? '远程服务' : '本地服务'
+  return '本地服务'
 }
 function failure(name: string, status: number, body: unknown) {
   const value = body as { detail?: unknown; error?: unknown; message?: unknown } | null

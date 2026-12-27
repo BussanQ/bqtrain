@@ -55,7 +55,7 @@ func TestCheckpointMetadata(t *testing.T) {
 	prefix := binary.LittleEndian.AppendUint64(nil, uint64(len(header)))
 	write("model.safetensors", string(prefix)+header)
 	if w, _ = checkpointWeight(dir, "custom", "", ""); w.format != "mlx" || w.nativeMLX("auto") {
-		t.Fatal("visual MLX should require Studio", w)
+		t.Fatal("this text engine should reject vision requests", w)
 	}
 	write("config.json", `{"model_type":"llama","model_file":"custom.py"}`)
 	meta, _ = w.metadata()
@@ -183,7 +183,7 @@ func TestRuntimeLease(t *testing.T) {
 	for i := 0; i < 12; i++ {
 		wg.Go(func() {
 			s.expireIdle(time.Now().Add(time.Hour))
-			if _, err := s.inference(nil, httptest.NewRequest("POST", "/", nil), "inference/unload", M{"model_path": "demo"}, nil); err == nil {
+			if _, err := s.inference(nil, httptest.NewRequest("POST", "/", nil), "inference/unload", M{"model_path": "demo"}); err == nil {
 				t.Error("unloaded active request")
 			}
 		})
@@ -249,7 +249,7 @@ func TestMLXLifecycle(t *testing.T) {
 		t.Fatal(e)
 	}
 	cancel := func(id string) error {
-		_, e := s.inference(nil, httptest.NewRequest("POST", "/", nil), "inference/unload", M{"model_path": path, "cancel_load_request_id": id}, nil)
+		_, e := s.inference(nil, httptest.NewRequest("POST", "/", nil), "inference/unload", M{"model_path": path, "cancel_load_request_id": id})
 		return e
 	}
 	if cancel("stale") == nil || cancel("first") != nil || <-result == nil {

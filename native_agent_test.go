@@ -3,16 +3,14 @@ package main
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 func TestDesktopAgentBrowser(t *testing.T) {
@@ -64,35 +62,11 @@ func TestDesktopAgentBrowser(t *testing.T) {
 	}))
 	defer endpoint.Close()
 	t.Setenv("BQ_TEST_ENDPOINT", endpoint.URL)
-	a := localApp(t, t.TempDir(), studio.Config{Tools: true})
+	a := localApp(t, t.TempDir(), hostenv.Config{Tools: true})
 	call(t, a, "/api/providers/", "POST", data{"display_name": "fixture", "provider_type": "custom", "base_url": endpoint.URL + "/v1", "manual_models": []string{"agent-test"}})
 	call(t, a, "/api/chat/settings", "PUT", data{"inferenceParams": data{"toolsEnabled": true, "webFetchToolsEnabled": true, "permissionMode": "ask", "maxTokens": 80}})
 	browserFixture(t, a, "agent")
 	if a.State().PID != 0 || searches.Load() != 2 {
-		t.Fatalf("studio started or unapproved search: %d", searches.Load())
-	}
-}
-
-func TestDesktopAgentRemote(t *testing.T) {
-	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/auth/login" {
-			io.WriteString(w, `{"access_token":"fixture","refresh_token":"fixture"}`)
-			return
-		}
-		if r.Header.Get("Authorization") != "Bearer fixture" {
-			t.Error("missing identity")
-		}
-		io.WriteString(w, `{"remote":true}`)
-	}))
-	defer remote.Close()
-	root := t.TempDir()
-	a := remoteApp(t, root, remote.URL, "user", "mock")
-	for _, path := range []string{"rag/knowledge-bases", "mcp/servers/", "settings/web-search", "inference/tool-confirm", "scheduled-tasks", "scheduled-tasks/native-resources"} {
-		if !strings.Contains(call(t, a, "/api/"+path, "GET", nil), "remote") {
-			t.Fatal(path)
-		}
-	}
-	if _, e := os.Stat(filepath.Join(root, "studio")); !os.IsNotExist(e) {
-		t.Fatal("unexpected local database")
+		t.Fatalf("training worker started or unapproved search: %d", searches.Load())
 	}
 }

@@ -80,7 +80,7 @@ export function useSpeech(person: (m: Message) => Person | undefined) {
               voice: voice.providerVoice,
               instructions: voice.providerInstructions,
             }
-          : { model: voice.studioModel, voice: voice.studioVoiceId }),
+          : { model: voice.localModel, voice: voice.localVoiceId }),
       }
       const data = await (
         await request('/api/inference/audio/speech', payload, 'POST', {}, controller.signal)

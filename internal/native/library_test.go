@@ -119,10 +119,10 @@ func TestWorkspaceLibraryCollections(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if e = os.MkdirAll(join(s.root, "studio/outputs/test"), 0700); e != nil {
+	if e = os.MkdirAll(join(s.root, "workspace/outputs/test"), 0700); e != nil {
 		t.Fatal(e)
 	}
-	if e = os.WriteFile(join(s.root, "studio/outputs/test/weights.safetensors"), []byte("train"), 0600); e != nil {
+	if e = os.WriteFile(join(s.root, "workspace/outputs/test/weights.safetensors"), []byte("train"), 0600); e != nil {
 		t.Fatal(e)
 	}
 	items := workspaceRequest(t, s, "GET", "library", nil, 200)
@@ -156,7 +156,7 @@ func TestWorkspaceLibraryCollections(t *testing.T) {
 	if e = s.db.QueryRow("SELECT attachments_json FROM chat_messages WHERE id='msg:001'").Scan(&stored); e != nil || stored != "[]" {
 		t.Fatal(e, stored)
 	}
-	workspaceRequest(t, s, "GET", "library/items/download?id=model:training:"+url.QueryEscape(join(s.root, "studio/studio.db")), nil, 403)
+	workspaceRequest(t, s, "GET", "library/items/download?id=model:training:"+url.QueryEscape(join(s.root, "workspace/bqtrain.db")), nil, 403)
 }
 
 func TestWorkspaceLibraryLocation(t *testing.T) {

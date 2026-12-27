@@ -41,7 +41,7 @@ func (s *Service) libraryDefaultDir(key string, create bool) (*os.Root, error) {
 	if name == "" {
 		return nil, os.ErrPermission
 	}
-	return s.openDataFolder(join("studio", name), create)
+	return s.openDataFolder(join(s.dataDir, name), create)
 }
 
 func (s *Service) openDataFolder(name string, create bool) (*os.Root, error) {
@@ -73,7 +73,7 @@ func (s *Service) workspaceLocation(key string) string {
 	if path := customLibraryPath(settings, key); path != "" && librarySubdir[key] != "" {
 		return path
 	}
-	return join(s.root, "studio", libraryDefault[key])
+	return join(s.root, s.dataDir, libraryDefault[key])
 }
 
 // A missing custom volume must not silently redirect writes to the default

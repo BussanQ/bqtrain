@@ -22,7 +22,6 @@ import {
   GitCompare,
   History,
   Image,
-  Link2,
   LoaderCircle,
   MessageSquare,
   Pencil,
@@ -58,6 +57,7 @@ import { enc, message } from './session'
 import Samples from './Samples.vue'
 import './training.css'
 
+const DecisionPreview = defineAsyncComponent(() => import('./DecisionPreview.vue'))
 const Trend = defineAsyncComponent(() => import('./Trend.vue'))
 const rows = shallowRef<Run[]>([])
 const selected = ref('')
@@ -98,14 +98,23 @@ const other = computed(() => (b.value ? metrics(b.value.metrics) : undefined))
 const config = computed(() => safeConfig(d.value?.config || {}))
 const available = computed(() => rows.value.filter((item) => item.id !== selected.value))
 const statusNames = computed(() => [...new Set(rows.value.map((r) => r.status))])
+const artifact = computed(() => run.value?.artifact_path || run.value?.output_dir)
+const runAPI = (r: Run) => '/api/train/' + (r.diffusion ? 'diffusion/' : '') + 'runs/' + enc(r.id)
 const canPreview = computed(
-  () => !run.value?.diffusion && !!run.value?.output_dir && !!run.value?.artifacts_available
+  () =>
+    !run.value?.diffusion &&
+    !config.value.is_embedding &&
+    !config.value.is_decision &&
+    !config.value.is_dataset_image &&
+    !config.value.is_dataset_audio &&
+    !!artifact.value &&
+    !!run.value?.artifacts_available
 )
 const percent = computed(() => pct(run.value?.final_step, run.value?.total_steps))
 const allowExport = computed(
   () =>
     run.value?.artifacts_available &&
-    (run.value.diffusion ? run.value.catalog_path || d.value?.lora_path : run.value.output_dir)
+    (run.value.diffusion ? run.value.catalog_path || d.value?.lora_path : artifact.value)
 )
 const differences = computed(() => {
   if (!b.value) return []
@@ -308,11 +317,7 @@ async function rename() {
   if (!item || busy.value) return
   busy.value = true
   try {
-    const r = await api<Run>(
-      '/api/train/runs/' + enc(item.id),
-      { display_name: name.value.trim() || null },
-      'PATCH'
-    )
+    const r = await api<Run>(runAPI(item), { display_name: name.value.trim() || null }, 'PATCH')
     rows.value = rows.value.map((x) => (x.id === r.id ? r : x))
     if (d.value && selected.value === r.id) {
       detail.value = { ...d.value, run: r }
@@ -327,8 +332,8 @@ async function rename() {
 }
 async function remove() {
   const item = run.value
-  const files = withFiles.value
-  if (!item || busy.value || item.status === 'running' || item.diffusion) return
+  const files = withFiles.value && !!item?.can_delete_artifacts
+  if (!item || busy.value || item.status === 'running') return
   const text =
     '删除「' +
     title(item) +
@@ -338,7 +343,7 @@ async function remove() {
   busy.value = true
   try {
     const result = await api<{ artifacts_deleted: boolean; artifacts_kept_reason?: string }>(
-      '/api/train/runs/' + enc(item.id) + '?delete_artifacts=' + files,
+      runAPI(item) + '?delete_artifacts=' + files,
       undefined,
       'DELETE'
     )
@@ -384,8 +389,8 @@ async function previewImage() {
   }
 }
 function sendToChat(compare = false) {
-  if (!run.value?.output_dir) return
-  const params: Record<string, string> = { model: run.value.output_dir, new: '1' }
+  if (!run.value || !artifact.value) return
+  const params: Record<string, string> = { model: artifact.value, new: '1' }
   if (config.value.training_type !== 'Full Finetuning') params.is_lora = '1'
   if (compare) params.compare = run.value.model_name
   navigate('chat', params)
@@ -396,21 +401,9 @@ function exportRun() {
     navigate('export', { mode: 'diffusion', checkpoint: run.value.catalog_path || d.value?.lora_path || '' })
   else
     navigate('export', {
-      checkpoint: run.value.output_dir || '',
+      checkpoint: artifact.value || '',
       mode: config.value.training_type === 'Full Finetuning' ? 'base' : 'lora',
     })
-}
-async function share() {
-  const r = run.value
-  const origin = engine.value?.origin
-  if (!origin || !r?.preview_ref || !r.preview_sig) return
-  if (
-    await confirmAction(
-      '获得链接的人可以在该 Studio 服务上预览模型。仅向受信任的人提供，回环地址仅本机可用。',
-      '复制带访问凭证的预览链接？'
-    )
-  )
-    await copy(origin + '/p/' + r.preview_ref.split('/').map(enc).join('/') + '?k=' + enc(r.preview_sig))
 }
 const edit = ref<HTMLInputElement>()
 async function beginRename() {
@@ -547,11 +540,11 @@ async function beginRename() {
             <div v-else class="ft-row">
               <h2 class="truncate ft-rest" :title="title(run)">{{ title(run) }}</h2>
               <span class="phase" :class="color(run.status)">{{ phases[run.status] || run.status }}</span>
-              <button v-if="!run.diffusion" class="icon" title="重命名" @click="beginRename">
+              <button v-if="run.status !== 'running'" class="icon" title="重命名" @click="beginRename">
                 <Pencil :size="15" />
               </button>
               <button
-                v-if="!run.diffusion && run.status !== 'running'"
+                v-if="run.status !== 'running'"
                 class="icon danger"
                 title="删除训练记录"
                 @click="
@@ -566,7 +559,7 @@ async function beginRename() {
             </div>
             <div v-if="deleting" class="ft-warn ft-split">
               <label class="ft-check">
-                <input v-model="withFiles" :disabled="!run.artifacts_available" type="checkbox" />
+                <input v-model="withFiles" :disabled="!run.can_delete_artifacts" type="checkbox" />
                 同时删除输出目录
               </label>
               <div class="ft-row">
@@ -601,10 +594,18 @@ async function beginRename() {
             <dl class="ft-values">
               <dt>模型</dt>
               <dd class="truncate" :title="run.model_name">{{ run.model_name }}</dd>
+              <template v-if="run.backend">
+                <dt>计算后端</dt>
+                <dd>{{ run.backend.toUpperCase() }}</dd>
+              </template>
               <dt>数据集</dt>
               <dd class="truncate" :title="run.dataset_name">{{ run.dataset_name || '—' }}</dd>
               <dt>开始时间</dt>
               <dd>{{ date(run.started_at) }}</dd>
+              <template v-if="run.artifact_path && run.artifact_path !== run.output_dir">
+                <dt>可用权重</dt>
+                <dd :title="run.artifact_path">{{ shortName(run.artifact_path) }}</dd>
+              </template>
               <template v-if="run.output_dir">
                 <dt>输出目录</dt>
                 <dd class="folder">
@@ -613,6 +614,23 @@ async function beginRename() {
                     <Copy :size="14" />
                   </button>
                 </dd>
+              </template>
+              <template v-if="run.drafter">
+                <dt>草稿模型</dt>
+                <dd>
+                  {{ run.drafter.strategy.toUpperCase() }} · {{ phases[run.drafter.status] || run.drafter.status }}
+                </dd>
+                <template v-if="run.drafter.path">
+                  <dt>草稿损失</dt>
+                  <dd>{{ fmt(run.drafter.loss) }} · {{ fmt(run.drafter.step) }} 步</dd>
+                  <dt>草稿目录</dt>
+                  <dd class="folder">
+                    <span class="truncate" :title="run.drafter.path">{{ shortName(run.drafter.path) }}</span>
+                    <button class="icon" title="复制草稿目录" @click="copy(run.drafter.path)">
+                      <Copy :size="14" />
+                    </button>
+                  </dd>
+                </template>
               </template>
               <template v-if="run.gpu_peak_allocated_bytes">
                 <dt>峰值显存</dt>
@@ -650,6 +668,13 @@ async function beginRename() {
                 <Image :size="14" />
                 试用适配器
               </button>
+              <button
+                v-if="config.is_embedding && run.artifacts_available && artifact"
+                class="secondary"
+                @click="navigate('settings', { tab: 'embedding', model: artifact })"
+              >
+                用于知识库检索
+              </button>
               <button v-if="canPreview" class="secondary" @click="sendToChat()">
                 <MessageSquare :size="14" />
                 试用模型
@@ -658,12 +683,17 @@ async function beginRename() {
                 <GitCompare :size="14" />
                 对比基座
               </button>
-              <button v-if="run.preview_ref && run.preview_sig" class="secondary" @click="share">
-                <Link2 :size="14" />
-                复制预览链接
-              </button>
             </div>
           </section>
+          <DecisionPreview
+            v-if="
+              run.artifacts_available &&
+              config.is_decision &&
+              ['clef', 'clef_checkpoint'].includes(String(config.decision_head))
+            "
+            :key="run.id"
+            :job="run.id"
+          />
           <section v-if="available.length" class="panel ft-column">
             <div class="ft-row">
               <GitCompare :size="16" />

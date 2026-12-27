@@ -31,8 +31,8 @@ func usesAgent(t M) bool {
 var grantNeeded = errors.New("后台工具尚未授权或配置已变化，请编辑任务并明确授权")
 
 func taskFingerprint(db reader, t M) (string, error) {
-	if t["nativeTools"] != true || t["access"] != "sandboxed" || t["sandboxLevel"] != "high" || t["skills"] != nil || t["studioContext"] == true {
-		return "", errors.New("本机工具任务仅允许严格沙盒，不支持技能或 Studio 上下文")
+	if t["nativeTools"] != true || t["access"] != "sandboxed" || t["sandboxLevel"] != "high" || t["skills"] != nil || t["legacyContext"] == true {
+		return "", errors.New("本机工具任务仅允许严格沙盒，不支持技能或 旧版上下文")
 	}
 	if str(t, "model") == "" {
 		return "", errors.New("后台工具需要指定模型")
@@ -92,7 +92,7 @@ func applyGrant(db reader, t, changes M) error {
 	delete(changes, "authorizeTools")
 	if t["nativeTools"] == true && changes["nativeTools"] == false {
 		// Disabling is a revocation, never a transfer of web_search, MCP
-		// or other execution rights to the Studio scheduler.
+		// or other execution rights to a different task type.
 		changes["toolGrant"], changes["knowledgeId"] = "", ""
 		changes["tools"], changes["mcpServerIds"] = []any{}, []any{}
 		changes["skills"], changes["access"], changes["sandboxLevel"] = nil, "sandboxed", "high"
@@ -105,7 +105,7 @@ func applyGrant(db reader, t, changes M) error {
 	draft := maps.Clone(t)
 	maps.Copy(draft, changes)
 	if draft["nativeTools"] == true {
-		// A prior editor could mix Studio IDs into a native task. Refuse
+		// A prior editor could mix foreign IDs into a native task. Refuse
 		// to grant such a selection, but never block revocation on it.
 		if id := str(draft, "knowledgeId"); id != "" && !strings.HasPrefix(id, "bqk-") {
 			if flag == true {

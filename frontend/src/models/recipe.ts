@@ -258,7 +258,7 @@ export function seedPath(path: string) {
   return /[/\\]parquet-files[/\\]?$/.test(path) ? path.replace(/[/\\]$/, '') + '/*.parquet' : path
 }
 
-// Support Studio's payload, a saved record, and a bare Data Designer config.
+// Support the original payload, a saved record, and a bare Data Designer config.
 // The target workspace validates fields specific to the execution engine.
 export function normalizePayload(raw: unknown): RecipePayload {
   if (!isMap(raw)) throw new Error('配方需要一个 JSON 对象。')
@@ -505,7 +505,7 @@ export function recipeGraph(payload: RecipePayload, usePositions = true) {
   return list
 }
 
-// Studio stores a wider card per node. Scale only the serialized UI geometry,
+// The original editor stores a wider card per node. Scale only the serialized UI geometry,
 // and retain metadata such as notes or plugin nodes that are not part of a run.
 export function placeNode(payload: RecipePayload, block: Block, point: Point) {
   let node = payload.ui.nodes.find((n) => n.id === block.id)

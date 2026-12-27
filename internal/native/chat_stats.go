@@ -65,7 +65,7 @@ func (s *chatStats) observe(chunk M, engine string) {
 		}
 	}
 	n, predicted := tokenCount(u, "completion_tokens"), tokenCount(t, "predicted_n")
-	// Studio's external tool loop can pair cumulative usage with only the
+	// Legacy external tool loops can pair cumulative usage with only the
 	// last pass's timings. Never present that rate as covering every token.
 	if n > 0 && (predicted > 0 || chunk["id"] == "chatcmpl-external-tools") && predicted != n {
 		s.tokens, s.rate, s.ms, s.estimated = n, 0, 0, false

@@ -1,36 +1,14 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import {
-  AlertCircle,
-  ArrowDownToLine,
-  ArrowUpRight,
-  Cpu,
-  Info,
-  LoaderCircle,
-  MemoryStick,
-  RefreshCw,
-  RotateCcw,
-  Trash2,
-} from 'lucide-vue-next'
-import {
-  api,
-  studioConnected,
-  confirmAction,
-  engine,
-  external,
-  notify,
-  navigate,
-  pick,
-  refreshState,
-  route,
-} from '../api'
+import { AlertCircle, ArrowDownToLine, ArrowUpRight, Cpu, Info, MemoryStick, RefreshCw } from 'lucide-vue-next'
+import { api, confirmAction, engine, external, notify, navigate, pick, refreshState, route } from '../api'
 import { errorText, size } from './catalog'
 
 import NativeEngines from './NativeEngines.vue'
 import { localOwner, trackEngineWrite, pendingEngineWrites } from './engineChoice'
 
 import './catalog.css'
-defineEmits<{ changed: []; studio: [] }>()
+defineEmits<{ changed: [] }>()
 const ready = ref(false)
 const pathURL = '/api/settings/llama-cpp-path'
 interface LlamaPath {
@@ -116,21 +94,6 @@ interface Backend {
     download_size_bytes?: number
   }[]
 }
-interface Managed {
-  engine: string
-  name: string
-  version: string
-  installed_version?: string
-  installed: boolean
-  in_use: boolean
-  current: boolean
-  can_rollback: boolean
-  unsupported_reason?: string
-  formats: string[]
-  precisions: string[]
-  job: Job
-  download_bytes?: number
-}
 interface Budget {
   fraction: number
   default_fraction: number
@@ -161,21 +124,10 @@ const llamaBusy = ref(false)
 const checkingRelease = ref(false)
 const llamaError = ref('')
 const changeLog = ref<{ changes: { summary: string }[]; release_url?: string; error?: string }>()
-const engines = ref<Managed[]>([])
-const enginesError = ref('')
-const current = ref('')
 const options = computed(() => backend.value?.options.filter((v) => v.applies_to_host) || [])
 const selected = computed(() => options.value.find((v) => v.backend === choice.value))
 const changing = computed(() => llama.value?.job.state === 'running' || llamaBusy.value)
-const checkingBackend = computed(() => changing.value || checkingRelease.value)
-const ops = {
-  install: '安装',
-  repair: '修复',
-  update: '更新',
-  remove: '卸载',
-  cancel: '取消安装',
-  rollback: '回退',
-}
+const checkingBackend = ref(false)
 let timer: number | undefined
 let stopped = false
 async function readSettings() {
@@ -229,9 +181,20 @@ async function save() {
   }
 }
 async function readBackend(suffix = '') {
-  const value = await api<Backend>('/api/llama/backend' + suffix)
-  backend.value = value
-  choice.value = value.backend_request
+  checkingBackend.value = true
+  try {
+    const value = await api<Backend>('/api/llama/backend' + suffix)
+    const previous = backend.value?.backend_request
+    backend.value = value
+    if (
+      !previous ||
+      choice.value === previous ||
+      !value.options.some((o) => o.backend === choice.value && o.available)
+    )
+      choice.value = value.backend_request
+  } finally {
+    checkingBackend.value = false
+  }
 }
 async function check(force = true) {
   llamaError.value = ''
@@ -301,59 +264,23 @@ async function applyLlama(switching = false) {
     schedule()
   }
 }
-async function readEngines() {
-  try {
-    engines.value = await api<Managed[]>('/api/engines')
-    enginesError.value = ''
-  } catch (e) {
-    enginesError.value = errorText(e)
-  } finally {
-    schedule()
-  }
-}
 function schedule() {
   clearTimeout(timer)
   if (stopped) return
-  const jobs = engines.value.some((en) => en.job.state === 'running')
   const checking = llama.value?.job.state === 'running'
-  if (!jobs && !checking) return
+  if (!checking) return
   timer = window.setTimeout(() => {
-    if (jobs && !current.value) void readEngines()
     if (checking && !llamaBusy.value && !checkingRelease.value) void check(false)
   }, 2000)
-}
-async function perform(en: Managed, op: keyof typeof ops) {
-  const updating = op === 'update' || op === 'install' || op === 'repair'
-  const path =
-    '/api/engines/' +
-    encodeURIComponent(en.engine) +
-    (op === 'remove' ? '' : updating ? '/install?repair=' + (op === 'repair') : '/' + op)
-  const message = ops[op] + ' ' + en.name + (updating ? ' ' + en.version : '') + '？'
-  const effect =
-    op === 'remove' ? '将删除此引擎的安装目录和相关托管缓存。' : updating ? '这会下载并在本机安装引擎组件。' : ''
-  if (!(await confirmAction(message + effect, '管理推理引擎'))) return
-  if (stopped) return
-  current.value = en.engine
-  try {
-    await api(path, op === 'remove' ? undefined : {}, op === 'remove' ? 'DELETE' : 'POST')
-    if (!stopped) await readEngines()
-  } catch (e) {
-    notify(errorText(e), 'error')
-  } finally {
-    current.value = ''
-    schedule()
-  }
 }
 async function refresh() {
   await pendingEngineWrites()
   if (stopped) return
   ready.value = true
-  if (!localOwner() && !studioConnected()) return
+  if (!localOwner()) return
   void llamaPath()
   void check(false)
   void readSettings()
-  if (studioConnected()) void readEngines()
-  else engines.value = []
 }
 onMounted(refresh)
 
@@ -364,10 +291,8 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <section v-if="ready" class="stack catalog">
-    <div v-if="!localOwner() && !studioConnected()" class="panel wrap-row">
-      <span class="push">
-        {{ engine?.studioStopping ? '正在停止 Studio' : '请先完成属主登录，再管理本机引擎。' }}
-      </span>
+    <div v-if="!localOwner()" class="panel wrap-row">
+      <span class="push">请在本机工作区管理引擎。</span>
       <button v-if="route.page !== 'runtime'" class="secondary" @click="navigate('runtime')">运行环境</button>
     </div>
     <template v-else>
@@ -377,7 +302,6 @@ onBeforeUnmount(() => {
         :checking="checkingRelease || llamaBusy"
         :problem="llamaError"
         :expanded="expanded"
-        @studio="$emit('studio')"
         @configure="expanded = !expanded"
         @install="installLlama"
         @changed="$emit('changed')"
@@ -507,7 +431,12 @@ onBeforeUnmount(() => {
             <p class="hint" v-if="llama.job.reload_required">需重新加载模型。</p>
           </template>
           <div class="wrap-row" v-if="backend?.supported && !backend.env_backend && options.length">
-            <select aria-label="llama.cpp 后端" class="push" v-model="choice" :disabled="checkingBackend">
+            <select
+              aria-label="llama.cpp 后端"
+              class="push"
+              v-model="choice"
+              :disabled="checkingBackend || changing"
+            >
               <option
                 v-for="option in options"
                 :key="option.backend"
@@ -524,6 +453,8 @@ onBeforeUnmount(() => {
               class="secondary"
               :disabled="
                 checkingBackend ||
+                changing ||
+                checkingRelease ||
                 !selected?.available ||
                 (choice === backend.backend_request && backend.selection_applied)
               "
@@ -598,87 +529,6 @@ onBeforeUnmount(() => {
           </div>
         </template>
       </form>
-      <template v-if="studioConnected()">
-        <header class="row">
-          <h2 class="push">Studio 专属引擎</h2>
-          <button class="icon" aria-label="刷新引擎" title="刷新引擎" @click="readEngines">
-            <RefreshCw :size="15" />
-          </button>
-        </header>
-        <div class="error-box" v-if="enginesError">{{ enginesError }}</div>
-        <article v-for="en in engines" :key="en.engine" class="panel engine">
-          <div class="wrap-row">
-            <h3>{{ en.name }}</h3>
-            <span class="pill" :class="{ positive: en.installed }">
-              {{
-                en.in_use
-                  ? '使用中'
-                  : en.installed
-                    ? '已安装 ' + en.installed_version
-                    : en.unsupported_reason
-                      ? '不可用'
-                      : '未安装'
-              }}
-            </span>
-            <span class="push" />
-            <LoaderCircle v-if="current === en.engine" class="spin" :size="15" />
-            <button
-              v-if="en.job.state === 'running'"
-              class="secondary"
-              :disabled="!!current"
-              @click="perform(en, 'cancel')"
-            >
-              取消安装
-            </button>
-            <template v-else>
-              <button
-                v-if="en.can_rollback"
-                class="secondary"
-                :disabled="en.in_use || !!current"
-                @click="perform(en, 'rollback')"
-              >
-                <RotateCcw :size="14" />
-                回退
-              </button>
-              <button
-                v-if="!en.unsupported_reason"
-                class="secondary"
-                :disabled="en.in_use || !!current"
-                @click="perform(en, en.current ? 'repair' : en.installed ? 'update' : 'install')"
-              >
-                {{ en.current ? '修复' : en.installed ? '更新' : '安装' }} {{ en.version }}
-              </button>
-              <button
-                v-if="en.installed"
-                class="icon danger"
-                :disabled="en.in_use || !!current"
-                title="卸载引擎"
-                aria-label="卸载引擎"
-                @click="perform(en, 'remove')"
-              >
-                <Trash2 :size="15" />
-              </button>
-            </template>
-          </div>
-          <div class="meta">
-            <span>{{ en.formats.join(' / ') }}</span>
-            <span>{{ en.precisions.join(' / ') }}</span>
-            <span v-if="en.download_bytes">下载 {{ size(en.download_bytes) }}</span>
-          </div>
-          <p v-if="en.unsupported_reason" class="hint">{{ en.unsupported_reason }}</p>
-          <p v-if="en.job.message" :class="en.job.state === 'error' ? 'bad' : 'hint'">{{ en.job.message }}</p>
-          <progress
-            v-if="en.job.state === 'running'"
-            aria-label="安装进度"
-            :value="en.job.progress ?? undefined"
-            max="1"
-          />
-          <details v-if="en.job.activity || en.job.log?.length">
-            <summary>安装日志</summary>
-            <pre>{{ en.job.log?.join('\n') }} {{ en.job.activity }}</pre>
-          </details>
-        </article>
-      </template>
     </template>
   </section>
 </template>

@@ -39,10 +39,11 @@ var hfClient = &http.Client{Transport: func() *http.Transport {
 }}
 
 func (s *Service) auth(r *http.Request, endpoint string) (string, error) {
-	for _, k := range []string{"X-Unsloth-HF-Token", "X-HF-Token"} {
-		if v := r.Header.Get(k); v != "" {
-			return v, nil
+	if v := r.Header.Get("X-HF-Token"); v != "" {
+		if endpoint != recipeHub {
+			return "", errors.New("临时 Hub 令牌只允许发送到官方地址，请在数据源设置为镜像单独配置令牌")
 		}
+		return v, nil
 	}
 	tx, e := s.db.BeginTx(r.Context(), nil)
 	if e != nil {

@@ -27,7 +27,7 @@ func datasetService(t *testing.T) *Service {
 func datasetRequest(t *testing.T, s *Service, r *http.Request, status int) M {
 	t.Helper()
 	w := httptest.NewRecorder()
-	if !s.Handle(w, r, nil, 0) || w.Code != status {
+	if !s.Handle(w, r) || w.Code != status {
 		t.Fatalf("%s %s: status %d, want %d. Body %s", r.Method, r.URL.String(), w.Code, status, w.Body.String())
 	}
 	var v M

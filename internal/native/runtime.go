@@ -5,6 +5,8 @@ import (
 	"maps"
 	"net/http"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"time"
 )
 
@@ -66,6 +68,41 @@ func (s *Service) startIdle() {
 	}()
 }
 
+var modelAlias = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,95}$`)
+var stableModelSuffix = regexp.MustCompile(`-[0-9a-fA-F]{12}$`)
+
+// Aliases are cosmetic. Key grants always bind to the stable public model ID,
+// even after a rename or when an alias is reassigned to another model.
+func (s *Service) setModelAlias(m M) error {
+	id, alias := str(m, "id"), strings.TrimSpace(str(m, "alias"))
+	if _, ok := m["alias"].(string); !ok || id == "" || alias != "" && (!modelAlias.MatchString(alias) || stableModelSuffix.MatchString(alias)) {
+		return errors.New("别名限 1 至 96 个英文字母、数字、下划线、点或短横线，不能与系统模型 ID 冲突")
+	}
+	all := obj(s.get("bq_model_aliases", nil))
+	if alias == "" {
+		delete(all, id)
+	} else {
+		s.mu.Lock()
+		found := false
+		for _, srv := range s.models {
+			if !srv.stopping && srv.publicID() == id {
+				found = true
+			}
+		}
+		s.mu.Unlock()
+		if !found {
+			return errors.New("请先加载指定模型")
+		}
+		for k, v := range all {
+			if k != id && v == alias {
+				return errors.New("别名已由其他模型使用")
+			}
+		}
+		all[id] = alias
+	}
+	return s.set("bq_model_aliases", all)
+}
+
 func (s *Service) runtimeSettings(r *http.Request, m M) (any, error) {
 	if !s.owner() {
 		return nil, noAccess
@@ -110,6 +147,10 @@ func (s *Service) runtimeSettings(r *http.Request, m M) (any, error) {
 		s.mu.Unlock()
 	case "POST":
 		switch str(m, "action") {
+		case "alias":
+			if e := s.setModelAlias(m); e != nil {
+				return nil, e
+			}
 		case "probe_splash":
 			// Probe below, returning the same fields as the initial settings read.
 		case "probe":
@@ -150,6 +191,7 @@ func (s *Service) runtimeSettings(r *http.Request, m M) (any, error) {
 			out["splash_reason"] = err.Error()
 		}
 	}
+	out["aliases"] = obj(s.get("bq_model_aliases", nil))
 	out["python"] = s.mlxPython()
 	if err := checkPython(str(out, "python")); err != nil {
 		out["reason"] = err.Error()

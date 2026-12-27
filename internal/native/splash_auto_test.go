@@ -415,7 +415,7 @@ func TestSplashDamagedTarget(t *testing.T) {
 		for _, p := range []string{"inference/splash-preview", "inference/validate", "inference/estimate-memory", "inference/load"} {
 			// Include a valid prior approval even if the new preview was refused.
 			m := M{"engine": "splash", "model_path": id, "load_request_id": "bad", "splash_download": draftApproval(id, f.repo, "huggingface", mock.URL)}
-			res, e := s.inference(nil, httptest.NewRequest("POST", "/", nil), p, m, nil)
+			res, e := s.inference(nil, httptest.NewRequest("POST", "/", nil), p, m)
 			if e == nil || !strings.Contains(e.Error(), reason) || res != nil || requests.Load() != 0 {
 				t.Fatal(p, res, e, requests.Load())
 			}

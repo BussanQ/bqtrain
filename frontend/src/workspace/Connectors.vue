@@ -18,12 +18,12 @@ import {
   Wrench,
 } from 'lucide-vue-next'
 import SearchConfig from './SearchConfig.vue'
-import { studioConnected, api, confirmAction, copy, engine, external, notify } from '../api'
+import { nativeOwner, api, confirmAction, copy, external, notify } from '../api'
 import { errorText, esc, useLoad, useAction } from './common'
 import Blank from './Blank.vue'
 import Sheet from './Sheet.vue'
 import ConnectorForm from './ConnectorForm.vue'
-const native = computed(() => !studioConnected())
+const native = computed(() => nativeOwner())
 const base = '/api/mcp/servers'
 const current = ref('mine'),
   search = ref(''),
@@ -191,7 +191,7 @@ function signIn(s: any) {
     chosen.value = s
     oauthError.value = pendingCode.value = ''
     flow.value = await api(path(s) + '/oauth/start', {
-      callback_url: engine.value?.origin + base + '/oauth/callback',
+      callback_url: 'http://127.0.0.1' + base + '/oauth/callback',
     })
     modal.value = 'oauth'
     follow()
@@ -285,7 +285,7 @@ function importLocal(s: any) {
       </div>
     </div>
     <SearchConfig v-if="native" />
-    <p class="hint" v-if="native">本机连接独立保存。添加后请刷新工具并检查权限。OAuth、目录导入和内置应用可在手动启动 Studio 后使用。</p>
+    <p class="hint" v-if="native">本机连接独立保存。添加后请刷新工具并检查权限。请使用令牌或本机命令配置连接。</p>
     <div class="tabs-row" v-if="!native">
       <button
         v-for="(v, k) in { mine: '我的连接', catalog: '应用目录', tools: '本地工具' }"

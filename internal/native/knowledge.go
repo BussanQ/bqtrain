@@ -272,6 +272,8 @@ func (s *Service) retrieve(ctx context.Context, m M, budget int) ([]M, error) {
 	if m["min_score"] == nil {
 		threshold, _ = m["autoinject_min_score"].(float64)
 	}
+	cfg := obj(s.get(embeddingSetting, nil))
+	semantic := m["mode"] != "lexical" && str(cfg, "id") != ""
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
 		return nil, e
@@ -298,7 +300,10 @@ func (s *Service) retrieve(ctx context.Context, m M, budget int) ([]M, error) {
 			contexts[token] = docs
 		}
 		v := embed(tokens, contexts)
-		chunks, e := rows(tx, "SELECT c.id chunkId,d.id documentId,filename,content text,embedding,s.doc IS NOT NULL downloadable FROM bq_chunks c JOIN bq_documents d ON d.id=c.doc LEFT JOIN bq_project_sources s ON s.doc=d.id WHERE d.scope=? ORDER BY c.rowid", scope)
+		chunks, e := rows(tx, `SELECT c.id chunkId,d.id documentId,filename,content text,embedding,
+        s.doc IS NOT NULL downloadable,x.value semantic FROM bq_chunks c JOIN bq_documents d ON d.id=c.doc
+        LEFT JOIN bq_project_sources s ON s.doc=d.id
+        LEFT JOIN bq_semantic_vectors x ON x.chunk=c.id AND x.model=? WHERE d.scope=? ORDER BY c.rowid`, cfg["id"], scope)
 		if e != nil {
 			return nil, e
 		}
@@ -308,6 +313,9 @@ func (s *Service) retrieve(ctx context.Context, m M, budget int) ([]M, error) {
 			}
 			blob, _ := ch["embedding"].([]byte)
 			delete(ch, "embedding")
+			if !semantic {
+				delete(ch, "semantic")
+			}
 			ch["downloadable"] = num(ch, "downloadable") == 1
 			score := v.cosine(blob)
 			if m["mode"] == "hybrid" || m["mode"] == "lexical" {
@@ -318,16 +326,25 @@ func (s *Service) retrieve(ctx context.Context, m M, budget int) ([]M, error) {
 					}
 				}
 				lexical := float64(matches) / float64(max(1, len(tokens)))
-				if m["mode"] == "lexical" {
+				if semantic || m["mode"] == "lexical" {
 					score = lexical
 				} else {
 					score = .7*score + .3*lexical
 				}
 			}
-			if score > 0 && score >= threshold {
+			if semantic || score > 0 && score >= threshold {
 				ch["score"] = score
 				hits = append(hits, ch)
 			}
+		}
+	}
+	if e = tx.Commit(); e != nil {
+		return nil, e
+	}
+	if semantic {
+		hits, e = s.semanticHits(ctx, cfg, query, hits, m["mode"] == "hybrid", threshold)
+		if e != nil {
+			return nil, e
 		}
 	}
 	sort.SliceStable(hits, func(i, j int) bool { return hits[i]["score"].(float64) > hits[j]["score"].(float64) })
@@ -369,8 +386,8 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 			return s.projectLinks(ctx, r.URL.Query().Get("scope_id"))
 		}
 		return M{"linkedFolders": []M{}}, nil
-	case "reembed":
-		return nil, nil
+	case "reembed", "reembed/cancel":
+		return s.reembed(r, path)
 	case "search":
 		budget := num(m, "budget_bytes")
 		if budget <= 0 || budget > 16384 {
@@ -469,7 +486,7 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 		return M{"ok": true}, e
 	}
 	if len(parts) != 3 || parts[2] != "documents" {
-		return nil, errors.New("此操作需要手动启动 Studio")
+		return nil, errors.New("此知识库操作不可用")
 	}
 	scope := strings.Join(parts[:2], "/")
 	if !scopeExists(tx, scope) {

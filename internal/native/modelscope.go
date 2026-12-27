@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-// Public repository IDs in Studio's modelscope_pages browser contract.
+// Public repository IDs for the curated ModelScope pages.
 // A same-ID entry overrides an organization-wide rename.
 //
 //go:embed modelscope_pages.json
@@ -251,7 +251,7 @@ func msSearch(ctx context.Context, w http.ResponseWriter, kind string, q url.Val
 	case "lastModified", "createdAt":
 		params.Set("sort", "last_modified")
 	}
-	// Like Studio, sort the first two recently updated pages by creation
+	// Sort the first two recently updated pages by creation
 	// time. For sparse filters, scan at most four pages per user request.
 	newest := order == "createdAt" && page == 1 && params.Get("search") == ""
 	pages := 1

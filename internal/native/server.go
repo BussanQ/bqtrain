@@ -21,7 +21,7 @@ import (
 	"strings"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 
 	"github.com/shirou/gopsutil/v4/mem"
 )
@@ -113,9 +113,9 @@ func (s *Service) resident(id string) *server {
 	return nil
 }
 
-func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m M, c *studio.Client) (any, error) {
+func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m M) (any, error) {
 	if strings.HasPrefix(p, "inference/chat-runs") || p == "inference/chat/completions" || p == "/v1/chat/completions" || p == "inference/chat/count_tokens" || p == "inference/cancel" || p == "inference/active-generations" {
-		return s.chat(w, r, p, m, c)
+		return s.chat(w, r, p, m)
 	}
 	if strings.HasPrefix(p, "picker/chat-template/") {
 		m["engine"] = r.URL.Query().Get("engine")
@@ -133,7 +133,7 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			return s.confirmTool(p, m)
 		}
 		// A desktop approval applies to one call. Never upgrade an approval
-		// into Studio's unrestricted session-wide full-access mode.
+		// into unrestricted session-wide access.
 		if m["permission_mode"] != nil || m["bypass_permissions"] == true {
 			return nil, errors.New("请逐次允许或拒绝工具调用")
 		}
@@ -163,22 +163,16 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 				prefs, _ := resolveOverride(all, v.path, v.q, v.repo)
 				if !included[v.path] && !v.partial && (v.format != "gguf" || companion(v.path) == "") {
 					row := s.describeWith(v, M{"id": v.path, "display_name": name, "quant": v.q, "loaded": false, "task": "text-generation", "is_gguf": v.format == "gguf"}, prefs, global)
-					if c != nil && v.format != "gguf" && v.format != "mlx" && row["engine"] != "splash" && row["engine"] != "mlx-lm" {
-						continue
-					}
 					if obj(row["capabilities"])["can_chat"] != false {
 						rows = append(rows, row)
 					}
 				}
 			}
 		}
-		return M{"object": "list", "data": merged(c, r, "data", rows)}, nil
+		return M{"object": "list", "data": rows}, nil
 	case "inference/status":
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		if len(s.models) == 0 && c != nil {
-			return nil, pass
-		}
 		ids, qs := []string{}, []any{}
 		out := M{"loaded": len(s.models) > 0, "is_gguf": len(s.models) > 0, "loading": s.loading != nil}
 		for i, srv := range s.models {
@@ -208,9 +202,6 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		if s.loading != nil {
 			return s.loading.progress, nil
 		}
-		if c != nil {
-			return nil, pass
-		}
 		return M{"phase": "idle", "fraction": 0}, nil
 	case "inference/unload":
 		if r.Method != "POST" || id == "" {
@@ -224,9 +215,6 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 				return M{"status": "cancelled"}, nil
 			}
 			s.mu.Unlock()
-			if m["engine"] != "splash" && !gguf(id) && c != nil {
-				return nil, pass
-			}
 			return nil, errors.New("没有匹配的加载任务")
 		}
 		srv := s.resident(id)
@@ -244,8 +232,6 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		s.mu.Unlock()
 		if srv != nil {
 			<-srv.done
-		} else if !gguf(id) && c != nil {
-			return nil, pass
 		}
 		return M{"status": "unloaded"}, nil
 	case "picker/validate-chat-template":
@@ -326,7 +312,7 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			return M{"valid": true, "engine": "splash", "context_length": window(info), "context_estimated": true, "is_gguf": v.format == "gguf", "is_vision": false, "warning": "预检通过。Splash 加载时校验张量和模板，并根据 Metal 预算确定可用上下文。"}, nil
 		}
 		checkpoint, known := s.checkpoint(id, q)
-		if choice == "mlx-lm" && known && checkpoint.nativeMLX(choice) && m["is_lora"] != true {
+		if (choice == "mlx-lm" || choice == "transformers") && known && checkpoint.supportsTextEngine(choice) && (m["is_lora"] != true || checkpoint.format == "adapter") {
 			if m["use_saved_settings"] == true {
 				m["n_parallel"] = 1
 			}
@@ -343,11 +329,18 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			if err := checkMLX(checkpoint, info, m); err != nil {
 				return nil, err
 			}
-			out := M{"valid": true, "engine": "mlx-lm", "context_length": window(info), "context_estimated": num(info, "context_length") == 0}
-			if _, err := probeMLX(r.Context(), s.mlxPython()); err != nil {
+			out := M{"valid": true, "engine": choice, "context_length": window(info), "context_estimated": num(info, "context_length") == 0}
+			if choice == "transformers" {
+				if hostenv.Interpreter(s.root, s.cfg) == "" {
+					out["warning"] = "请在运行环境中配置训练 Python"
+				}
+			} else if _, err := probeMLX(r.Context(), s.mlxPython()); err != nil {
 				out["warning"] = err.Error()
 			}
 			return out, nil
+		}
+		if choice == "transformers" {
+			return nil, errors.New("Transformers 需要本地 Safetensors 文本模型")
 		}
 		if choice == "mlx-lm" {
 			return nil, errors.New("独立 mlx-lm 需要本地 MLX 文本模型或兼容的 Safetensors 目录")
@@ -358,14 +351,7 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			return nil, errors.New("llama.cpp 需要 GGUF 权重")
 		}
 		if !localGGUF && !gguf(id) && choice != "llama.cpp" {
-			// Route only a deliberate non-GGUF selection to Studio. A missing
-			// path or a stale status/request identifier must not launch it.
-			if isRepo || m["is_lora"] == true || strings.HasSuffix(id, ".safetensors") {
-				r.Header.Set("X-BQ-Studio", "1")
-			} else if info, err := os.Stat(id); err == nil && info.IsDir() && filepath.IsAbs(id) {
-				r.Header.Set("X-BQ-Studio", "1")
-			}
-			return nil, pass
+			return nil, errors.New("请选择已下载的文本模型目录或 GGUF 文件，并配置对应引擎")
 		}
 		if choice != "llama.cpp" {
 			return nil, errors.New("GGUF 需要 llama.cpp 引擎")
@@ -438,6 +424,9 @@ func (s *Service) loadNative(r *http.Request, id, q string, m M, checkpoint *wei
 		engine = "splash"
 	} else if checkpoint != nil {
 		engine = "mlx-lm"
+		if m["engine"] == "transformers" {
+			engine = "transformers"
+		}
 	}
 	if current := s.resident(id); current != nil && engine == current.engine && (q == "" || current.q == q) && m["force_reload"] != true {
 		out := current.row()
@@ -455,15 +444,28 @@ func (s *Service) loadNative(r *http.Request, id, q string, m M, checkpoint *wei
 	if checkpoint != nil {
 		v := *checkpoint
 		info, _ := v.metadata()
+		if base, _ := v.adapterBase(); base != "" {
+			original, ok := checkpointWeight(base, "custom", "", "")
+			if !ok || !original.supportsTextEngine(engine) || original.format == "adapter" || original.partial {
+				return nil, errors.New("请先下载适配器对应的完整本地基座")
+			}
+			v.parts = append(v.parts, original.parts...)
+			v.size += original.size
+		}
 		if err := checkMLX(v, info, m); err != nil {
 			return nil, err
 		}
 		py := s.mlxPython()
-		if _, err := probeMLX(ctx, py); err != nil {
+		if engine == "transformers" {
+			py = hostenv.Interpreter(s.root, s.cfg)
+			if py == "" {
+				return nil, errors.New("请在运行环境中配置训练 Python")
+			}
+		} else if _, err := probeMLX(ctx, py); err != nil {
 			return nil, err
 		}
 		srv := newResident(id, q, v, info, m)
-		srv.engine = "mlx-lm"
+		srv.engine = engine
 		return s.activate(ctx, job, srv, py, []string{str(m, "chat_template_override")}, v, m)
 	}
 	dir, _ := s.engineDir()
@@ -855,7 +857,7 @@ func (srv *server) do(ctx context.Context, path string, body M) (*http.Response,
 type logTail struct{ last string }
 
 func (t *logTail) Write(b []byte) (int, error) {
-	if line := studio.SafeLine(string(b)); line != "" {
+	if line := hostenv.SafeLine(string(b)); line != "" {
 		t.last = line
 	}
 	return len(b), nil
@@ -887,10 +889,10 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 			bin += ".exe"
 		}
 		cmd = exec.CommandContext(lifetime, join(dir, bin), append(args, "--host", "127.0.0.1", "--port", strconv.Itoa(port))...)
-		if srv.engine == "mlx-lm" {
-			cmd = exec.CommandContext(lifetime, dir, "-IB", "-c", mlxWorker, srv.file, srv.alias, strconv.Itoa(srv.ctx), strconv.Itoa(port))
+		if srv.engine == "mlx-lm" || srv.engine == "transformers" {
+			cmd = exec.CommandContext(lifetime, dir, "-IB", "-c", inferenceWorker, srv.file, srv.alias, strconv.Itoa(srv.ctx), strconv.Itoa(port), srv.engine)
 			cmd.Stdin = strings.NewReader(args[0])
-			cmd.Env = append(mlxEnv(), "BQ_MLX_KEY="+srv.key)
+			cmd.Env = append(mlxEnv(), "BQ_MODEL_KEY="+srv.key)
 		} else {
 			cmd.Dir = dir
 			for _, v := range os.Environ() {

@@ -12,7 +12,7 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-vue-next'
-import { api, copy, desktop, external, confirmAction, navigate, notify, studioConnected } from '../api'
+import { api, copy, desktop, external, confirmAction, navigate, notify } from '../api'
 import { esc, lines, useAction, useLoad, errorText } from './common'
 import Sheet from './Sheet.vue'
 import Blank from './Blank.vue'
@@ -101,7 +101,7 @@ const filtered = computed(() =>
 const models = computed(() =>
   choices.value.filter((id) => id.toLowerCase().includes(filter.value.toLowerCase()))
 )
-const labels: Record<string, string> = { custom: '自定义兼容接口', unsloth_studio: '远程 Studio' }
+const labels: Record<string, string> = { custom: '自定义兼容接口' }
 const path = (p: any) => root + esc(p.id)
 const method = computed(() => (edit.value?.auth_kind === 'github_oauth' ? 'github' : 'oauth'))
 let timer = 0
@@ -183,9 +183,7 @@ async function credentials() {
     api_type: apiType.value,
     extra_headers: extra,
     encrypted_api_key:
-      key.value.trim() && !clearKey.value ? await (catalog.value?.native && apiType.value !== 'systemone'
-        ? desktop().EncryptCredential(key.value.trim())
-        : desktop().EncryptStudioCredential(key.value.trim())) : undefined,
+      key.value.trim() && !clearKey.value ? await desktop().EncryptCredential(key.value.trim()) : undefined,
   }
 }
 function checkConnection(fetchModels = false) {
@@ -339,10 +337,6 @@ function setAll(all: boolean) {
       </div>
     </div>
     <p class="hint">接入云端模型、本地 Ollama 或兼容 OpenAI 的服务，在对话、多媒体、任务与翻译中使用。</p>
-    <p v-if="!studioConnected()" class="hint">
-      本机可直接使用以下兼容接口。其他提供商与账户登录需要
-      <button @click="navigate('runtime')">启动 Studio</button>
-    </p>
     <p v-if="error" class="failure">{{ error }}</p>
     <template v-else-if="saved.length">
       <section class="panel stack" v-for="p in saved" :key="p.id">
@@ -356,8 +350,7 @@ function setAll(all: boolean) {
               {{ p.shared_by_owner ? '· 共享连接' : '' }}
             </span>
           </div>
-          <button v-if="p.native === false && !studioConnected()" @click="navigate('runtime')">需要 Studio</button>
-          <template v-else-if="!p.shared_by_owner">
+          <template v-if="!p.shared_by_owner">
             <label class="check">
               <input
                 type="checkbox"
@@ -496,7 +489,7 @@ function setAll(all: boolean) {
             清除已存密钥
           </label>
           <label
-            v-if="['openai', 'custom', 'qwen', 'deepseek', 'vllm', 'azure', 'llama_cpp', 'ollama', 'unsloth_studio'].includes(kind)"
+            v-if="['openai', 'custom', 'qwen', 'deepseek', 'vllm', 'azure', 'llama_cpp', 'ollama'].includes(kind)"
           >
             请求协议
             <select v-model="apiType">
@@ -516,7 +509,7 @@ function setAll(all: boolean) {
           </div>
         </template>
         <p v-else-if="isSubscription" class="callout">
-          保存后使用供应商的登录页面完成授权。该连接由当前 Studio 运行时管理。
+          保存后使用供应商的登录页面完成授权。
         </p>
         <p v-if="catalog.native" class="hint">测试连接仅使用通用模型，可能产生费用。附加请求头仅用于非敏感信息。</p>
         <div v-if="result" :class="result.success ? 'callout' : 'failure'">{{ result.message }}</div>

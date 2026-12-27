@@ -14,7 +14,7 @@ import {
 } from './config.ts'
 import { mediaParams, useMediaParams, deployment, suggestedSteps } from './media.ts'
 import { validate } from './validation.ts'
-import { resetDeviceChoices } from './resources.ts'
+import { resetDeviceChoices, trainingBackend, cpuOptimizer } from './resources.ts'
 import { csv, duration, mediaDetail, metrics, safeConfig } from './metrics.ts'
 import { issue, localLoraId, options, plan, requestFor } from './exporting.ts'
 
@@ -23,7 +23,7 @@ const setup = () => {
   applyRoute(f, { model: 'org/model', dataset: 'org/corpus' })
   return f
 }
-const exportSetup = () => ({ ...options(), checkpoint: '/studio/outputs/course' })
+const exportSetup = () => ({ ...options(), checkpoint: '/workspace/outputs/course' })
 
 test('all training, history and export Vue templates compile after formatting', () => {
   const dir = new URL('./', import.meta.url)
@@ -97,8 +97,7 @@ test('secrets and custom code approval are excluded from saved presets and resto
   assert.equal(restored.trustFingerprint, '')
   assert.equal(restored.hfToken, '')
   assert(validate(restored).some((i) => i.message.includes('S3')))
-  assert.deepEqual(headers(' a '), { 'X-Unsloth-HF-Token': 'a' })
-  assert.deepEqual(headers(' a ', 'export'), { 'X-HF-Token': 'a' })
+  assert.deepEqual(headers(' a '), { 'X-HF-Token': 'a' })
   assert.deepEqual(headers(' '), {})
 })
 test('presets accept only supported fields and retain explicit zero and false', () => {
@@ -140,7 +139,12 @@ test('embedding and decision training avoid unused chat and quantization setting
   f.manualMapping = true
   f.mapping = { q: 'user', a: 'assistant' }
   f.mode = 'embedding'
-  assert(validate(f, 'mlx').some((e) => e.message.includes('嵌入')))
+  assert.equal(trainingBackend(f, 'mlx'), 'cpu')
+  assert.deepEqual(validate(f, 'cpu'), [])
+  assert.equal(trainPayload(f).load_in_4bit, false)
+  f.objective = 'cpt'
+  assert(validate(f, 'cpu').some((e) => e.message.includes('嵌入')))
+  f.objective = 'sft'
   f.mode = 'decision'
   f.decisionLayout = 'laya'
   f.p.model_subfolder = 'default'
@@ -265,10 +269,14 @@ test('diffusion configuration uses distinct fields and step basis with no approv
   assert.equal(again.media.snr_gamma, null)
   assert.equal(again.media.gradient_checkpointing, false)
   assert.deepEqual(validate(again, 'mlx'), [])
-  again.media.model_family = 'flux.1'
-  assert(validate(again, 'mlx').some((i) => i.message.includes('SDXL')))
-  assert(validate(again, 'cpu').some((i) => i.message.includes('SDXL')))
-  assert.deepEqual(validate(again, 'xpu'), [])
+  again.media.model_family = 'flux'
+  assert.equal(trainingBackend(again, 'mlx'), 'cpu')
+  assert.deepEqual(validate(again, 'cpu'), [])
+  again.media.resolution = 72
+  assert(validate(again, 'cpu').some((i) => i.message.includes('16')))
+  again.media.model_family = 'wan'
+  again.media.num_frames = 16
+  assert(validate(again, 'cpu').some((i) => i.message.includes('帧数')))
 })
 test('sparse metrics keep the correct step axis and repeated final values are coalesced', () => {
   const result = metrics(
@@ -307,7 +315,7 @@ test('sparse metrics keep the correct step axis and repeated final values are co
   })
   assert.deepEqual(metrics(media.metrics).video_loss, [[5, 0.2]])
 })
-test('multi-format export isolates output paths, omits credentials from summaries and honors explicit consent', () => {
+test('multi-format export isolates output paths, credentials and calibration inputs', () => {
   const f = exportSetup()
   Object.assign(f, {
     hf: 'secret',
@@ -328,18 +336,37 @@ test('multi-format export isolates output paths, omits credentials from summarie
   const req = requestFor(f)
   assert(req.kind === 'run')
   assert(!JSON.stringify(req.body.summary).includes('secret'))
-  assert.equal(req.body.merged[1].install_missing_dependencies, false)
+  assert(!Object.hasOwn(req.body.merged[1], 'install_missing_dependencies'))
   assert.equal(req.body.gguf?.imatrix, true)
   assert.equal(req.body.lora?.adapter_format, 'peft')
   assert.equal(req.body.lora?.repo_id, 'owner/model-lora')
   assert.equal(req.body.load.trust_remote_code, true)
-  const consent = requestFor(f, true)
-  assert(consent.kind === 'run')
-  assert.equal(consent.body.merged[1].install_missing_dependencies, true)
-  assert.equal(consent.body.merged[0].install_missing_dependencies, false)
+  f.methods = ['torchao_int8', 'fp8_static']
+  assert.match(issue(f), /本地量化校准数据/)
+  f.calibrationFile = '/local/calib.jsonl'
+  assert.equal(issue(f, { device_backend: 'mlx' }), '')
+  const compress = requestFor(f)
+  assert(compress.kind === 'run')
+  assert(!Object.hasOwn(compress.body.merged[0], 'calibration_dataset'))
+  assert.equal(compress.body.merged[1].calibration_dataset, f.calibrationFile)
+  assert.equal(compress.body.merged[1].num_calibration_samples, 128)
   f.methods = ['qat']
   f.reap = true
   assert.match(issue(f), /QAT/)
+})
+test('expert pruning requires explicit calibration data and leaves standalone adapters unchanged', () => {
+  const f = exportSetup()
+  Object.assign(f, { merged: true, reap: true, samples: 8 })
+  assert.match(issue(f), /校准文件/)
+  f.dataset = '/local/calibrate.jsonl'
+  assert.match(issue(f, undefined, { num_experts: 8, top_k: 7 }), /剩余专家数/)
+  assert.equal(issue(f, undefined, { num_experts: 8, top_k: 2 }), '')
+  const req = requestFor(f)
+  assert(req.kind === 'run')
+  assert.deepEqual(req.body.merged[0].reap, { dataset: f.dataset, num_calibration_samples: 8, sparsity: 0.25 })
+  assert(!Object.hasOwn(req.body.lora!, 'reap'))
+  assert.match(plan(f)[0].label, /REAP/)
+  assert.doesNotMatch(plan(f)[1].label, /REAP/)
 })
 test('dedicated exports are bound to a checkpoint or local LoRA and cannot inherit stale publication flags', () => {
   const f = exportSetup()
@@ -354,13 +381,15 @@ test('dedicated exports are bound to a checkpoint or local LoRA and cannot inher
   f.loraId = 'styles'
   const media = requestFor(f)
   assert.equal(media.kind, 'diffusion')
-  assert.deepEqual(media.body, { save_directory: 'styles-export', lora_id: 'styles' })
+  assert.ok(media.body.op_id)
+  assert.deepEqual(media.body, { op_id: media.body.op_id, save_directory: 'styles-export', lora_id: 'styles' })
   assert.equal(localLoraId('/outputs/styles.safetensors', []), 'styles')
   f.source = 'q4nx'
   f.ggufFile = '/models/model.gguf'
   f.base = 'nearby/base'
   const q = requestFor(f)
   assert(q.kind === 'q4nx' && 'gguf_path' in q.body)
+  assert.ok(q.body.op_id && q.body.op_id !== media.body.op_id)
   assert.equal(q.body.gguf_path, f.ggufFile)
   assert(!Object.hasOwn(q.body, 'push_to_hub'))
   f.directory = '../outside'
@@ -419,4 +448,33 @@ test('media recipes round-trip only supported settings and deploy to the family 
     suggestedSteps(f, family, { name: 'qa', path: 'qa', image_count: 0, clip_count: 20, caption_count: 0 }),
     25
   )
+})
+
+test('the displayed backend matches the worker and preserves CPU optimizers', () => {
+  const f = setup()
+  assert.equal(trainingBackend(f, 'mlx'), 'mlx')
+  f.objective = 'dpo'
+  assert.equal(trainingBackend(f, 'mlx'), 'cpu')
+  assert.equal(trainingBackend(f, 'cuda'), 'cuda')
+  f.mode = 'vision'
+  f.objective = 'sft'
+  assert.equal(trainingBackend(f, 'mlx'), 'cpu')
+  assert.equal(cpuOptimizer('sgd'), 'sgd')
+  assert.equal(cpuOptimizer('adafactor'), 'adafactor')
+  assert.equal(cpuOptimizer('adamw_8bit'), 'adamw_torch')
+})
+
+test('DDP plans count all replicas and use CPU on an Apple host only when requested', () => {
+  const f = setup()
+  f.p.parallel_mode = 'ddp'
+  assert.equal(trainingBackend(f, 'mlx'), 'cpu')
+  assert.equal(trainPayload(f).cpu_processes, 2)
+  assert.deepEqual(validate(f, 'cpu'), [])
+  f.p.cpu_processes = 1
+  assert(validate(f, 'cpu').some((e) => e.message.includes('进程数')))
+  f.p.offload_layers = 'auto'
+  assert(validate(f, 'cuda').some((e) => e.message.includes('DDP')))
+  resetDeviceChoices(f, 'mlx')
+  assert.equal(trainingBackend(f, 'mlx'), 'mlx')
+  assert(!Object.hasOwn(trainPayload(f), 'cpu_processes'))
 })

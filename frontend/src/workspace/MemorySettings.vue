@@ -63,7 +63,7 @@ function refresh() {
       <div class="between">
         <div>
           <h3>将当前日期加入提示词</h3>
-          <p class="hint">由 Studio 在生成时提供日期信息。</p>
+          <p class="hint">由 BQTrain 在生成时提供日期信息。</p>
         </div>
         <input
           type="checkbox"
@@ -82,7 +82,10 @@ function refresh() {
           启用
         </label>
       </div>
-      <p class="hint mono">{{ instructions.path }}</p>
+      <label class="check">
+        <input type="checkbox" v-model="instructions.share_external" />
+        使用外部模型时也发送全局指令
+      </label>
       <textarea
         v-model="instructions.text"
         :disabled="instructions.locked_by_environment"
@@ -94,7 +97,13 @@ function refresh() {
         <button
           class="primary"
           :disabled="busy || length > instructions.max_bytes || instructions.locked_by_environment"
-          @click="commit('chat-memory', { enabled: instructions.enabled, text: instructions.text })"
+          @click="
+            commit('chat-memory', {
+              enabled: instructions.enabled,
+              text: instructions.text,
+              share_external: !!instructions.share_external,
+            })
+          "
         >
           保存指令
         </button>
@@ -113,6 +122,15 @@ function refresh() {
           启用记忆
         </label>
       </div>
+      <label class="check">
+        <input
+          type="checkbox"
+          :checked="m.share_external"
+          :disabled="busy"
+          @click.prevent="patch({ share_external: !m.share_external })"
+        />
+        使用外部模型时也发送此处记忆
+      </label>
       <p class="hint">允许模型在后续对话中使用保存的事实。请避免将密钥和其他敏感数据存入记忆。</p>
       <div class="tools">
         <select

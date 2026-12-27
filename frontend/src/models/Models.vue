@@ -21,7 +21,7 @@ import {
   Search,
   Unplug,
 } from 'lucide-vue-next'
-import { api, confirmAction, engine, navigate, notify, pick, route, studioConnected } from '../api'
+import { api, confirmAction, engine, navigate, notify, pick, route } from '../api'
 import {
   errorText,
   infrastructure,
@@ -177,7 +177,7 @@ async function refresh() {
   }
   const [local, trained, gguf, cached, residents, pins, hidden] = await Promise.all([
     read<LocalList>('本地文件', '/api/hub/local'),
-    read<LocalList>('微调与导出', '/api/hub/unsloth-models'),
+    read<LocalList>('微调与导出', '/api/hub/training-models'),
     read<{ cached: CachedModel[]; scan_confirmed?: boolean }>('量化缓存', '/api/hub/cached-gguf'),
     read<{ cached: CachedModel[]; scan_confirmed?: boolean }>('权重缓存', '/api/hub/cached-models'),
     read<{ data: Resident[] }>('已加载模型', '/api/inference/loaded-models'),
@@ -237,7 +237,7 @@ async function unload(row: Resident) {
   }
 }
 async function add() {
-  if (engine.value?.config.remote || engine.value?.platform === 'windows') {
+  if (engine.value?.platform === 'windows') {
     folderDialog.value = true
     return
   }
@@ -266,9 +266,6 @@ function fromRoute() {
   }
 }
 watch(() => route.key, fromRoute)
-watch(studioConnected, () => {
-  if (route.page === 'models') void refresh()
-})
 let seen = false
 onMounted(() => {
   fromRoute()
@@ -406,7 +403,7 @@ onActivated(() => {
           </div>
         </div>
         <div v-for="row in filtered.slice(0, count)" :key="localKey(row)" class="entry" @dblclick="showLocal(row)">
-          <span class="mark"><component :is="row.source === 'unsloth' ? History : Box" :size="18" /></span>
+          <span class="mark"><component :is="row.source === 'bqtrain' ? History : Box" :size="18" /></span>
           <div class="push">
             <button class="title" @click="showLocal(row)" :title="row.path">{{ row.display_name }}</button>
             <div class="meta">
@@ -481,7 +478,7 @@ onActivated(() => {
     />
     <Downloads v-else-if="tab === 'downloads'" :queue="queue" />
     <Engines v-else-if="route.page === 'models'"
-      :key="[engine?.base, engine?.pid, engine?.managedLogin, engine?.ownerLocked, engine?.studioLogin, engine?.studioStopping].join()"
+      :key="engine?.base"
       @changed="refresh" />
     <ModelDialog
       v-if="selected"

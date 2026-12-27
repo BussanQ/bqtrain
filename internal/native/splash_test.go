@@ -33,7 +33,7 @@ func TestSplashPreflight(t *testing.T) {
 		t.Fatal("missing dependency")
 	}
 	req := httptest.NewRequest("POST", "/", nil)
-	if _, err := s.inference(nil, req, "inference/load", M{"engine": "splash", "model_path": "org/missing"}, nil); err == nil || err == pass || req.Header.Get("X-BQ-Studio") != "" {
+	if _, err := s.inference(nil, req, "inference/load", M{"engine": "splash", "model_path": "org/missing"}); err == nil || err == pass {
 		t.Fatal("unavailable model delegated", err)
 	}
 
@@ -59,7 +59,7 @@ func TestSplashPreflight(t *testing.T) {
 	if err := s.set(overrides, M{dir: M{"engine": "splash", "splash_draft": draft}}); err != nil {
 		t.Fatal(err)
 	}
-	if why := s.taskStudioReason(s.db, M{"model": dir}); why != "" {
+	if why := s.taskUnavailableReason(s.db, M{"model": dir}); why != "" {
 		t.Fatal(why)
 	}
 	if srv := (&server{engine: "splash", format: "mlx"}).row(); srv["is_gguf"] != false {

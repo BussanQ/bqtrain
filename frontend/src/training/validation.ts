@@ -29,9 +29,12 @@ export function validate(f: TrainForm, device = '', cap?: Capability, features?:
   if (!(media ? m.base_model : p.model_name).trim()) fail(0, '请选择模型或填写模型标识。')
   if (!dataName(f)?.trim()) fail(1, '请选择训练数据集。')
   if (media) {
-    if ((mlx || cpu) && m.model_family && m.model_family !== 'sdxl') fail(0, '当前设备仅支持 SDXL 扩散训练。')
+    if (m.model_family === 'wan' && (!integer(m.num_frames, 5, 129) || (m.num_frames - 1) % 4 !== 0))
+      fail(2, '视频采样帧数应在 5 到 129 之间，且为 4 的倍数加 1。')
+    if (['flux', 'sd3', 'wan'].includes(m.model_family) && m.resolution % 16 !== 0)
+      fail(2, '此模型的分辨率应为 16 的倍数。')
     if (!m.output_dir.trim()) fail(0, '请指定输出目录。')
-    if (/(?:^|[\\/])\.\.(?:[\\/]|$)/.test(m.output_dir)) fail(0, '输出路径不能包含上级目录。')
+    if (/[\\/]/.test(m.output_dir) || /^\./.test(m.output_dir)) fail(0, '请填写单个新目录名，不能以点开头。')
     if (!integer(m.resolution, 64, 2048) || m.resolution % 8) fail(2, '图像分辨率需为 64 到 2048 间的 8 的倍数。')
     if (f.bySteps ? !integer(m.train_steps, 1, 100000) : !integer(m.num_epochs, 1, 1000))
       fail(2, '请填写有效的训练步数或轮数。')
@@ -58,15 +61,24 @@ export function validate(f: TrainForm, device = '', cap?: Capability, features?:
     return issues
   }
   const full = objective === 'full'
-  if (!integer(p.max_seq_length, 1, 2000000)) fail(0, '序列长度应为 1 到 2,000,000 之间的整数。')
+  if (!integer(p.max_seq_length, 2, 2000000)) fail(0, '序列长度应为 2 到 2,000,000 之间的整数。')
   if (rl && mode !== 'text') fail(0, '偏好训练与 GRPO 目前仅支持文本模式。')
-  if (rl && (mlx || cpu)) fail(0, '当前设备不支持偏好训练或 GRPO，请使用常规微调或切换到 GPU 服务。')
-  if (cpu && mode !== 'text') fail(0, 'CPU 训练目前仅支持文本。')
-  if (mlx && mode === 'embedding') fail(0, 'MLX 目前不支持嵌入模型训练。')
+  if (objective === 'grpo' && (mlx || cpu) && f.grpo.use_vllm) fail(2, 'vLLM 生成需要 CUDA，请关闭 vLLM。')
+
+  if ((mlx || cpu) && (p.model_format === 'gguf' || /[.-]gguf$/i.test(p.model_name)))
+    fail(0, 'GGUF 训练需要 CUDA 和 Unsloth，请选择 Safetensors 模型。')
   if (mode === 'embedding' && objective === 'cpt') fail(0, '嵌入模型支持 LoRA 和全量微调。')
   if (mode === 'decision' && p.decision_head === 'd1' && device && !mlx)
     fail(0, 'd1 仅支持 Apple Silicon 上的 LFM3-VL 和 LFM3-Omni。')
-  if (mode === 'decision' && (objective === 'cpt' || f.resume)) fail(0, '决策模型不支持继续预训练或断点恢复。')
+  if (mode === 'decision' && objective === 'cpt') fail(0, '决策模型不支持继续预训练。')
+  if (mode === 'decision' && p.decision_head && cpu) fail(0, '结构化决策训练需要 MLX 或 CUDA。')
+  if (
+    mode === 'decision' &&
+    p.decision_head === 'clef' &&
+    set(p.decision_head_width) &&
+    (!integer(p.decision_head_width, 64, 4096) || p.decision_head_width! % 64 !== 0)
+  )
+    fail(0, '决策头宽度应为 64 到 4096 之间的 64 的倍数。')
   if (mode === 'vision' && set(p.vision_image_size) && !integer(p.vision_image_size, 256, 2048))
     fail(0, '图像长边应在 256 到 2048 之间。')
   if (f.source === 's3' && !f.s3.use_iam_role && (!f.s3.access_key_id.trim() || !f.s3.secret_access_key.trim()))
@@ -155,8 +167,25 @@ export function validate(f: TrainForm, device = '', cap?: Capability, features?:
     fail(3, '请核对检查点间隔和保留数量。')
   if (!rl && p.parallel_mode === 'custom' && !p.parallel_spec.trim()) fail(3, '请填写并行布局。')
   if (!rl && p.offload_layers && p.gradient_checkpointing === 'false') fail(3, '层卸载需要开启梯度检查点。')
-  if (f.drafter.enabled && (rl || objective === 'cpt' || mode !== 'text' || mlx || cpu))
-    fail(3, '此训练模式或设备无法训练草稿模型。')
+  if (
+    f.drafter.enabled &&
+    (rl ||
+      objective === 'cpt' ||
+      mode !== 'text' ||
+      (cpu && cap?.device !== 'mlx') ||
+      p.gpu_ids.length > 1 ||
+      !['auto', 'single'].includes(p.parallel_mode) ||
+      p.model_format === 'gguf' ||
+      /gguf$/i.test(p.model_name))
+  )
+    fail(3, '草稿训练需要单设备的 Safetensors 文本模型及 Unsloth 计算库。')
+  if (
+    f.drafter.enabled &&
+    (!integer(f.drafter.max_examples, 1, 100000) ||
+      !integer(f.drafter.draft_steps, 1, 8) ||
+      !decimal(f.drafter.epochs, 0.1, 20))
+  )
+    fail(3, '请核对草稿模型的样本数、轮次与草稿步数。')
   return issues.sort((a, b) => a.step - b.step)
 }
 export function runSummary(f: TrainForm) {

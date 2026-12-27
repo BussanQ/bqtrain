@@ -65,7 +65,8 @@ func one(db reader, query string, args ...any) (M, error) {
 }
 
 const threads = "SELECT id,title,sleep_until sleepUntil,model_type modelType,model_id modelId,model_gguf_variant modelGgufVariant,pair_id pairId,project_id projectId,archived,created_at createdAt,updated_at updatedAt,settings_json,modified_at modifiedAt,forked_from_thread_id forkedFromThreadId FROM chat_threads"
-const messages = "SELECT id,thread_id threadId,parent_id parentId,role,content_json,attachments_json,metadata_json,created_at createdAt FROM chat_messages WHERE thread_id=?"
+const messageRows = "SELECT id,thread_id threadId,parent_id parentId,role,content_json,attachments_json,metadata_json,created_at createdAt FROM chat_messages"
+const messages = messageRows + " WHERE thread_id=?"
 const ordered = " ORDER BY created_at,rowid"
 
 type writer interface {

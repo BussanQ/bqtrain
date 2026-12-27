@@ -49,10 +49,10 @@ import Formats from './Formats.vue'
 import RemoteCode from './RemoteCode.vue'
 import './training.css'
 
-const sources: Record<SourceKind, string> = {
+const sources = {
   text: '模型与检查点',
   diffusion: '图像与视频 LoRA',
-  q4nx: 'GGUF 转 Q4NX',
+  q4nx: 'AMD Q4NX',
 }
 const phases = {
   loading: '加载检查点',
@@ -132,8 +132,6 @@ async function choose(key: 'checkpoint' | 'directory' | 'ggufFile' | 'base' | 's
   }
 }
 function resetProbe() {
-  if (f.directory && f.directory === analysis.value?.decision?.output_dir) f.directory = ''
-  if (analysis.value?.decision) f.quants = ['Q4_K_M']
   probeSeq++
   probeMessage.value = ''
   analysis.value = undefined
@@ -145,27 +143,24 @@ async function inspect() {
   if (!f.checkpoint || !text.value) return
   const v = ++probeSeq
   const path = enc(f.checkpoint.trim())
-  const h = headers(f.hf, 'export')
+  const h = headers(f.hf)
   inspecting.value = true
   probeMessage.value = ''
-  const data = await Promise.allSettled([
-    api<Analysis>('/api/export/decision-info?checkpoint_path=' + path),
-    api<Analysis>('/api/export/moe-info?model=' + path, undefined, 'GET', h),
-    api<Analysis>('/api/models/export-size?model=' + path, undefined, 'GET', h),
-  ])
-  if (v !== probeSeq) return
-  inspecting.value = false
-  const a: Analysis = {}
-  for (const item of data) {
-    if (item.status === 'fulfilled') Object.assign(a, item.value)
-    else probeMessage.value = message(item.reason)
-  }
-  analysis.value = a
-  if (a.decision) {
-    f.original = f.adapter = f.merged = f.reap = f.npu = f.push = f.imatrix = false
-    f.gguf = true
-    f.quants = [a.decision.default_quantization]
-    f.directory = a.decision.output_dir
+  try {
+    const info = await api<Analysis>('/api/export/moe-info?model=' + path, undefined, 'GET', h)
+    if (v !== probeSeq) return
+    analysis.value = info
+    if (info.decision) {
+      f.original = f.gguf = f.reap = f.npu = f.push = f.imatrix = f.adapterGguf = false
+      f.adapter = info.decision.adapter
+      f.adapterFormat = ''
+      f.merged = !info.decision.adapter
+      f.methods = ['fp16']
+    }
+  } catch (e) {
+    if (v === probeSeq) probeMessage.value = message(e)
+  } finally {
+    if (v === probeSeq) inspecting.value = false
   }
 }
 async function refresh() {
@@ -204,9 +199,6 @@ function applyParams() {
   if (mode === 'diffusion') {
     f.source = 'diffusion'
     f.loraId = localLoraId(path, catalog.value)
-  } else if (mode === 'q4nx') {
-    f.source = 'q4nx'
-    f.ggufFile = path
   } else {
     f.checkpoint = path
     f.original = mode === 'base'
@@ -377,21 +369,26 @@ async function exportLogs() {
                 检查模型
               </button>
               <small v-if="analysis">
-                FP16 估计 {{ size(analysis.fp16_bytes) }} · 专家数 {{ analysis.num_experts || '—' }} · Top K
+                权重大小 {{ analysis.fp16_bytes ? size(analysis.fp16_bytes) : '—' }} · 专家数
+                {{ analysis.num_experts || '—' }} · Top K
                 {{ analysis.top_k || '—' }}
               </small>
-              <small v-else>估算体积并识别模型类型，可能访问 Hugging Face</small>
+              <small v-else>检查本机权重或读取 Hub 模型配置</small>
             </div>
             <p v-if="probeMessage" class="ft-warn">{{ probeMessage }}</p>
+            <p v-if="selected?.is_quantized || analysis?.mlx_4bit" class="ft-info">
+              这个适配器使用 MLX 4 位基座训练。合并权重保留训练时的量化效果。转为 PEFT
+              后，如果搭配原始精度基座，回答可能不同，请用同一批样本复验。
+            </p>
             <details class="ft-detail">
               <summary>加载选项与代码检查</summary>
               <div class="ft-column">
-                <div class="ft-grid three">
+                <div v-if="platform?.device_backend === 'cuda' || f.reap" class="ft-grid three">
                   <label class="ft-label">
                     最大序列长度
                     <input v-model.number="f.maxLength" type="number" min="128" max="32768" />
                   </label>
-                  <label class="ft-label">
+                  <label v-if="platform?.device_backend === 'cuda' && !f.reap" class="ft-label">
                     加载精度
                     <select v-model="f.precision">
                       <option value="auto">自动</option>
@@ -399,7 +396,7 @@ async function exportLogs() {
                       <option value="4">4 位</option>
                     </select>
                   </label>
-                  <label class="ft-label">
+                  <label v-if="platform?.device_backend === 'cuda' && !f.reap" class="ft-label">
                     CPU 卸载
                     <select v-model="f.offload">
                       <option value="auto">自动</option>
@@ -407,7 +404,10 @@ async function exportLogs() {
                       <option value="manual">指定层数</option>
                     </select>
                   </label>
-                  <label v-if="f.offload === 'manual'" class="ft-label">
+                  <label
+                    v-if="platform?.device_backend === 'cuda' && !f.reap && f.offload === 'manual'"
+                    class="ft-label"
+                  >
                     卸载层数
                     <input v-model.number="f.layers" type="number" min="0" max="1024" />
                   </label>
@@ -450,6 +450,10 @@ async function exportLogs() {
           <template v-else>
             <p class="ft-info">
               将 Q4_0、Q4_1 或 Q4_K_M 量化的 GGUF 转换为 AMD Ryzen AI NPU 使用的 FastFlowLM 权重。
+            </p>
+            <p class="ft-warn" v-if="!platform?.q4nx_converter">
+              请在启动前将 BQTRAIN_Q4NX_CONVERTER_DIR 指向 AMD 的 FLM_Q4NX_Converter 目录，并配置安装了转换依赖的
+              Python。
             </p>
             <div class="ft-tabs stretch">
               <button :class="{ active: f.ggufFrom === 'local' }" @click="f.ggufFrom = 'local'">本地 GGUF</button>
@@ -501,16 +505,15 @@ async function exportLogs() {
           <div class="ft-row">
             <input
               v-model="f.directory"
-              :disabled="!!decision"
               :placeholder="directory || '填写目录名或绝对路径'"
               aria-label="保存目录"
             />
-            <button class="secondary" :disabled="!!decision" @click="choose('directory')">
+            <button class="secondary" @click="choose('directory')">
               <FolderOpen :size="15" />
               选择
             </button>
           </div>
-          <small>相对路径保存在 Studio 导出目录中。多种格式会分别写入子目录。</small>
+          <small>相对路径保存在 BQTrain 导出目录中。多种格式会分别写入子目录。</small>
           <template v-if="text && !decision">
             <label class="ft-check">
               <input v-model="f.push" type="checkbox" />

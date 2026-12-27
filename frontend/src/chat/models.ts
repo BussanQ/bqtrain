@@ -2,7 +2,7 @@ import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { localOwner, nativeInference, resolveEngine } from '../models/engineChoice'
 import { previewSplash, draftNotice } from '../models/splash'
 import {
-  api, ApiError, confirmAction, engine, navigate, notify, route, startStudio, studioConnected, studioStarting,
+  api, confirmAction, engine, notify, route,
 } from '../api'
 import {
   humanError,
@@ -43,7 +43,7 @@ interface ResidentInfo {
 }
 function localEntry(m: Entry, resident?: ResidentInfo): Model {
   const id = m.quant && m.id.endsWith(':' + m.quant) ? m.id.slice(0, -m.quant.length - 1) : m.id
-  // Studio exposes a public model id for completions and a full checkpoint path for load/unload.
+  // The gateway exposes a public model id for completions and a full checkpoint path for load/unload.
   const paths = resident?.serving_checkpoints || resident?.serving || []
   const path =
     m.loaded &&
@@ -72,39 +72,6 @@ function localEntry(m: Entry, resident?: ResidentInfo): Model {
     },
     context: m.context_length || m.max_context_length,
   }
-}
-
-// Browsing the local catalog never requires starting Python. Ask only for
-// explicit operations, and never continue a pending action in another session.
-export async function ensureModelStudio(
-  action: '加载此模型' | '同步提供商模型' | '使用此提供商' | '深入研究' | '检索知识库',
-  active: () => boolean,
-  onStarting?: () => void
-) {
-  const state = engine.value
-  if (!state || !active()) return false
-  if (studioConnected()) return true
-  if (state.config.remote || state.phase !== 'running' || state.ownerLocked) return false
-  if (studioStarting.value || state.studioStarting || state.studioStopping) {
-    notify('Studio 正在切换状态，请稍后重试。', 'info')
-    return false
-  }
-  const page = route.key
-  const current = () => active() && route.key === page && engine.value?.base === state.base
-  const reason = action + '需要 Python Studio。'
-  if (state.studioLogin || !state.python) {
-    const setup = state.studioLogin ? '登录或重设密码' : '选择或安装 Python 解释器'
-    if (await confirmAction(reason + '前往运行环境' + setup + '？', '配置 Studio') && current()) navigate('runtime')
-    return false
-  }
-  const approved = await confirmAction(
-    reason + '启动后将继续' + action + '，等待 Studio 的定时任务也可能开始。',
-    '启动 Studio？'
-  )
-  if (!approved || !current()) return false
-  onStarting?.()
-  if (!(await startStudio()) || !current()) return false
-  return studioConnected() && !!engine.value?.managedLogin
 }
 
 export function localSplash(model?: Model) {
@@ -206,18 +173,6 @@ export function useModels() {
     const native = nativeInference()
     const sameSession = () => route.key === page && engine.value?.base === base && (!native || localOwner())
     const samePage = () => sameSession() && !job.stopping && loading.value?.id === id
-    async function prepareStudio() {
-      job.waiting = true
-      job.phase = '等待确认'
-      const ready = await ensureModelStudio(
-        '加载此模型',
-        samePage,
-        () => { job.phase = '正在启动 Studio' }
-      )
-      job.waiting = false
-      job.phase = '正在加载'
-      return ready && studioConnected()
-    }
     let timer: ReturnType<typeof setTimeout> | undefined
     async function progress() {
       if (!samePage() || job.waiting) return
@@ -274,24 +229,8 @@ export function useModels() {
         job.waiting = false
         job.phase = '正在加载'
       }
-      // Go preserves concrete Studio backends (transformers, vllm, …).
-      // Starting Studio can switch compatibility mode on without changing owners.
-      const studioPlan = !!planned &&
-        !['llama.cpp', 'llama_cpp', 'llama-server', 'mlx-lm', 'mlx', 'splash'].includes(planned)
-      const offlineStudio = studioPlan && !studioConnected()
-      if (offlineStudio && model.isGGUF === false && !(await prepareStudio())) return false
-      if (!samePage() || (native && !studioPlan && !nativeInference())) return false
-      let result
-      try {
-        result = await submit()
-      } catch (err) {
-        // Manual IDs and restored conversations can lack catalog metadata.
-        // Only the local gateway can say that a load was never forwarded.
-        if (!offlineStudio || model.isGGUF !== undefined || !(err instanceof ApiError)) throw err
-        if (err.status !== 503 || err.detail?.code !== 'model_requires_studio') throw err
-        if (!(await prepareStudio()) || !samePage()) return false
-        result = await submit()
-      }
+      if (!samePage() || !nativeInference()) return false
+      const result = await submit()
       if (!samePage()) return false
       if (result?.status === 'error') throw new Error(result.message || '模型未成功加载')
       notify('已加载 ' + model.name, 'success')

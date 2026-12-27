@@ -10,18 +10,18 @@ import (
 	"strconv"
 	"strings"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 func (s *Service) engineDir() (string, string) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	return studio.LlamaDir(s.root, s.llamaConfig())
+	return hostenv.LlamaDir(s.root, s.llamaConfig())
 }
 
-// Called with settingsMu held. Older installations can have a Studio path
+// Called with settingsMu held. Older installations can have an engine path
 // in SQLite, with an explicit desktop selection taking precedence.
-func (s *Service) llamaConfig() studio.Config {
+func (s *Service) llamaConfig() hostenv.Config {
 	cfg := s.cfg
 	if p, _ := s.get("custom_llama_cpp_path", "").(string); p != "" && cfg.LlamaDir == "" {
 		cfg.LlamaDir = p
@@ -39,7 +39,7 @@ func (s *Service) llamaPath(r *http.Request, m M) (any, error) {
 			return nil, errors.New("请指定 llama.cpp 目录")
 		}
 		path = strings.TrimSpace(path)
-		if err := (studio.Config{LlamaDir: path}).Validate(); err != nil {
+		if err := (hostenv.Config{LlamaDir: path}).Validate(); err != nil {
 			return nil, err
 		}
 		s.mu.Lock()
@@ -68,7 +68,7 @@ func (s *Service) llamaPath(r *http.Request, m M) (any, error) {
 		return nil, noAccess
 	}
 	cfg := s.llamaConfig()
-	dir, src := studio.LlamaDir(s.root, cfg)
+	dir, src := hostenv.LlamaDir(s.root, cfg)
 	return M{"path": cfg.LlamaDir, "directory": dir, "source": src}, nil
 }
 
@@ -76,13 +76,13 @@ type releaseCheck struct {
 	done    chan struct{}
 	force   bool
 	next    *releaseCheck
-	release studio.Release
+	release hostenv.Release
 	err     error
 }
 
 // One lookup per session, with an explicit refresh superseding an older
 // automatic check. A cancelled HTTP waiter does not cancel other waiters.
-func (s *Service) checkRelease(ctx context.Context, force bool) (studio.Release, error) {
+func (s *Service) checkRelease(ctx context.Context, force bool) (hostenv.Release, error) {
 	s.engineMu.Lock()
 	op := s.releaseCheck
 	if !force && op == nil && s.latest.Tag != "" {
@@ -119,7 +119,7 @@ func (s *Service) checkRelease(ctx context.Context, force bool) (studio.Release,
 	for wait := op; ; wait = wait.next {
 		select {
 		case <-ctx.Done():
-			return studio.Release{}, ctx.Err()
+			return hostenv.Release{}, ctx.Err()
 		case <-wait.done:
 			if wait.next == nil {
 				return wait.release, wait.err
@@ -168,7 +168,7 @@ func (s *Service) engine(r *http.Request, p string, m M) (any, error) {
 			return nil, errors.New("请先清空并保存自定义路径，指定目录不会被覆盖")
 		}
 	}
-	var release studio.Release
+	var release hostenv.Release
 	if p == "llama/update-status" && r.URL.Query().Get("local_only") == "true" {
 		s.engineMu.Lock()
 		release = s.latest
@@ -190,7 +190,7 @@ func (s *Service) engine(r *http.Request, p string, m M) (any, error) {
 		if !s.owner() {
 			return nil, noAccess
 		}
-		if _, src := studio.LlamaDir(s.root, s.llamaConfig()); src == "selected" {
+		if _, src := hostenv.LlamaDir(s.root, s.llamaConfig()); src == "selected" {
 			return nil, errors.New("请先切换为自动查找，再安装独立版本。指定目录不会被覆盖")
 		}
 		s.mu.Lock()
@@ -202,7 +202,7 @@ func (s *Service) engine(r *http.Request, p string, m M) (any, error) {
 		s.wg.Add(1)
 		go func() {
 			defer s.wg.Done()
-			e := studio.Deploy(s.ctx, s.root, release, true, s.log)
+			e := hostenv.Deploy(s.ctx, s.root, release, true, s.log)
 			s.mu.Lock()
 			defer s.mu.Unlock()
 			if e != nil {
@@ -215,7 +215,7 @@ func (s *Service) engine(r *http.Request, p string, m M) (any, error) {
 	}
 	dir, src := s.engineDir()
 	if src == "selected" {
-		if err := (studio.Config{LlamaDir: dir}).Validate(); err != nil {
+		if err := (hostenv.Config{LlamaDir: dir}).Validate(); err != nil {
 			return nil, err
 		}
 	}
@@ -228,7 +228,7 @@ func (s *Service) engine(r *http.Request, p string, m M) (any, error) {
 			if b, e := os.ReadFile(join(dir, ".bq-version")); e == nil {
 				s.version = strings.TrimSpace(string(b))
 			} else {
-				v, e := studio.LlamaVersion(r.Context(), dir)
+				v, e := hostenv.LlamaVersion(r.Context(), dir)
 				if e != nil {
 					return nil, e
 				}

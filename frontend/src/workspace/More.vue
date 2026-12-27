@@ -12,7 +12,6 @@ const descriptions: Record<string, string> = {
   connectors: '配置和管理 MCP 服务与连接',
   skills: '浏览、编辑和导入 SKILL.md',
   requests: '检查模型调用、耗时和令牌用量',
-  studio: '在独立窗口使用 Studio 网页端',
 }
 </script>
 <template>

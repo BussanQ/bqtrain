@@ -12,11 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"bqtrain/internal/studio"
+	"bqtrain/internal/hostenv"
 )
 
 func testService(t *testing.T) *Service {
-	s, e := New(t.Context(), t.TempDir(), studio.Config{}, func(string) {})
+	s, e := New(t.Context(), t.TempDir(), hostenv.Config{}, func(string) {})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -100,14 +100,14 @@ func TestCancelStream(t *testing.T) {
 		defer close(finished)
 		req := httptest.NewRequest("POST", "/api/inference/chat/completions", strings.NewReader(`{"model":"model","stream":true,"cancel_id":"only"}`))
 		req.Header.Set("Content-Type", "application/json")
-		s.Handle(httptest.NewRecorder(), req, nil, 0)
+		s.Handle(httptest.NewRecorder(), req)
 	}()
 	select {
 	case <-ready:
 	case <-time.After(time.Second):
 		t.Fatal("not started")
 	}
-	_, e := s.chat(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), "inference/cancel", M{"cancel_id": "only"}, nil)
+	_, e := s.chat(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), "inference/cancel", M{"cancel_id": "only"})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -258,7 +258,7 @@ func TestOllamaReadOnly(t *testing.T) {
 func TestCrashRecovery(t *testing.T) {
 	root := t.TempDir()
 	open := func() *Service {
-		s, e := New(t.Context(), root, studio.Config{}, func(string) {})
+		s, e := New(t.Context(), root, hostenv.Config{}, func(string) {})
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -317,7 +317,7 @@ func TestFolderScope(t *testing.T) {
 		path       string
 		deep, want bool
 	}{{dir, true, true}, {model, false, true}, {dir, false, false}} {
-		_, err := s.hub(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), "hub/scan-folders", M{"path": step.path, "recursive": step.deep}, nil)
+		_, err := s.hub(httptest.NewRecorder(), httptest.NewRequest("POST", "/", nil), "hub/scan-folders", M{"path": step.path, "recursive": step.deep})
 		if err != nil {
 			t.Fatal(err)
 		}
