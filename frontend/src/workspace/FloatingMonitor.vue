@@ -9,7 +9,7 @@ import { display as d } from '../display'
 import { temperature } from '../formatting'
 import { label } from '../language'
 import { bytes, useAction } from './common'
-import { processShare, residentKey, type ResidentRow } from './monitorMath'
+import { gpuMemory, gpuReadings, processShare, residentKey, type ResidentRow } from './monitorMath'
 
 const { perform, busy } = useAction()
 const box = ref<HTMLElement>()
@@ -84,6 +84,7 @@ watch(
 let reading = 0,
   sequence = 0
 const stale = ref(false)
+const gpus = computed(() => gpuReadings(system.value, stale.value || live.failed))
 async function refresh(force = false) {
   if (!needed.value || (!force && (reading || document.hidden || route.page === 'monitor'))) return
   const base = engine.value?.base
@@ -94,12 +95,18 @@ async function refresh(force = false) {
       showStats.value || d.modelCard || force ? api('/api/system/live') : undefined,
     ])
     if (current !== reading || base !== engine.value?.base || !needed.value) return
-    if (sample) live.system = sample
+    if (sample) {
+      live.system = sample
+      live.failed = false
+    }
     if (liveData) live.details = liveData
     stale.value = false
     return liveData as { models: ResidentRow[] } | undefined
   } catch {
-    if (current === reading) stale.value = true
+    if (current === reading) {
+      stale.value = true
+      if (showStats.value) live.failed = true
+    }
   } finally {
     if (current === reading) reading = 0
   }
@@ -107,10 +114,14 @@ async function refresh(force = false) {
 watch(
   [needed, () => d.refresh, () => route.page, showStats, () => d.modelCard],
   ([on], _, clear) => {
-    if (!on) return
+    if (!on || route.page === 'monitor') return
     void refresh()
     const timer = window.setInterval(() => void refresh(), d.refresh * 1000)
-    clear(() => clearInterval(timer))
+    clear(() => {
+      clearInterval(timer)
+      reading = 0
+      stale.value = false
+    })
   },
   { immediate: true }
 )
@@ -216,9 +227,9 @@ function close() {
               RAM
               <b>{{ percent(system.memory?.percent_used) }}</b>
             </span>
-            <span v-if="system.gpu?.devices?.[0]?.gpu_utilization_pct != null">
+            <span v-if="gpus.length">
               GPU
-              <b>{{ percent(system.gpu.devices[0].gpu_utilization_pct) }}</b>
+              <b>{{ percent(gpus[0].utilization) }}</b>
             </span>
           </div>
           <template v-if="d.processes && slices.length">
@@ -242,16 +253,15 @@ function close() {
             {{ system.memory.swap_used_gb }} / {{ system.memory.swap_total_gb }} GiB
           </div>
           <template v-if="d.detailed">
-            <div class="device" v-for="g in system.gpu?.devices" :key="g.index">
+            <div class="device" v-for="g in gpus" :key="g.index">
               <div class="breakdown">
-                <span class="truncate">{{ g.name }}</span>
-                {{ g.shared_memory ? '统一内存' : percent(g.gpu_utilization_pct) }}
+                <span class="truncate">{{ gpus.length > 1 ? 'GPU ' + g.index + ' · ' : '' }}{{ g.name }}</span>
+                {{ percent(g.utilization) }}
               </div>
-              <small v-if="!g.shared_memory">
-                {{ g.vram_used_gb?.toFixed(1) ?? '—' }} / {{ g.vram_total_gb?.toFixed(1) ?? '—' }} GiB
-              </small>
-              <small v-if="g.temperature_c != null">{{ temperature(g.temperature_c) }}</small>
-              <small v-if="g.power_draw_w != null">{{ g.power_draw_w.toFixed(1) }} W</small>
+              <small v-if="g.shared">统一内存 · 全机 GPU 在用 {{ gpuMemory(g.used) }}</small>
+              <small v-else>显存 {{ gpuMemory(g.used) }} / {{ gpuMemory(g.total) }}</small>
+              <small v-if="g.temperature != null">{{ temperature(g.temperature) }}</small>
+              <small v-if="g.power != null">{{ g.power.toFixed(1) }} W</small>
             </div>
           </template>
         </div>

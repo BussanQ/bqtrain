@@ -1,9 +1,11 @@
 package native
 
 import (
+	"math"
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMonitorDisplay(t *testing.T) {
@@ -134,5 +136,71 @@ func TestUnloadInstance(t *testing.T) {
 		if got != tc.want || (e != nil) != (tc.want == nil) {
 			t.Error(tc.id, tc.args, e)
 		}
+	}
+}
+
+func TestMonitorAppleCounters(t *testing.T) {
+	card := appleCounters{0, 0, 3 << 30, 5 << 30}.device("Apple")
+	if card["gpu_utilization_pct"] != 0.0 || card["gpu_memory_in_use_bytes"] != uint64(0) ||
+		card["gpu_memory_allocated_bytes"] != uint64(3<<30) || card["metal_recommended_working_set_bytes"] != uint64(5<<30) ||
+		card["shared_memory"] != true || strings.Contains(encode(card), "vram") {
+		t.Fatal(card)
+	}
+	for _, invalid := range []float64{-1, 101.5, math.Inf(1), math.NaN()} {
+		card := appleCounters{invalid, invalid, 0, 0}.device("Apple")
+		if card["gpu_utilization_pct"] != nil || card["gpu_memory_in_use_bytes"] != nil ||
+			card["gpu_memory_allocated_bytes"] != uint64(0) || card["metal_recommended_working_set_bytes"] != nil {
+			t.Fatal(card)
+		}
+	}
+}
+
+func TestMonitorCUDAReadings(t *testing.T) {
+	const sample = "0, GPU-a, first, 8192, 4096, 0, 50, 0, 3072\n1, GPU-b, second, 2048, [N/A], 101, NaN, -3, [N/A]"
+	rows, _ := visibleGPUs(sample, "GPU-b,0,MIG-partition", true)
+	if len(rows) != 3 || rows[0]["name"] != "second" || rows[1]["index"] != 1 || rows[1]["gpu_utilization_pct"] != 0.0 ||
+		rows[1]["vram_used_gb"] != 3.0 || rows[1]["vram_utilization_pct"] != 37.5 || rows[1]["power_draw_w"] != 0.0 ||
+		rows[2]["vram_total_gb"] != nil || strings.Contains(encode(rows), "GPU-b") {
+		t.Fatal(rows)
+	}
+	for _, k := range []string{"gpu_utilization_pct", "temperature_c", "power_draw_w", "vram_used_gb", "vram_free_gb", "vram_utilization_pct"} {
+		if rows[0][k] != nil || rows[2][k] != nil {
+			t.Fatal(k, rows)
+		}
+	}
+}
+
+func TestMonitorGPUAPI(t *testing.T) {
+	s := testService(t)
+	// No external Python or studio process is configured in the test workspace.
+	for _, path := range []string{"system", "system/live", "system/hardware"} {
+		res := agentAPI(t, s, "GET", path, nil, 200)
+		gpu := obj(res["gpu"])
+		if num(gpu, "sampled_at") <= 0 || encode(res["devices"]) != encode(gpu["devices"]) {
+			t.Fatal(path, gpu)
+		}
+		if res["device_backend"] == "mlx" {
+			if len(list(gpu["devices"])) != 1 || obj(list(gpu["devices"])[0])["shared_memory"] != true ||
+				strings.Contains(encode(gpu), "vram") {
+				t.Fatal(path, gpu)
+			}
+		}
+	}
+	// Simulate a CUDA driver disappearing after a good sample.
+	t.Setenv("PATH", t.TempDir())
+	tr := &s.training
+	tr.device = "cuda"
+	tr.cards, tr.gpuSelectors = visibleGPUs(gpuInventory, "2,0", true)
+	s.monitor.gpuAt, s.monitor.gpus = time.Now(), tr.cards
+	read := func() M { return obj(agentAPI(t, s, "GET", "system", nil, 200)["gpu"]) }
+	cached := read()
+	if cached["sampled_at"] != float64(s.monitor.gpuAt.UnixMilli()) || obj(list(cached["devices"])[0])["vram_used_gb"] != 16.0 {
+		t.Fatal(cached)
+	}
+	s.monitor.gpuAt = time.Now().Add(-4 * time.Second)
+	devices := list(read()["devices"])
+	if len(devices) != 2 || obj(devices[0])["name"] != "third" || obj(devices[0])["vram_total_gb"] != 32.0 ||
+		obj(devices[0])["vram_used_gb"] != nil || tr.cards[0]["free_gb"] != 16.0 {
+		t.Fatal(devices, tr.cards)
 	}
 }

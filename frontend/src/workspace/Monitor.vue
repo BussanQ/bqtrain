@@ -2,7 +2,7 @@
 import { label as translateUI } from '../words'
 import { temperature } from '../formatting.ts'
 import { display as d } from '../display'
-import { plot, type Reading } from './monitorMath'
+import { gpuMemory, gpuReadings, plot, type Reading } from './monitorMath'
 import { label as tr } from '../language'
 import { computed, ref, shallowRef, watch } from 'vue'
 import {
@@ -18,7 +18,7 @@ import {
   ArrowUp,
   RefreshCw,
 } from 'lucide-vue-next'
-import { api, navigate, confirmAction, alertError, route } from '../api'
+import { api, navigate, confirmAction, alertError, engine, route } from '../api'
 import { live } from '../preferences'
 import { bytes, duration, useLoad, date } from './common'
 import Blank from './Blank.vue'
@@ -47,13 +47,16 @@ async function cancelJob(id: string) {
   }
 }
 const counters = shallowRef<any>()
-const system = shallowRef<any>(live.system)
+const system = shallowRef<any>()
 const hardware = shallowRef<any>(live.hw)
 const series = shallowRef<Record<string, Reading[]>>({})
 const ranges = computed(() =>
   Array.from(new Set([1, 5, 15, d.extraMinutes].filter((n) => n > 0 && n <= 120))).sort((a, b) => a - b)
 )
 const { loading, error, reload } = useLoad(sample)
+const failed = ref(false)
+const gpus = computed(() => gpuReadings(system.value, failed.value))
+let request: AbortController | undefined
 watch(
   [() => d.refresh, () => route.page, paused],
   ([seconds, page, stopped], _, clean) => {
@@ -61,42 +64,66 @@ watch(
     const timer = window.setInterval(() => {
       if (!loading.value && !document.hidden) void reload()
     }, seconds * 1000)
-    clean(() => clearInterval(timer))
+    clean(() => {
+      clearInterval(timer)
+      request?.abort()
+      request = undefined
+    })
   },
   { immediate: true }
 )
 async function sample() {
-  if (paused.value) return
-  const [machine, counts, hw, resources] = await Promise.all([
-    api('/api/system'),
-    api('/api/system/live'),
-    hardware.value || api('/api/system/hardware').catch(() => null),
-    api('/api/resources').catch(() => null),
-  ])
-  compute.value = resources?.jobs || []
-  system.value = live.system = machine
-  hardware.value = live.hw = hw
-  counters.value = live.details = counts
-  const next = { ...series.value }
-  const time = counts.sampled_at
-  for (const card of cards.value) {
-    if (card.value == null || !Number.isFinite(card.value)) continue
-    const values = next[card.id] || []
-    next[card.id] = [
-      ...values.filter((r) => r.time >= time - 7200000 && r.time < time).slice(-7200),
-      { time, value: Number(card.value) },
-    ]
+  if (paused.value || route.page !== 'monitor') return
+  const base = engine.value?.base
+  const controller = (request = new AbortController())
+  const timeout = window.setTimeout(() => controller.abort(), 10000)
+  const read = (path: string) => api(path, undefined, undefined, undefined, controller.signal)
+  try {
+    const [machine, counts, hw, resources] = await Promise.all([
+      read('/api/system'),
+      read('/api/system/live'),
+      hardware.value || read('/api/system/hardware').catch(() => null),
+      read('/api/resources').catch(() => null),
+    ])
+    if (controller !== request || base !== engine.value?.base) return
+    if (controller.signal.aborted) throw new Error(tr('读取硬件信息超时'))
+    failed.value = live.failed = false
+    compute.value = resources?.jobs || []
+    system.value = live.system = machine
+    hardware.value = live.hw = hw
+    counters.value = live.details = counts
+    const next: Record<string, Reading[]> = {}
+    for (const card of cards.value) {
+      const time = card.time ?? counts.sampled_at
+      if (!Number.isFinite(card.value) || !Number.isFinite(time)) continue
+      const values = series.value[card.id] || []
+      next[card.id] = [
+        ...values.filter((r) => r.time >= time - 7200000 && r.time < time).slice(-7200),
+        { time, value: Number(card.value) },
+      ]
+    }
+    series.value = next
+  } catch (e) {
+    if (controller !== request || base !== engine.value?.base) return
+    failed.value = live.failed = true
+    series.value = {}
+    if (controller.signal.aborted) throw new Error(tr('读取硬件信息超时'))
+    throw e
+  } finally {
+    clearTimeout(timeout)
+    controller.abort()
+    request = undefined
   }
-  series.value = next
 }
 const cards = computed(() => {
   const s = system.value
-  const g = s?.gpu?.devices?.[0]
+  const multi = gpus.value.length > 1
   return [
     {
       id: 'cpu',
       label: '处理器',
       value: s?.cpu?.usage_percent,
+      time: s?.sampled_at,
       icon: Cpu,
       note: counters.value?.cpu?.name || s?.cpu_count + ' 核',
       color: 'var(--accent)',
@@ -105,35 +132,71 @@ const cards = computed(() => {
       id: 'memory',
       label: '内存',
       value: s?.memory?.percent_used,
+      time: s?.sampled_at,
       icon: MemoryStick,
-      note: s?.memory?.available_gb + translateUI(' GB 可用 · 共 ') + s?.memory?.total_gb + ' GB',
+      note: s?.memory?.available_gb + translateUI(' GiB 可用 · 共 ') + s?.memory?.total_gb + ' GiB',
       color: '#5785d4',
     },
-    ...(g
-      ? [
-          {
-            id: 'gpu',
-            label: 'GPU',
-            value: g.gpu_utilization_pct,
-            icon: CircuitBoard,
-            note: g.name,
-            color: '#8976ce',
-          },
-        ]
-      : []),
+    ...gpus.value.flatMap((g) => {
+      const id = JSON.stringify([g.index, g.name, g.shared])
+      const suffix = multi ? ' ' + g.index : ''
+      return [
+        {
+          id: 'gpu' + id,
+          label: 'GPU' + suffix,
+          value: g.utilization,
+          time: g.time,
+          icon: CircuitBoard,
+          note: g.name,
+          color: '#8976ce',
+        },
+        {
+          id: 'vram' + id,
+          label: (g.shared ? tr('GPU 在用内存') : tr('显存')) + suffix,
+          value: g.used,
+          time: g.time,
+          icon: MemoryStick,
+          note: g.shared ? tr('统一内存') : g.name,
+          color: '#507e9e',
+          memory: true,
+          total: g.total,
+        },
+      ]
+    }),
     {
       id: 'disk',
       label: '存储',
       value: s?.disk?.percent_used,
+      time: s?.sampled_at,
       icon: HardDrive,
-      note: s?.disk?.free_gb + translateUI(' GB 可用'),
+      note: s?.disk?.free_gb + translateUI(' GiB 可用'),
       color: '#cb9341',
     },
   ]
 })
-function points(id: string) {
-  return plot(series.value[id] || [], counters.value?.sampled_at || Date.now(), d.minutes)
-}
+const charts = computed(() =>
+  cards.value.map((card) => {
+    const end = card.time ?? counters.value?.sampled_at ?? Date.now()
+    const values = series.value[card.id] || []
+    const memory = 'memory' in card
+    // Use a labelled GiB axis for shared memory. A recommended working set
+    // is neither a fixed capacity nor a denominator for utilization.
+    const scale = memory
+      ? (card.total ??
+        Math.ceil(
+          values.reduce((max, r) => (r.time >= end - d.minutes * 60000 ? Math.max(max, r.value) : max), 1)
+        ))
+      : 100
+    const value = Number.isFinite(card.value) ? card.value : undefined
+    return {
+      ...card,
+      text: memory ? gpuMemory(value) : percent(value),
+      note: memory && value != null ? tr('纵轴') + ' 0–' + Number(scale.toFixed(2)) + ' GiB' : card.note,
+      points: value == null ? '' : plot(values, end, d.minutes, scale),
+      y: value == null ? undefined : 44 - (40 * value) / scale,
+    }
+  })
+)
 const versions = computed(() => ({ ...counters.value?.software, ...hardware.value?.versions }))
 function percent(v?: number) {
   return v == null ? '—' : v.toFixed(1) + '%'
@@ -190,24 +253,24 @@ function toggle() {
     <Blank v-if="!system" title="无法读取指标" :loading="loading" />
     <div v-else class="stack">
       <section class="metrics">
-        <article class="panel metric" v-for="m in cards" :key="m.id" :style="{ '--chart': m.color }">
+        <article class="panel metric" v-for="m in charts" :key="m.id" :style="{ '--chart': m.color }">
           <div class="between">
             <h3>{{ tr(m.label) }}</h3>
             <component :is="m.icon" :size="17" />
           </div>
-          <b>{{ percent(m.value) }}</b>
+          <b>{{ m.text }}</b>
           <p class="truncate" :title="m.note">{{ m.note }}</p>
           <svg viewBox="0 0 188 48" preserveAspectRatio="none">
             <path stroke="var(--border)" stroke-dasharray="3 4" d="M0 4H188 M0 24H188 M0 44H188" fill="none" />
             <polyline
-              :points="points(m.id)"
+              :points="m.points"
               stroke="var(--chart)"
               stroke-width="2"
               fill="none"
               stroke-linecap="round"
               stroke-linejoin="round"
             />
-            <circle v-if="m.value != null" cx="187" :cy="44 - m.value * 0.4" r="2.7" fill="var(--chart)" />
+            <circle v-if="m.y != null" cx="187" :cy="m.y" r="2.7" fill="var(--chart)" />
           </svg>
         </article>
       </section>
@@ -222,34 +285,38 @@ function toggle() {
           <button v-if="item.cancellable" class="danger" @click="cancelJob(item.id)">取消任务</button>
         </div>
       </section>
-      <section v-for="g in system.gpu?.devices" :key="g.index" class="panel">
+      <section v-for="g in gpus" :key="g.index" class="panel">
         <div class="between">
-          <h2>{{ g.name }}</h2>
+          <h2>{{ gpus.length > 1 ? 'GPU ' + g.index + ' · ' : '' }}{{ g.name }}</h2>
           <span class="badge tinted">{{ system.device_backend?.toUpperCase() }}</span>
         </div>
         <div class="gpu">
-          <div class="fill">
+          <div v-if="g.shared" class="fill">
+            <div class="row">
+              <span>统一内存 · 全机 GPU 在用 {{ gpuMemory(g.used) }}</span>
+              <span>已分配 {{ gpuMemory(g.allocated) }}</span>
+            </div>
+            <div class="hint" v-if="g.budget != null">Metal 推荐工作集 {{ gpuMemory(g.budget) }}</div>
+          </div>
+          <div v-else class="fill">
             <div class="between">
-              <span>{{ g.shared_memory ? '统一内存' : '显存' }} · 已分配 {{ g.vram_used_gb ?? '—' }} GB</span>
-              <span>共 {{ g.memory_total_gb ?? g.vram_total_gb ?? '—' }} GB</span>
+              <span>显存 {{ gpuMemory(g.used) }} / {{ gpuMemory(g.total) }}</span>
+              <span>{{ percent(g.percent) }}</span>
             </div>
-            <div class="bar"><span :style="{ width: (g.vram_utilization_pct || 0) + '%' }"></span></div>
-            <div class="hint">
-              可用 {{ g.vram_free_gb ?? '—' }} GB
-              <span v-if="g.metal_working_set_gb">· Metal 工作集 {{ g.metal_working_set_gb }} GB</span>
-            </div>
+            <div class="bar" v-if="g.percent != null"><span :style="{ width: g.percent + '%' }"></span></div>
+            <div class="hint">可用 {{ gpuMemory(g.free) }}</div>
           </div>
-          <div class="stat" v-if="g.temperature_c != null">
+          <div class="stat" v-if="g.temperature != null">
             <span>温度</span>
-            <b>{{ temperature(g.temperature_c) }}</b>
+            <b>{{ temperature(g.temperature) }}</b>
           </div>
-          <div class="stat" v-if="g.power_draw_w != null">
+          <div class="stat" v-if="g.power != null">
             <span>功耗</span>
-            <b>{{ g.power_draw_w }} W</b>
+            <b>{{ g.power.toFixed(1) }} W</b>
           </div>
           <div class="stat">
             <span>使用率</span>
-            <b>{{ percent(g.gpu_utilization_pct) }}</b>
+            <b>{{ percent(g.utilization) }}</b>
           </div>
         </div>
       </section>
@@ -299,7 +366,7 @@ function toggle() {
             <span>写 {{ rate(counters?.disk?.write_bytes_per_s) }}</span>
           </div>
           <small class="hint">
-            交换空间 {{ system.memory?.swap_used_gb }} / {{ system.memory?.swap_total_gb }} GB
+            交换空间 {{ system.memory?.swap_used_gb }} / {{ system.memory?.swap_total_gb }} GiB
           </small>
         </div>
       </section>
@@ -360,6 +427,7 @@ function toggle() {
 }
 .metric {
   padding: 17px 18px;
+  min-width: 0;
 }
 .metric .between {
   color: var(--chart);
@@ -391,9 +459,15 @@ function toggle() {
 .gpu {
   display: flex;
   align-items: center;
-  gap: 35px;
+  flex-wrap: wrap;
+  gap: 16px 35px;
   margin-top: 18px;
   font-size: 13px;
+}
+.gpu .row {
+  flex-wrap: wrap;
+  gap: 4px 24px;
+  margin-bottom: 6px;
 }
 .bar {
   background: var(--soft);

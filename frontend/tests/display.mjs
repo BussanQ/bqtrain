@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { clockOnly, configureDisplay, dayOnly, temperature } from '../src/formatting.ts'
-import { processShare, plot } from '../src/workspace/monitorMath.ts'
+import { gpuMemory, gpuReadings, processShare, plot } from '../src/workspace/monitorMath.ts'
 test('跨天时区、十二与二十四小时制和温度单位', () => {
   const options = { locale: 'en', zone: 'UTC', cycle: '24', fahrenheit: false }
   configureDisplay(() => options)
@@ -75,4 +75,52 @@ test('拖动和八个边缘的缩放均不越出可视区，防止重载后复�
   const model = { id: 'a', pid: 12, quant: 'q4' }
   assert.notEqual(residentKey({ ...model, instance: 'now' }), residentKey({ ...model, instance: 'before' }))
   assert.notEqual(residentKey(model), residentKey({ ...model, quant: 'q8' }))
+})
+
+test('GPU 统一内存只取设备计数，独立处理零值、推荐工作集与旧版系统内存', () => {
+  const card = {
+    shared_memory: true,
+    gpu_utilization_pct: 0,
+    gpu_memory_in_use_bytes: 0,
+    gpu_memory_allocated_bytes: 2 ** 29,
+    metal_recommended_working_set_bytes: 10 * 2 ** 30,
+    vram_total_gb: 64,
+    vram_used_gb: 31,
+    vram_free_gb: 33,
+  }
+  const [gpu] = gpuReadings({ gpu: { devices: [card] } })
+  assert.equal(gpu.utilization, 0)
+  assert.equal(gpuMemory(gpu.used), '0.00 GiB')
+  assert.equal(gpuMemory(gpu.allocated), '0.50 GiB')
+  assert.equal(gpu.budget, 10)
+  for (const key of ['total', 'free', 'percent']) assert.equal(gpu[key], undefined)
+  const [legacy] = gpuReadings({ device_backend: 'mlx', gpu: { devices: [{ vram_used_gb: 31 }] } })
+  assert.equal(gpuMemory(legacy.used), '—')
+  assert.deepEqual(gpuReadings({ gpu: { devices: [] } }), [])
+})
+
+test('多卡显存和趋势图按设备计量，过期与无效采样不显示为零', () => {
+  const sample = {
+    sampled_at: 9500,
+    gpu: {
+      sampled_at: 7000,
+      devices: [
+        { index: 0, gpu_utilization_pct: 132, vram_total_gb: 8, vram_used_gb: 9, power_draw_w: Infinity },
+        { index: 1, gpu_utilization_pct: 60, vram_total_gb: 16, vram_used_gb: 4, vram_free_gb: 11 },
+      ],
+    },
+  }
+  const [bad, good] = gpuReadings(sample)
+  assert.equal(bad.used, undefined)
+  assert.equal(bad.utilization, undefined)
+  assert.equal(bad.power, undefined)
+  assert.equal(good.percent, 25)
+  assert.equal(good.utilization, 60)
+  assert.equal(plot([{ time: good.time, value: good.used }], 7000, 1, good.total), '187,34.00')
+  assert.equal(gpuReadings(sample, true)[1].used, undefined)
+  sample.sampled_at = 15000
+  const stale = gpuReadings(sample)[1]
+  assert.equal(stale.total, 16)
+  assert.equal(stale.used, undefined)
+  assert.equal(stale.utilization, undefined)
 })

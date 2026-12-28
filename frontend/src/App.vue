@@ -41,6 +41,7 @@ import {
 import { live, prefs, refreshLive } from './preferences'
 import { refreshAppearance, clearAppearance, appearance, season, quickStyle, watchSeason } from './appearance'
 import FloatingMonitor from './workspace/FloatingMonitor.vue'
+import { gpuReadings } from './workspace/monitorMath'
 import PersonalMenu from './workspace/PersonalMenu.vue'
 import { visibleGroups, pages, overflowPages, targets, views } from './navigation'
 import ServicePrompt from './workspace/ServicePrompt.vue'
@@ -126,7 +127,7 @@ const index = ref(-1)
 let travel = false
 const folded = computed(() => prefs.folded)
 const mac = computed(() => !browserMode && engine.value?.platform === 'darwin')
-const gpu = computed(() => live.system?.gpu?.devices?.[0])
+const gpu = computed(() => gpuReadings(live.system, live.failed)[0])
 const phaseNames = {
   running: '已连接',
   starting: '启动中',
@@ -403,7 +404,7 @@ watch(
   { immediate: true, flush: 'sync' }
 )
 watch(sessionKey, () => {
-  Object.assign(live, { system: null, training: null, hw: null, failed: false })
+  Object.assign(live, { system: null, details: null, training: null, hw: null, failed: false })
   threads.value = []
   if (engine.value?.base) refreshLive(true)
 })
@@ -614,7 +615,7 @@ onUnmounted(() => {
           :title="gpu?.name || '系统监控'"
         >
           <span>CPU {{ Math.round(live.system.cpu?.usage_percent || 0) }}%</span>
-          <span v-if="gpu && !gpu.shared_memory">GPU {{ Math.round(gpu.gpu_utilization_pct || 0) }}%</span>
+          <span v-if="gpu">GPU {{ gpu.utilization == null ? '—' : Math.round(gpu.utilization) + '%' }}</span>
           <span class="mem">
             <i><b :style="{ width: (live.system.memory?.percent_used || 0) + '%' }"></b></i>
             内存 {{ Math.round(live.system.memory?.percent_used || 0) }}%

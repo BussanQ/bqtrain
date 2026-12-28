@@ -28,6 +28,30 @@ type monitor struct {
 
 func gb(n uint64) float64 { return math.Round(float64(n)/(1<<30)*100) / 100 }
 
+// IOAccelerator counters are optional and independent. Keep byte counts
+// exact, including zero. Neither is a capacity or a dedicated VRAM reading.
+type appleCounters struct {
+	util, used, allocated, budget float64
+}
+
+func (c appleCounters) device(name string) M {
+	d := M{"index": 0, "name": name, "shared_memory": true}
+	if c.util >= 0 && c.util <= 100 {
+		d["gpu_utilization_pct"] = c.util
+	}
+	addBytes := func(key string, n float64) {
+		if n >= 0 && n < 1<<53 && n == math.Trunc(n) {
+			d[key] = uint64(n)
+		}
+	}
+	addBytes("gpu_memory_in_use_bytes", c.used)
+	addBytes("gpu_memory_allocated_bytes", c.allocated)
+	if c.budget > 0 {
+		addBytes("metal_recommended_working_set_bytes", c.budget)
+	}
+	return d
+}
+
 func (s *Service) system(p string, pid int) (any, error) {
 	mon := &s.monitor
 	mon.Lock()
@@ -41,35 +65,34 @@ func (s *Service) system(p string, pid int) (any, error) {
 		name = data[0].ModelName
 	}
 	backend := "cpu"
-	devices := []M{}
-	if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
-		backend = "mlx"
-		devices = append(devices, M{
-			"index":                0,
-			"name":                 name,
-			"shared_memory":        true,
-			"memory_total_gb":      gb(vm.Total),
-			"vram_total_gb":        gb(vm.Total),
-			"vram_free_gb":         gb(vm.Available),
-			"vram_used_gb":         gb(vm.Used),
-			"vram_utilization_pct": vm.UsedPercent,
-		})
-	}
+	interval := 3 * time.Second
 	if isAccelerator(s.training.device) {
 		backend = s.training.device
-		if time.Since(mon.gpuAt) > 3*time.Second {
-			mon.gpus = s.training.liveCards(s.ctx)
-			mon.gpuAt = time.Now()
-		}
-		devices = mon.gpus
+	} else if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
+		backend = "mlx"
+		interval = 750 * time.Millisecond
 	}
+	// The monitor, hardware and live endpoints normally arrive together.
+	// Cache even failed reads briefly, never extend a previous good sample.
+	if time.Since(mon.gpuAt) >= interval {
+		switch backend {
+		case "mlx":
+			mon.gpus = []M{readAppleGPU().device(name)}
+		case "cpu":
+			mon.gpus = []M{}
+		default:
+			mon.gpus = s.training.monitorCards(s.ctx)
+		}
+		mon.gpuAt = time.Now()
+	}
+	devices := mon.gpus
 	out := M{
 		"export_supported": true, "adapter_export_supported": true,
 		"q4nx_converter": q4nxConverter() != "" && s.q4nxPython() != "",
 		"device_backend": backend,
 		"backend":        backend,
 		"devices":        devices,
-		"gpu":            M{"devices": devices},
+		"gpu":            M{"devices": devices, "sampled_at": mon.gpuAt.UnixMilli()},
 		"cpu_count":      runtime.NumCPU(),
 		"versions":       M{"Go": runtime.Version(), "OS": runtime.GOOS, "arch": runtime.GOARCH},
 	}

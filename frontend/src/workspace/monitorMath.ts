@@ -46,13 +46,13 @@ export type ProcessUsage = { pid: number; name: string; rss_bytes: number; threa
 
 // Position points by timestamp. Keep the largest value in each horizontal
 // bin so a short-lived peak is still visible at long ranges.
-export function plot(readings: Reading[], end: number, minutes: number) {
+export function plot(readings: Reading[], end: number, minutes: number, scale = 100) {
   const span = minutes * 60000
   const bins = new Map<number, number>()
   for (const { time, value } of readings) {
     if (!Number.isFinite(value) || time < end - span || time > end) continue
     const x = Math.round((187 * (time - end + span)) / span)
-    bins.set(x, Math.max(0, bins.get(x) ?? 0, Math.min(100, value)))
+    bins.set(x, Math.max(0, bins.get(x) ?? 0, Math.min(100, (value / scale) * 100)))
   }
   return Array.from(bins, ([x, v]) => x + ',' + (44 - 0.4 * v).toFixed(2)).join(' ')
 }
@@ -86,4 +86,62 @@ export function processShare(
     { name: '空闲', kind: 'free', size: Math.max(0, total - used) }
   )
   return rows.filter((p) => p.size > 0).map((p) => ({ ...p, percent: (100 * p.size) / total }))
+}
+
+type GPUSample = {
+  device_backend?: string
+  sampled_at?: number
+  gpu?: { sampled_at?: number; devices?: Record<string, unknown>[] }
+}
+
+function metric(n: unknown, max = Number.MAX_SAFE_INTEGER) {
+  return typeof n === 'number' && n >= 0 && n <= max ? n : undefined
+}
+function gibibytes(bytes: unknown) {
+  const n = metric(bytes)
+  return n != null && Number.isSafeInteger(n) ? n / 2 ** 30 : undefined
+}
+
+// Compare timestamps from the same server. A remote clock need not match
+// the browser's. Older servers may have only the outer sample timestamp.
+export function gpuReadings(system?: GPUSample, failed = false) {
+  const gpu = system?.gpu
+  if (!Array.isArray(gpu?.devices)) return []
+  const at = metric(gpu.sampled_at)
+  const now = metric(system?.sampled_at)
+  const expired = gpu.sampled_at !== undefined && (!at || !now || now < at || now - at > 5000)
+  return gpu.devices
+    .filter((g) => g && typeof g === 'object')
+    .map((g, i) => {
+      const index = metric(g.index) ?? i
+      const name = typeof g.name === 'string' && g.name ? g.name : 'GPU ' + index
+      const shared = g.shared_memory === true || system?.device_backend === 'mlx'
+      const current = expired || failed ? {} : g
+      // Legacy shared devices reported host RAM in vram_* fields. Never use
+      // those fields for a shared device, even when newer counters are absent.
+      const capacity = g.vram_total_gb ?? g.memory_total_gb
+      const total = shared ? undefined : metric(capacity) || undefined
+      const limit = capacity == null ? undefined : (total ?? -1)
+      const used = shared ? gibibytes(current.gpu_memory_in_use_bytes) : metric(current.vram_used_gb, limit)
+      return {
+        index,
+        name,
+        shared,
+        time: at ?? now,
+        utilization: metric(current.gpu_utilization_pct, 100),
+        used,
+        total,
+        free: shared ? undefined : metric(current.vram_free_gb, limit),
+        percent: total && used != null ? (used / total) * 100 : undefined,
+        allocated: shared ? gibibytes(current.gpu_memory_allocated_bytes) : undefined,
+        budget: shared ? gibibytes(g.metal_recommended_working_set_bytes) || undefined : undefined,
+        temperature: metric(current.temperature_c),
+        power: metric(current.power_draw_w),
+      }
+    })
+}
+
+export function gpuMemory(n?: number) {
+  if (n == null || metric(n) == null) return '—'
+  return (n > 0 && n < 0.01 ? '<0.01' : n.toFixed(2)) + ' GiB'
 }

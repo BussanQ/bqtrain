@@ -37,13 +37,12 @@ func trainingDevice(parent context.Context) (string, []M, []string) {
 func visibleGPUs(csv, mask string, restricted bool) ([]M, []string) {
 	type adapter struct {
 		index, uuid, name string
-		total, free       float64
 		stats             M
 	}
 	var hardware []adapter
 	for _, row := range strings.Split(strings.TrimSpace(csv), "\n") {
 		cells := strings.Split(row, ",")
-		if len(cells) != 5 && len(cells) != 8 {
+		if len(cells) != 5 && len(cells) != 8 && len(cells) != 9 {
 			continue
 		}
 		for i := range cells {
@@ -52,25 +51,33 @@ func visibleGPUs(csv, mask string, restricted bool) ([]M, []string) {
 		if _, err := strconv.ParseUint(cells[0], 10, 32); err != nil || !strings.HasPrefix(cells[1], "GPU-") {
 			continue
 		}
-		total, _ := strconv.ParseFloat(cells[3], 64)
-		free, _ := strconv.ParseFloat(cells[4], 64)
-		if total < 0 || free < 0 || free > total || math.IsInf(total, 0) || math.IsInf(free, 0) || math.IsNaN(total) ||
-			math.IsNaN(free) {
-			total, free = 0, 0
-		}
 		stats := M{}
-		if total > 0 {
-			stats["memory_total_gb"] = total / 1024
-			stats["vram_utilization_pct"] = (total - free) * 100 / total
+		total, totalErr := strconv.ParseFloat(cells[3], 64)
+		free, freeErr := strconv.ParseFloat(cells[4], 64)
+		if totalErr == nil && total > 0 && !math.IsInf(total, 0) {
+			stats["total_gb"], stats["vram_total_gb"], stats["memory_total_gb"] = total/1024, total/1024, total/1024
+			validFree := freeErr == nil && free >= 0 && free <= total
+			if validFree {
+				stats["free_gb"], stats["vram_free_gb"] = free/1024, free/1024
+			}
+			used, validUsed := total-free, validFree
+			if len(cells) == 9 {
+				// The driver can reserve memory separately from used and free.
+				n, err := strconv.ParseFloat(cells[8], 64)
+				used, validUsed = n, err == nil && n >= 0 && n <= total
+			}
+			if validUsed {
+				stats["vram_used_gb"], stats["vram_utilization_pct"] = used/1024, used/total*100
+			}
 		}
-		if len(cells) == 8 {
+		if len(cells) >= 8 {
 			for i, k := range []string{"gpu_utilization_pct", "temperature_c", "power_draw_w"} {
-				if v, err := strconv.ParseFloat(cells[5+i], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
+				if v, err := strconv.ParseFloat(cells[5+i], 64); err == nil && v >= 0 && !math.IsInf(v, 0) && (i != 0 || v <= 100) {
 					stats[k] = v
 				}
 			}
 		}
-		hardware = append(hardware, adapter{cells[0], cells[1], cells[2], total / 1024, free / 1024, stats})
+		hardware = append(hardware, adapter{cells[0], cells[1], cells[2], stats})
 	}
 	var targets []string
 	if restricted {
@@ -103,10 +110,7 @@ func visibleGPUs(csv, mask string, restricted bool) ([]M, []string) {
 			break
 		}
 		seen[match.uuid] = true
-		cards = append(cards, M{
-			"index": len(ids), "name": match.name, "total_gb": match.total, "free_gb": match.free,
-			"vram_total_gb": match.total, "vram_free_gb": match.free, "vram_used_gb": match.total - match.free,
-		})
+		cards = append(cards, M{"index": len(ids), "name": match.name})
 		for k, v := range match.stats {
 			cards[len(cards)-1][k] = v
 		}
@@ -118,12 +122,38 @@ func visibleGPUs(csv, mask string, restricted bool) ([]M, []string) {
 // Hardware monitoring refreshes memory and utilization, never the launch
 // mapping. A changed or inaccessible system inventory cannot reorder a job.
 func (t *trainingState) liveCards(parent context.Context) []M {
+	if cards := t.sampleCUDA(parent); cards != nil {
+		return cards
+	}
+	return t.cards
+}
+
+// A launch-time inventory is useful for planning, but its free/used readings
+// cannot be presented as current when a probe fails or has no live provider.
+func (t *trainingState) monitorCards(parent context.Context) []M {
+	if cards := t.sampleCUDA(parent); cards != nil {
+		return cards
+	}
+	cards := make([]M, 0, len(t.cards))
+	for _, card := range t.cards {
+		static := M{"index": card["index"], "name": card["name"]}
+		for _, k := range []string{"total_gb", "memory_total_gb", "vram_total_gb"} {
+			if card[k] != nil {
+				static[k] = card[k]
+			}
+		}
+		cards = append(cards, static)
+	}
+	return cards
+}
+
+func (t *trainingState) sampleCUDA(parent context.Context) []M {
 	if t.device != "cuda" {
-		return t.cards
+		return nil
 	}
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
-	query := "--query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,temperature.gpu,power.draw"
+	query := "--query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,temperature.gpu,power.draw,memory.used"
 	out, e := exec.CommandContext(ctx, "nvidia-smi", query, "--format=csv,noheader,nounits").Output()
 	if e == nil {
 		cards, _ := visibleGPUs(string(out), strings.Join(t.gpuSelectors, ","), true)
@@ -131,7 +161,7 @@ func (t *trainingState) liveCards(parent context.Context) []M {
 			return cards
 		}
 	}
-	return t.cards
+	return nil
 }
 
 func (t *trainingState) backend(m M) string {
