@@ -102,8 +102,12 @@ func scopeFixture(t *testing.T) (*App, *atomic.Int32, chan string) {
 					item = `{"id":"Demo/Skipped"}`
 				}
 				total = 200
-			case "fixture":
+			case "popular":
 				if q.Get("sort") != "downloads" {
+					t.Error(q)
+				}
+			case "fixture":
+				if q.Has("sort") {
 					t.Error(q)
 				}
 				if q.Get("page_number") == "1" {
@@ -193,7 +197,9 @@ func TestNativeModelScopeCatalog(t *testing.T) {
 	}
 	const datasets = "/api/hub/modelscope/api/datasets"
 	for path, want := range map[string]string{
-		msCatalog: scopeRepo,
+		msCatalog:                     scopeRepo,
+		msCatalog + "?search=fixture": "Demo/First",
+		msCatalog + "?search=popular&sort=downloads":   scopeRepo,
 		msCatalog + "?sort=lastModified&search=latest": scopeRepo,
 		msCatalog + "/" + scopeRepo + "?blobs=true":    `"pointerSize":134`,
 		msCatalog + "/google-t5/t5-small?expand=tags":  "google-t5/t5-small",

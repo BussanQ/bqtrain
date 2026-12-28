@@ -1,4 +1,5 @@
 import { api, ApiError, blobURL, external } from '../api'
+import { modelSearch, rankModels } from './modelSearch'
 import { query, repoId, type HubRecord, type Kind } from './catalog'
 
 interface Health {
@@ -137,15 +138,17 @@ export async function searchHub(source: HubSource, kind: Kind, opts: SearchOptio
   // Old relays may omit Link. In that case prefetched Hub pages expand
   // the same result window, while ModelScope supports page numbers.
   const limit = source.modelScope ? 50 : opts.cursor ? 30 : Math.min(1000, 30 * opts.page)
+  const search = opts.search.trim()
+  const author = opts.author.trim()
+  const relevant = kind === 'models' && search && opts.sort === 'relevance'
   const params = query({
-    search: opts.search.trim(),
-    author: opts.author.trim(),
+    ...(relevant ? modelSearch(search, author, source.modelScope) : { search, author }),
     limit,
     full: true,
     filter: opts.filter,
     pipeline_tag: opts.task,
-    sort: opts.sort,
-    direction: -1,
+    sort: relevant ? undefined : opts.sort,
+    direction: relevant ? undefined : -1,
     p: source.modelScope ? opts.page : undefined,
     cursor: opts.cursor,
   })
@@ -153,8 +156,9 @@ export async function searchHub(source: HubSource, kind: Kind, opts: SearchOptio
   if (!Array.isArray(data)) throw new Error('模型源未返回有效的仓库列表。')
   const cursor = next?.get('cursor') || ''
   const nextPage = Number(next?.get('p'))
+  const records = data.filter((r) => !!r?.id)
   return {
-    records: data.filter((r) => !!r?.id),
+    records: relevant ? rankModels(records, search) : records,
     more: source.modelScope
       ? (Number.isSafeInteger(nextPage) && nextPage > opts.page) || (!source.native && !next && data.length > 0)
       : cursor

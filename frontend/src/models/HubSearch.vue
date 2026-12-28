@@ -34,7 +34,12 @@ const search = ref(props.initialQuery || '')
 const author = ref('')
 const task = ref('')
 const filter = ref('')
-const sort = ref('downloads')
+const selectedSort = ref('')
+const canRank = computed(() => isModels.value && !!search.value.trim())
+const sort = computed({
+  get: () => selectedSort.value || (canRank.value ? 'relevance' : 'downloads'),
+  set: (value: string) => (selectedSort.value = value === 'relevance' ? '' : value),
+})
 const page = ref(1)
 const cursor = ref('')
 let active = true
@@ -84,11 +89,17 @@ function tags(item: HubRecord) {
 }
 function resetFilters() {
   task.value = filter.value = author.value = ''
-  sort.value = 'downloads'
+  selectedSort.value = ''
   fetchPage()
 }
 let controller: AbortController | undefined
 let timer: number | undefined
+function resetPage() {
+  page.value = 1
+  cursor.value = ''
+  more.value = false
+  records.value = []
+}
 async function fetchPage(append = false) {
   if (!active) return
   clearTimeout(timer)
@@ -97,13 +108,7 @@ async function fetchPage(append = false) {
   controller = request
   error.value = ''
   busy.value = true
-  if (!append) {
-    page.value = 1
-    cursor.value = ''
-    more.value = false
-    records.value = []
-  }
-  const next = page.value
+  if (!append) resetPage()
   if ([search.value, author.value].some((s) => /^(?:[./~]|ref:|[A-Za-z]:[\\/])/.test(s.trim()))) {
     busy.value = false
     error.value = '在线目录只接受仓库名和检索词。请在本地页面添加文件。'
@@ -114,26 +119,31 @@ async function fetchPage(append = false) {
     timedOut = true
     request.abort()
   }, 25000)
-  const opts = {
-    search: direct.value || search.value,
-    author: author.value,
-    task: task.value,
-    filter: filter.value,
-    sort: sort.value,
-    page: next,
-    cursor: cursor.value,
-  }
   try {
     const endpoint = await hubSource(request.signal)
     if (request.signal.aborted) return
+    // A source change between pages invalidates both the cursor and the rows.
+    if (append && (source.value?.base !== endpoint.base || source.value.name !== endpoint.name)) {
+      resetPage()
+      append = false
+    }
     source.value = endpoint
+    const opts = {
+      search: direct.value || search.value,
+      author: author.value,
+      task: task.value,
+      filter: filter.value,
+      sort: sort.value,
+      page: page.value,
+      cursor: cursor.value,
+    }
     const result = await searchHub(endpoint, props.kind, opts, request.signal)
     if (request.signal.aborted) return
     const previous = records.value.length
     const merged = append ? [...records.value, ...result.records] : result.records
     records.value = [...new Map(merged.map((r) => [r.id, r])).values()]
     // A native filtered page can be empty while Link advances past it.
-    const advancing = endpoint.native && endpoint.modelScope && result.page > next
+    const advancing = endpoint.native && endpoint.modelScope && result.page > opts.page
     more.value = result.more && (!append || advancing || !!result.cursor || records.value.length > previous)
     page.value = result.page
     cursor.value = result.cursor
@@ -151,13 +161,18 @@ watch(
     search.value = value || ''
   }
 )
-watch([search, author], () => {
-  if (!active) return
-  clearTimeout(timer)
-  controller?.abort()
-  busy.value = true
-  timer = window.setTimeout(() => fetchPage(), 450)
-})
+watch(
+  [search, author],
+  () => {
+    if (!active) return
+    clearTimeout(timer)
+    controller?.abort()
+    busy.value = true
+    timer = window.setTimeout(() => fetchPage(), 450)
+  },
+  // Resetting the filters immediately fetches and clears this debounce.
+  { flush: 'sync' }
+)
 function submit() {
   if (direct.value) emit('select', records.value.find((r) => r.id === direct.value) || { id: direct.value })
   else fetchPage()
@@ -194,6 +209,7 @@ onBeforeUnmount(stop)
         <ArrowRight :size="15" />
       </button>
       <select v-model="sort" aria-label="排序" @change="fetchPage()">
+        <option v-if="canRank" value="relevance">相关度</option>
         <option value="downloads">下载最多</option>
         <option value="likes">收藏最多</option>
         <option value="lastModified">最近更新</option>
