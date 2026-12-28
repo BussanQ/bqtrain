@@ -104,14 +104,6 @@ const saved = ref<Record<string, unknown>>({})
 const savedKey = ref('')
 const prefs = ref(readLaunch())
 const fingerprint = ref('')
-const acceleration = ref<Record<string, { available: boolean; reason?: string }>>()
-async function probeMLX() {
-  await run('probe-mlx', async () => {
-    const report = await api('/api/inference/mlx-features', withModel())
-    if (report.missing) throw new Error('请在推理解释器安装独立的 unsloth_zoo 库')
-    acceleration.value = report
-  })
-}
 const adapters = ref<{ repo_id: string; filename: string; path: string }[]>()
 const reviewing = computed(
   () => !!checked.value?.requires_trust_remote_code || !!checked.value?.requires_security_review
@@ -271,7 +263,7 @@ let active = true
 function leaveSplash() {
   const load = pending
   pending = undefined
-  if (load?.id && engine.value?.base === load.base && localOwner.value && !engine.value?.ownerLocked) {
+  if (load?.id && engine.value?.base === load.base && localOwner.value) {
     void api('/api/inference/unload', {
       model_path: load.model,
       cancel_load_request_id: load.id,
@@ -290,12 +282,7 @@ function leaveSplash() {
   }
 }
 function resumeSplash() {
-  if (
-    active &&
-    (route.page === 'models' || route.page === 'runtime') &&
-    localOwner.value &&
-    !engine.value?.ownerLocked
-  )
+  if (active && (route.page === 'models' || route.page === 'runtime') && localOwner.value)
     lifetime.value ??= new AbortController()
 }
 onDeactivated(() => {
@@ -311,7 +298,6 @@ watch(
     () => route.page,
     () => route.key,
     () => engine.value?.base,
-    () => engine.value?.ownerLocked,
     () => props.model,
     () => props.variant,
     localOwner,
@@ -968,43 +954,7 @@ async function cancel() {
                 每轮草稿词元数
                 <input type="number" min="1" max="16" placeholder="3" v-model.number="prefs.spec_draft_n_max" />
               </label>
-              <label class="field">
-                按需读取 PLE 比例
-                <input v-model="prefs.mlx_ple_offload" placeholder="auto、off 或 0 至 1" />
-              </label>
-              <label class="field">
-                按需读取 MoE 比例
-                <input v-model="prefs.mlx_expert_offload" placeholder="auto、off 或 0 至 1" />
-              </label>
-              <label class="check">
-                <input
-                  type="checkbox"
-                  v-model="prefs.mlx_preserve_dtype"
-                  :disabled="prefs.text_precision !== 'stored'"
-                />
-                保留原始精度
-              </label>
-              <label class="check">
-                <input type="checkbox" v-model="prefs.mlx_fast_verify" />
-                快速验证（实验）
-              </label>
-              <label class="check">
-                <input type="checkbox" v-model="prefs.mlx_int8_prefill" />
-                INT8 预填充（实验）
-              </label>
-              <label class="check">
-                <input type="checkbox" v-model="prefs.mlx_ane_prefill" />
-                神经网络引擎预填充（实验）
-              </label>
-              <button type="button" :disabled="lock" class="secondary" @click="probeMLX">
-                {{ busy === 'probe-mlx' ? '检查中…' : '检查预填充与快速验证' }}
-              </button>
-              <p v-for="(item, key) in acceleration" :key="key" class="hint wide">
-                {{ key }} · {{ item.available ? '可用' : item.reason || '不可用' }}
-              </p>
-              <p class="hint wide">
-                草稿需为词表一致的独立文本模型。实验加速需要独立的 unsloth_zoo，可能影响精度。
-              </p>
+              <p class="hint wide">草稿需为词表一致的独立文本模型。</p>
             </template>
           </div>
         </details>

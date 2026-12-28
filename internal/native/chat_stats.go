@@ -84,7 +84,7 @@ func (s *chatStats) observe(chunk M, engine string) {
 		}
 	}
 	n, predicted := tokenCount(u, "completion_tokens"), tokenCount(t, "predicted_n")
-	// Legacy external tool loops can pair cumulative usage with only the
+	// Multi-pass tool loops can pair cumulative usage with only the
 	// last pass's timings. Never present that rate as covering every token.
 	if n > 0 && (predicted > 0 || chunk["id"] == "chatcmpl-external-tools") && predicted != n {
 		s.tokens, s.rate, s.ms, s.estimated = n, 0, 0, false
@@ -114,7 +114,7 @@ func (s *chatStats) observe(chunk M, engine string) {
 		s.ms = ms
 	}
 	if rate > 0 {
-		s.rate, s.estimated = rate, t["source"] == "studio" || t["estimated"] == true
+		s.rate, s.estimated = rate, t["estimated"] == true
 	} else if s.rate == 0 && ms > 0 && predicted > 1 && t["source"] == nil && chunk["type"] != "bq_tool_usage" {
 		// Only approximate a known engine's own window. Never infer decode
 		// time from the tail of the HTTP stream or a tool loop.

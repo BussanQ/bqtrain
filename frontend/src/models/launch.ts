@@ -16,13 +16,7 @@ export interface LaunchPreferences {
   cache_type_kv: string
   text_precision: string
   load_in_4bit: boolean
-  mlx_preserve_dtype: boolean
   mlx_kv_quant: string
-  mlx_int8_prefill: boolean
-  mlx_ane_prefill: boolean
-  mlx_fast_verify: boolean
-  mlx_ple_offload: string | number
-  mlx_expert_offload: string | number
   npu_family: string
   npu_power_mode: string
   npu_prefill_chunk_len?: number
@@ -67,13 +61,7 @@ export function readLaunch(source: Dict = {}): LaunchPreferences {
     cache_type_kv: '',
     text_precision: 'stored',
     load_in_4bit: true,
-    mlx_preserve_dtype: false,
     mlx_kv_quant: 'auto',
-    mlx_int8_prefill: false,
-    mlx_ane_prefill: false,
-    mlx_fast_verify: false,
-    mlx_ple_offload: 'auto',
-    mlx_expert_offload: 'auto',
     npu_family: '',
     npu_power_mode: '',
     npu_prefill_chunk_len: undefined,
@@ -189,13 +177,6 @@ export function launchBody(prefs: LaunchPreferences): Dict {
       .map((v) => v.trim())
       .filter(Boolean)
   else delete body.llama_extra_args
-  for (const key of ['mlx_ple_offload', 'mlx_expert_offload']) {
-    if (body[key] != null && !['off', 'auto'].includes(String(body[key]))) {
-      const amount = Number(body[key])
-      if (!Number.isFinite(amount) || amount < 0 || amount > 1) throw new Error('MLX 卸载比例应在 0 到 1 之间。')
-      body[key] = amount
-    }
-  }
   return body
 }
 export function storedPreferences(body: Dict, source: Dict, modelId: string) {

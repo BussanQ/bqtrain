@@ -1,6 +1,6 @@
 # 训练、记录与导出
 
-桌面应用与独立网页服务共用[训练调度器](../internal/native/training.go)。Go 先验证输入和权限，登记启动请求并预留资源，再启动一次性计算进程。启动、停止、恢复、记录、分享和导出都由当前工作区处理。对照实现位置、模块测试与硬件验证范围可查[功能对照](studio-parity.md#训练与计算资源)。
+桌面应用与独立网页服务共用[训练调度器](../internal/native/training.go)。Go 先验证输入和权限，登记启动请求并预留资源，再启动一次性计算进程。启动、停止、恢复、记录、分享和导出都由当前工作区处理。对照实现位置、模块测试与硬件验证范围可查[功能清单](features.md#训练与计算资源)。
 
 ## 配置环境
 
@@ -8,7 +8,7 @@
 
 在「运行环境」可以查看当前解释器、托管环境状态、安装目标和可用磁盘空间。修复时会另建目录，检查通过且配置写入成功后切换，保留原有环境。独立服务首次安装也可使用 `bqtraind -install-training auto`。安装选项有 `mlx`、`cuda`、`cuda128`、`rocm`、`xpu` 与 `cpu`，可用性受主机平台限制。
 
-在 Apple Silicon 和 NVIDIA 环境中，安装器使用 Unsloth 核心库。部分官方发行包内附带独立应用代码，安装器会从**本次新建的专用环境**中排除 `studio` 包，再检查导入。不会改动用户指定的 Python 或既有环境。只做普通 MLX 文本微调时也可以使用仅装有 MLX、mlx-lm、Transformers、Datasets 及其依赖的自备环境。结构化决策和草稿模型需要匹配的 `unsloth`、`unsloth_zoo`。
+在支持的加速环境中，安装器根据发行包清单，仅在新建的专用环境中保留 Unsloth 训练库及其元数据，再验证训练接口。不会改动用户指定的 Python 或既有环境。只做普通 MLX 文本微调时也可以使用仅装有 MLX、mlx-lm、Transformers、Datasets 及其依赖的自备环境。结构化决策和草稿模型需要匹配的 `unsloth`、`unsloth_zoo`。
 
 | 路径 | 实现和输入 |
 | --- | --- |
@@ -20,7 +20,7 @@
 | 结构化决策 | 使用 [FastDecisionModel](https://github.com/unslothai/unsloth/blob/main/unsloth/models/decision.py) 和 DecisionTrainer。支持 Clef、Laya，以及 Apple Silicon 上的兼容 d1 模型 |
 | 推测解码 | Go 在主模型保存并释放进程后，调用 [Unsloth Zoo](https://github.com/unslothai/unsloth-zoo/tree/main/unsloth_zoo/speculative) 的 EAGLE-3、DSpark 或 MTP 训练器 |
 | 图片 LoRA | Diffusers 的 SD 1.5 与 SDXL UNet。支持同名文本说明、梯度累积、SNR 加权、样图、保存与恢复。非 CUDA 环境走 CPU |
-| 图像和视频 DiT | 按系列选择 FLUX、Wan、LTX、SD3、Qwen Image 等模型。流匹配、EMA、采样及恢复能力取决于系列。参见[媒体训练矩阵](studio-parity.md#图像与视频训练)。视频解码需要 PyAV |
+| 图像和视频 DiT | 按系列选择 FLUX、Wan、LTX、SD3、Qwen Image 等模型。流匹配、EMA、采样及恢复能力取决于系列。参见[媒体训练矩阵](features.md#图像与视频训练)。视频解码需要 PyAV |
 
 模型仓库自带 Python 代码默认关闭。确需运行时，先检查文件、版本与内容指纹，再对本次来源进行授权。源端点、版本、文件内容或授权发生变化时需重新核对。自定义代码具有当前系统用户的文件和网络权限，指纹校验只确认内容一致。成员和受限会话不能发放此类授权。
 
@@ -44,7 +44,7 @@ GGUF 训练限支持该格式的 CUDA 文本后端，需要单文件权重。请
 - LoRA+ 的学习率倍率应大于 0 且不超过 1024。继续预训练至少选择一个投影模块。偏好训练需要为回答保留上下文，KTO 的批次要求随损失函数而定。GRPO 至少保留一个非零权重的奖励项。
 - 启动申请有独立 ID。网络中断后界面按 ID 查询接收状态，重复提交同一申请可以找回同一任务。预检阶段也能取消。运行中的「停止并保存」依赖计算库到达可保存的步骤，强制停止可能只保留此前的完整检查点。
 
-已有工作区中的旧训练记录和指标会在首次打开时导入。可以复用参数或从原位置导出权重。旧记录不能直接恢复优化器，删除记录不会删除旧文件。
+训练记录与指标保存在当前工作区。恢复训练需要对应的检查点和优化器状态。
 
 ### 调度与并行
 

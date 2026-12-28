@@ -53,7 +53,7 @@ func TestChatRewind(t *testing.T) {
 	}
 	values["action"], values["fingerprint"] = "apply", plan["fingerprint"]
 	agentAPI(t, s, "POST", prefix+"rewind", values, 200)
-	root := join(s.root, s.dataDir, "sandbox", thread)
+	root := join(s.root, workspaceDir, "sandbox", thread)
 	if string(smallFile(join(root, "data.txt"))) != "first" {
 		t.Fatal("restore")
 	}

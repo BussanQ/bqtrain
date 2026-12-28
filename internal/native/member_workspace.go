@@ -322,7 +322,7 @@ func (s *Service) memberTraining(m M, media bool) error {
 		m["base_model"] = v.path
 		path := str(m, "data_dir")
 		if filepath.IsAbs(path) {
-			if !s.memberPath(path) || filepath.Dir(path) != join(s.root, s.dataDir, "assets", "datasets", "diffusion") {
+			if !s.memberPath(path) || filepath.Dir(path) != join(s.root, workspaceDir, "assets", "datasets", "diffusion") {
 				return noAccess
 			}
 			m["data_dir"] = filepath.Base(path)

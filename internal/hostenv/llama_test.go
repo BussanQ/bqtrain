@@ -19,7 +19,7 @@ func TestLlamaSelection(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("PATH", home)
 	t.Setenv("USERPROFILE", home)
-	shared, private := filepath.Join(home, ".unsloth", "llama.cpp"), filepath.Join(root, "llama.cpp")
+	shared, private := filepath.Join(home, ".other-app", "llama.cpp"), filepath.Join(root, "llama.cpp")
 	binary := func(dir string) {
 		if err := os.MkdirAll(dir, 0700); err != nil {
 			t.Fatal(err)

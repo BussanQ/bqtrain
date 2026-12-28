@@ -345,7 +345,7 @@ func (c *Column) compile() error {
 		}
 		params := object(m["validator_params"])
 		switch get(m, "validator_type") {
-		case "code", "json", "markdown", "local_callable":
+		case "code", "json", "markdown":
 			c.check, err = compileCheck(m)
 		case "remote":
 			if get(params, "endpoint_url") == "" {

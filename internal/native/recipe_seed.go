@@ -1,14 +1,11 @@
 package native
 
 import (
-	"bytes"
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"io"
 	"io/fs"
-	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -92,17 +89,11 @@ func (s *Service) recipeSeedHTTP(w http.ResponseWriter, r *http.Request, action 
 			"split":         split,
 		}, nil
 	case "inspect-upload":
-		if (m["content_base64"] != nil) == (m["file_ids"] != nil) {
-			return nil, errors.New("请提供单个文件内容或一组已上传的文件")
-		}
 		if err := recipeBounds(m, "unstructured_chunk_size", 1, 20000); err != nil {
 			return nil, err
 		}
 		if err := recipeBounds(m, "unstructured_chunk_overlap", 0, 20000); err != nil {
 			return nil, err
-		}
-		if m["content_base64"] != nil {
-			return s.inspectRecipeLegacy(w, r, m, size)
 		}
 		block := str(m, "block_id")
 		files := list(m["file_ids"])
@@ -140,7 +131,7 @@ func (s *Service) recipeSeedHTTP(w http.ResponseWriter, r *http.Request, action 
 }
 
 func (s *Service) recipeDocsDir() string {
-	return join(s.root, s.dataDir, "assets", "datasets", recipeDocs)
+	return join(s.root, workspaceDir, "assets", "datasets", recipeDocs)
 }
 
 func (s *Service) uploadRecipeDocument(w http.ResponseWriter, r *http.Request) (M, error) {
@@ -177,9 +168,6 @@ func (s *Service) uploadRecipeDocument(w http.ResponseWriter, r *http.Request) (
 	)
 }
 
-func (s *Service) storeRecipeDocument(ctx context.Context, block, name string, raw []byte) (M, error) {
-	return s.storeRecipeInput(ctx, block, documentInput{name: name, raw: raw})
-}
 func (s *Service) storeRecipeInput(ctx context.Context, block string, in documentInput) (M, error) {
 	name, raw := in.name, in.raw
 	if !documentExtension(name) && !imageDocument(name) {
@@ -222,62 +210,6 @@ func (s *Service) storeRecipeInput(ctx context.Context, block string, in documen
 		return nil, e
 	}
 	return M{"file_id": id, "filename": name, "status": "ok", "size_bytes": len(raw)}, nil
-}
-
-func (s *Service) inspectRecipeLegacy(w http.ResponseWriter, r *http.Request, m M, size int) (M, error) {
-	name := str(m, "filename")
-	if !workspaceBaseName(name) || len(str(m, "content_base64")) > base64.StdEncoding.EncodedLen(documentFileLimit) {
-		return nil, badSeed
-	}
-	raw, e := base64.StdEncoding.DecodeString(str(m, "content_base64"))
-	if e != nil {
-		return nil, badSeed
-	}
-	if m["seed_source_type"] == "unstructured" {
-		id := randomID()[:32]
-		item, e := s.storeRecipeDocument(r.Context(), id, name, raw)
-		if e != nil {
-			return nil, e
-		}
-		path := join(s.recipeDocsDir(), id, str(item, "file_id")+".extracted.txt")
-		data, total, e := s.documentSeeds(
-			r.Context(),
-			M{"path": path, "chunk_size": m["unstructured_chunk_size"], "chunk_overlap": m["unstructured_chunk_overlap"]},
-			size,
-		)
-		return M{
-			"dataset_name":  name,
-			"resolved_path": path,
-			"preview_rows":  data,
-			"columns":       documentSeedColumns,
-			"total_rows":    total,
-		}, e
-	}
-	// A legacy upload must pass exactly the same checks as a dataset upload.
-	var body bytes.Buffer
-	form := multipart.NewWriter(&body)
-	part, e := form.CreateFormFile("file", name)
-	if e != nil {
-		return nil, e
-	}
-	if _, e = part.Write(raw); e != nil {
-		return nil, e
-	}
-	if e = form.Close(); e != nil {
-		return nil, e
-	}
-	req, e := http.NewRequestWithContext(r.Context(), "POST", "/api/hub/datasets/upload", &body)
-	if e != nil {
-		return nil, e
-	}
-	req.Header.Set("Content-Type", form.FormDataContentType())
-	uploaded, e := s.datasetUpload(w, req)
-	if e != nil {
-		return nil, e
-	}
-	path := str(uploaded, "stored_path")
-	data, cols, e := s.datasetSeed(r.Context(), path, "", "", size)
-	return M{"dataset_name": name, "resolved_path": path, "preview_rows": data, "columns": cols}, e
 }
 
 var documentSeedColumns = []string{"chunk_text", "source_file", "chunk_index"}

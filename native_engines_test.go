@@ -264,9 +264,9 @@ func TestEngineOwnerIsolation(t *testing.T) {
 		a.State().Config.LlamaDir != bin {
 		t.Fatal("invalid path accepted")
 	}
-	// A locked workspace must not expose the native manager or change settings.
+	// A stopped gateway must not expose the native manager or change settings.
 	a.mu.Lock()
-	a.local.ownerLocked = true
+	a.state.Phase = "stopped"
 	a.mu.Unlock()
 	for _, p := range []string{path, "/api/settings/default-engine", "/api/settings/native-runtime", "/api/inference/engine-route", "/api/llama/backend"} {
 		for _, method := range []string{"GET", "PUT", "POST"} {
@@ -276,7 +276,7 @@ func TestEngineOwnerIsolation(t *testing.T) {
 		}
 	}
 	a.mu.Lock()
-	a.local.ownerLocked = false
+	a.state.Phase = "running"
 	a.mu.Unlock()
 	if a.State().Config.LlamaDir != bin ||
 		parse(t, call(t, a, "/api/settings/default-engine", "GET", nil))["engine"] != "auto" {

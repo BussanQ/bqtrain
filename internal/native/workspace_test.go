@@ -3,6 +3,7 @@ package native
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -85,6 +86,9 @@ func TestWorkspaceProjects(t *testing.T) {
 	dir := str(p, "sandboxPath")
 	if info, e := os.Stat(dir); e != nil || !info.IsDir() {
 		t.Fatal(dir, e)
+	}
+	if _, err := s.openProjectRoot(M{"rootPath": p["rootPath"]}); !errors.Is(err, projectConflict) {
+		t.Fatal("opened project root without a verified identity", err)
 	}
 	project := testProjects + "/p"
 	workspaceRequest(t, s, "POST", testProjects, M{"name": "覆盖", "id": "p"}, 409)
@@ -240,7 +244,7 @@ func TestWorkspaceFolderGrants(t *testing.T) {
 	}
 }
 
-func TestWorkspaceOwnerAndLegacyProjects(t *testing.T) {
+func TestWorkspaceOwnerAndProjectRoots(t *testing.T) {
 	s := testService(t)
 	s.OwnerActive = func() bool { return false }
 	workspaceRequest(t, s, "GET", testProjects, nil, 403)
@@ -256,20 +260,14 @@ func TestWorkspaceOwnerAndLegacyProjects(t *testing.T) {
 	if _, e := s.GrantFolder(join(s.root, "workspace")); e == nil {
 		t.Fatal("允许关联数据库目录")
 	}
-	if _, e := s.db.Exec("INSERT INTO chat_projects(id,name,created_at,updated_at) VALUES('old','旧项目',1,1)"); e != nil {
-		t.Fatal(e)
-	}
-	p := testProjects + "/old"
-	initial := workspaceRequest(t, s, "GET", p+"?require_workspace=false", nil, 200)
-	if initial["rootPath"] != nil {
-		t.Fatal(initial)
-	}
+	workspaceRequest(t, s, "POST", testProjects, M{"id": "project", "name": "项目目录"}, 200)
+	p := testProjects + "/project"
 	created := workspaceRequest(t, s, "GET", p, nil, 200)
 	if created["canDeleteFiles"] != true {
 		t.Fatal(created)
 	}
 	workspaceRequest(t, s, "PUT", p+"/files/content", M{"path": "AGENTS.md", "text": "项目说明", "create": true}, 200)
-	if got := workspaceRequest(t, s, "GET", "chat/agents-md?project_id=old", nil, 200); got["text"] != "项目说明" {
+	if got := workspaceRequest(t, s, "GET", "chat/agents-md?project_id=project", nil, 200); got["text"] != "项目说明" {
 		t.Fatal(got)
 	}
 	if got := workspaceRequest(t, s, "GET", "chat/project-folder-access", nil, 200); got["serverPath"] != false {

@@ -42,7 +42,7 @@ var Sources = []Source{
 	{"ollama", "Ollama", "", false},
 	{"opencode", "OpenCode", "AGENTS.md", true},
 	{"pi", "Pi", "AGENTS.md", false},
-	{"legacy", "旧工作区备份", "", false},
+	{"bqtrain", "BQTrain 工作区备份", "", false},
 }
 
 func Lookup(key string) (Source, error) {
@@ -129,8 +129,8 @@ func (s Source) baseDirs() []string {
 		return []string{"db.sqlite"}
 	case "opencode":
 		return []string{"."}
-	case "legacy":
-		return []string{"studio.db", "bqtrain.db", "workspace/bqtrain.db"}
+	case "bqtrain":
+		return []string{"bqtrain.db", "workspace/bqtrain.db"}
 	}
 	return nil
 }
@@ -164,8 +164,8 @@ func (s Source) accepts(name string) bool {
 		return !strings.Contains(path, "/") && strings.HasPrefix(base, "opencode") && strings.HasSuffix(base, ".db")
 	case "hermes":
 		return base == "state.db"
-	case "legacy":
-		return base == "studio.db" || base == "bqtrain.db"
+	case "bqtrain":
+		return base == "bqtrain.db"
 	}
 	return false
 }
@@ -384,8 +384,8 @@ func Review(ctx context.Context, key, directory string, selection Selection) (*I
 	if e != nil {
 		return nil, e
 	}
-	if key == "legacy" && strings.TrimSpace(directory) == "" {
-		return nil, errors.New("请明确选择旧工作区的备份目录")
+	if key == "bqtrain" && strings.TrimSpace(directory) == "" {
+		return nil, errors.New("请明确选择 BQTrain 备份目录")
 	}
 	roots := source.Locations(home)
 	if directory != "" {

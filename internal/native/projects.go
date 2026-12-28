@@ -113,7 +113,6 @@ func (g folderGrant) identity() (string, error) {
 
 const projectHome = "documents/projects"
 
-// Resolve legacy workspaces only below the desktop's own documents folder.
 // No path supplied in a request becomes an application-owned workspace.
 func (s *Service) openProjectHome(parent string, create bool) (*os.Root, error) {
 	home, e := os.OpenRoot(s.root)
@@ -121,22 +120,15 @@ func (s *Service) openProjectHome(parent string, create bool) (*os.Root, error) 
 		return nil, e
 	}
 	defer home.Close()
-	var subdir string
-	for _, candidate := range []string{projectHome, "documents/Unsloth Studio"} {
-		if parent == join(s.root, candidate) {
-			subdir = candidate
-			break
-		}
-	}
-	if subdir == "" {
+	if parent != join(s.root, projectHome) {
 		return nil, errors.New("项目工作区不在本机应用管理的目录内")
 	}
 	if create {
-		if e = home.MkdirAll(subdir, 0700); e != nil {
+		if e = home.MkdirAll(projectHome, 0700); e != nil {
 			return nil, e
 		}
 	}
-	return openWorkspaceDir(home, subdir)
+	return openWorkspaceDir(home, projectHome)
 }
 
 func (s *Service) newProjectRoot() (string, string, func(), error) {
@@ -198,12 +190,10 @@ func (s *Service) openProjectRoot(p M) (*os.Root, error) {
 	if e != nil {
 		return nil, e
 	}
-	if id := str(p, "managedIdentity"); id != "" {
-		got, err := rootIdentity(dir)
-		if err != nil || got != id {
-			dir.Close()
-			return nil, projectConflict
-		}
+	got, err := rootIdentity(dir)
+	if err != nil || got == "" || got != str(p, "managedIdentity") {
+		dir.Close()
+		return nil, projectConflict
 	}
 	return dir, nil
 }
@@ -250,42 +240,6 @@ func (s *Service) projectInstructions(id string) (M, error) {
 		return nil, errors.New("项目说明须为 256 KiB 以内的 UTF-8 文本")
 	}
 	return M{"text": string(raw)}, nil
-}
-
-// A compatible old row can predate root_path. Only a blank path gets a new
-// workspace. A missing path on disk might belong to a disconnected volume.
-func (s *Service) ensureProjectDir(p M) error {
-	if str(p, "rootPath") != "" {
-		return nil
-	}
-	path, id, remove, e := s.newProjectRoot()
-	if e != nil {
-		return e
-	}
-	tx, e := s.db.Begin()
-	if e != nil {
-		remove()
-		return e
-	}
-	defer tx.Rollback()
-	res, e := tx.Exec("UPDATE chat_projects SET root_path=? WHERE id=? AND coalesce(root_path,'')=''", path, p["id"])
-	if e == nil {
-		if n, _ := res.RowsAffected(); n != 1 {
-			e = projectConflict
-		}
-	}
-	if e == nil {
-		_, e = tx.Exec("INSERT INTO bq_project_roots(project_id,identity) VALUES(?,?)", p["id"], id)
-	}
-	if e == nil {
-		e = tx.Commit()
-	}
-	if e != nil {
-		remove()
-		return e
-	}
-	p["rootPath"], p["managedIdentity"] = path, id
-	return nil
 }
 
 func projectSettings(p, m M) error {
@@ -587,7 +541,7 @@ func (s *Service) deleteProject(p M, remove bool) (M, error) {
 			return nil, errors.New("请先在版本控制页移除工作树")
 		}
 		if str(p, "managedIdentity") == "" {
-			return nil, errors.New("旧项目工作区无法确认归属，请取消勾选删除文件并手动管理原目录")
+			return nil, errors.New("无法确认项目目录归属，请取消勾选删除文件并手动管理原目录")
 		}
 		dir, e := s.openProjectRoot(p)
 		if e != nil {
@@ -683,9 +637,6 @@ func (s *Service) projectsHTTP(w http.ResponseWriter, r *http.Request, path stri
 		case action == "placement" && r.Method == "PUT":
 			return s.projectPlacement(id, m)
 		case action == "" && r.Method == "GET":
-			if r.URL.Query().Get("require_workspace") != "false" {
-				e = s.ensureProjectDir(p)
-			}
 		case action == "" && r.Method == "PATCH":
 			p, e = s.updateProject(id, m)
 		case action == "" && r.Method == "DELETE":
@@ -707,9 +658,6 @@ func (s *Service) projectsHTTP(w http.ResponseWriter, r *http.Request, path stri
 		case strings.HasPrefix(action, "documents/") && (r.Method == "GET" || r.Method == "HEAD"):
 			return s.projectDocument(w, r, id, strings.TrimPrefix(action, "documents/"))
 		default:
-			if e = s.ensureProjectDir(p); e != nil {
-				return nil, e
-			}
 			if strings.HasPrefix(action, "files") {
 				return s.projectFiles(w, r, p, action, m)
 			}

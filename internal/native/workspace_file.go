@@ -41,7 +41,7 @@ func (s *Service) WithWorkspaceFile(thread, project, name string, action func(st
 		if !scopeExists(s.db, "threads/"+thread) {
 			return noAccess
 		}
-		root, err = s.openDataFolder(join(s.dataDir, "sandbox", thread), false)
+		root, err = s.openDataFolder(join(workspaceDir, "sandbox", thread), false)
 	}
 	if err != nil {
 		return err

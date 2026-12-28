@@ -49,7 +49,7 @@ watch(
   () => (open.value = false)
 )
 watch(
-  () => (connected() && !engine.value?.ownerLocked ? engine.value?.base : undefined),
+  () => (connected() ? engine.value?.base : undefined),
   (base, _, clean) => {
     clearTimeout(timer)
     results.value = []

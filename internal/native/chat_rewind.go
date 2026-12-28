@@ -341,7 +341,7 @@ func (s *Service) rewindChat(r *http.Request, thread string, m M) (any, error) {
 	if !scopeExists(s.db, "threads/"+thread) {
 		return nil, noAccess
 	}
-	dir, e := s.openDataFolder(join(s.dataDir, "sandbox", thread), true)
+	dir, e := s.openDataFolder(join(workspaceDir, "sandbox", thread), true)
 	if e != nil {
 		return nil, e
 	}
@@ -439,7 +439,7 @@ func (s *Service) chatFiles(r *http.Request, id string) (any, error) {
 			files = append(files, v)
 		}
 	}
-	dir, err := s.openDataFolder(join(s.dataDir, "sandbox", id), false)
+	dir, err := s.openDataFolder(join(workspaceDir, "sandbox", id), false)
 	if os.IsNotExist(err) {
 		return M{"files": files}, nil
 	}

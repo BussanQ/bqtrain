@@ -254,16 +254,12 @@ func (s *Service) reviewHistory(
 		if err != nil || identity == "" || req.Identity != "" && identity != req.Identity {
 			return errors.New("导入目录已更换，请重新选择并核对来源")
 		}
-		if req.Source == "legacy" {
-			db := "bqtrain.db"
-			if s.dataDir == "studio" {
-				db = "studio.db"
-			}
-			local, e := os.Stat(filepath.Join(s.root, s.dataDir, db))
+		if req.Source == "bqtrain" {
+			local, e := os.Stat(filepath.Join(s.root, workspaceDir, workspaceDB))
 			if e != nil {
 				return e
 			}
-			for _, name := range []string{"studio.db", "bqtrain.db", filepath.Join("workspace", "bqtrain.db")} {
+			for _, name := range []string{workspaceDB, filepath.Join(workspaceDir, workspaceDB)} {
 				if source, e := root.Stat(name); e == nil && os.SameFile(local, source) {
 					return errors.New("不能将正在使用的工作区作为备份来源")
 				}

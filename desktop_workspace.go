@@ -50,11 +50,9 @@ func workspaceCandidate(name string) (string, error) {
 		return "", errors.New("所选工作区已移动或无法访问")
 	}
 	defer dir.Close()
-	for _, pair := range [][2]string{{"workspace", "bqtrain.db"}, {"studio", "studio.db"}} {
-		if sub, e := dir.Lstat(pair[0]); e == nil && sub.IsDir() {
-			if st, e := dir.Lstat(filepath.Join(pair[0], pair[1])); e == nil && st.Mode().IsRegular() {
-				return resolved, nil
-			}
+	if sub, err := dir.Lstat("workspace"); err == nil && sub.IsDir() {
+		if st, err := dir.Lstat(filepath.Join("workspace", "bqtrain.db")); err == nil && st.Mode().IsRegular() {
+			return resolved, nil
 		}
 	}
 	f, e := dir.Open(".")

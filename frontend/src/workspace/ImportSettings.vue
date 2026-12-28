@@ -390,7 +390,7 @@ function update(plan: Plan, kind: 'sync' | 'toggle' | 'remove') {
               v-model="directory"
               class="fill"
               aria-label="来源目录"
-              :placeholder="source === 'legacy' ? translateUI('请选择备份目录') : translateUI('留空使用默认位置')"
+              :placeholder="source === 'bqtrain' ? translateUI('请选择备份目录') : translateUI('留空使用默认位置')"
             />
             <button class="icon" title="选择来源目录" @click="choose"><FolderOpen :size="16" /></button>
           </div>
@@ -399,7 +399,7 @@ function update(plan: Plan, kind: 'sync' | 'toggle' | 'remove') {
             同时检查此来源的 MCP 服务器配置
           </label>
           <div>
-            <button class="primary" :disabled="source === 'legacy' && !directory.trim()" @click="preview()">
+            <button class="primary" :disabled="source === 'bqtrain' && !directory.trim()" @click="preview()">
               <Archive :size="15" />
               扫描并预览
             </button>

@@ -14,8 +14,7 @@ import (
 	"github.com/yuin/goldmark/text"
 )
 
-// Local checks are data, never paths or callbacks. Accept identifiers from
-// imported Data Designer recipes, but only map the documented built-ins.
+// Only built-in format checks are accepted.
 type formatCheck struct{ language, mode, shape string }
 
 func compileCheck(cfg Map) (*formatCheck, error) {
@@ -32,32 +31,6 @@ func compileCheck(cfg Map) (*formatCheck, error) {
 	case "code":
 	case "json", "markdown":
 		check.language = get(cfg, "validator_type")
-	case "local_callable":
-		marker := get(opts, "validation_function")
-		if marker == "" {
-			marker = get(cfg, "validation_function")
-		}
-		parts := strings.Split(marker, ":")
-		switch parts[0] {
-		case "unsloth_json_validator", "unsloth_markdown_validator":
-			if len(parts) != 1 {
-				return nil, errors.New("格式校验名称无效")
-			}
-			check.language = strings.Split(parts[0], "_")[1]
-		case "unsloth_oxc_validator":
-			if len(parts) > 4 || len(parts) == 1 {
-				return nil, errors.New("请指定 JS 或 TS 校验语言")
-			}
-			check.language = parts[1]
-			if len(parts) > 2 {
-				check.mode = parts[2]
-			}
-			if len(parts) > 3 {
-				check.shape = parts[3]
-			}
-		default:
-			return nil, errors.New("仅可选择内置格式校验器")
-		}
 	default:
 		return nil, errors.New("不支持此校验器")
 	}

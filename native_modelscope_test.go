@@ -284,12 +284,10 @@ func TestNativeModelScopeRequiresOwner(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
 	a := localApp(t, t.TempDir(), hostenv.Config{})
-	// A protected workspace is rejected before activation (covered in
-	// TestLockedWorkspaceUnchanged). Simulate a lost grant on a live gateway.
 	a.mu.Lock()
-	a.local.ownerLocked = true
+	a.state.Phase = "stopped"
 	a.mu.Unlock()
-	if code, raw := requestLocal(a.State().Base, msCatalog, "GET", nil, false); code != 401 || !strings.Contains(raw, "归属") || a.State().PID != 0 {
+	if code, raw := requestLocal(a.State().Base, msCatalog, "GET", nil, false); code != 401 || !strings.Contains(raw, "属主") || a.State().PID != 0 {
 		t.Fatal(code, raw)
 	}
 }

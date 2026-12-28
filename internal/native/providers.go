@@ -35,40 +35,34 @@ func ownerSchema(db *sql.DB) error {
 		return e
 	}
 	defer tx.Rollback()
-	if _, e = tx.Exec(`CREATE TABLE IF NOT EXISTS llm_providers(id TEXT PRIMARY KEY,provider_type TEXT NOT NULL,display_name TEXT NOT NULL,base_url TEXT NOT NULL,is_enabled INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,updated_at TEXT NOT NULL)`); e != nil {
+	if _, e = tx.Exec(`CREATE TABLE IF NOT EXISTS llm_providers(id TEXT PRIMARY KEY,provider_type TEXT NOT NULL,display_name TEXT NOT NULL,base_url TEXT NOT NULL,is_enabled INTEGER NOT NULL DEFAULT 1,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,
+ llm_providers,
+ bq_oauth_client_id TEXT NOT NULL DEFAULT '',
+ bq_model_card_json TEXT NOT NULL DEFAULT '{}',
+ models_json TEXT NOT NULL DEFAULT '[]',
+ manual_models_json TEXT NOT NULL DEFAULT '[]',
+ image_models_json TEXT NOT NULL DEFAULT '[]',
+ available_image_models_json TEXT NOT NULL DEFAULT '[]',
+ video_models_json TEXT NOT NULL DEFAULT '[]',
+ available_video_models_json TEXT NOT NULL DEFAULT '[]',
+ available_models_json TEXT NOT NULL DEFAULT '[]',
+ api_type TEXT NOT NULL DEFAULT 'chat_completions',
+ max_output_tokens INTEGER,
+ auto_compact_tokens INTEGER,
+ first_token_timeout_minutes INTEGER,
+ auto_compact_percent INTEGER,
+ auto_compact_percent_by_model_json TEXT,
+ compaction_mode TEXT,
+ reasoning_config_json TEXT,
+ extra_headers_json TEXT,
+ shared INTEGER NOT NULL DEFAULT 0,
+ request_usage INTEGER NOT NULL DEFAULT 0,
+ remote_tools_only INTEGER NOT NULL DEFAULT 0)`); e != nil {
 		return e
-	}
-	for table, cols := range map[string][]string{
-		"chat_threads": {"sleep_until INTEGER", "modified_at INTEGER", "settings_json TEXT", "forked_from_thread_id TEXT", "forked_from_message_id TEXT", "fork_boundary_message_id TEXT", "model_gguf_variant TEXT", "scheduled_task_id TEXT"},
-		"llm_providers": {
-			"bq_oauth_client_id TEXT NOT NULL DEFAULT ''", "bq_model_card_json TEXT NOT NULL DEFAULT '{}'",
-			"models_json TEXT NOT NULL DEFAULT '[]'", "manual_models_json TEXT NOT NULL DEFAULT '[]'",
-			"image_models_json TEXT NOT NULL DEFAULT '[]'", "available_image_models_json TEXT NOT NULL DEFAULT '[]'",
-			"video_models_json TEXT NOT NULL DEFAULT '[]'", "available_video_models_json TEXT NOT NULL DEFAULT '[]'",
-			"available_models_json TEXT NOT NULL DEFAULT '[]'", "api_type TEXT NOT NULL DEFAULT 'chat_completions'",
-			"max_output_tokens INTEGER", "auto_compact_tokens INTEGER",
-			"first_token_timeout_minutes INTEGER", "auto_compact_percent INTEGER",
-			"auto_compact_percent_by_model_json TEXT", "compaction_mode TEXT", "reasoning_config_json TEXT", "extra_headers_json TEXT",
-			"shared INTEGER NOT NULL DEFAULT 0", "request_usage INTEGER NOT NULL DEFAULT 0", "remote_tools_only INTEGER NOT NULL DEFAULT 0",
-		},
-	} {
-		info, e := rows(tx, "PRAGMA table_info("+table+")")
-		if e != nil {
-			return e
-		}
-		for _, col := range cols {
-			name, _, _ := strings.Cut(col, " ")
-			if !slices.ContainsFunc(info, func(r M) bool { return r["name"] == name }) {
-				if _, e = tx.Exec("ALTER TABLE " + table + " ADD COLUMN " + col); e != nil {
-					return e
-				}
-			}
-		}
 	}
 	if _, e = tx.Exec(forkSchema); e != nil {
 		return e
 	}
-	// Keep existing triggers on upgraded workspaces.
 	if _, e = tx.Exec(`CREATE TRIGGER IF NOT EXISTS chat_message_wakes_thread AFTER INSERT ON chat_messages
  WHEN NEW.role='user' BEGIN
  UPDATE chat_threads SET sleep_until=NULL WHERE sleep_until IS NOT NULL AND
@@ -542,7 +536,7 @@ func reservedHeader(name string) bool {
 	return false
 }
 
-// Old stores may contain URL credentials or sensitive legacy headers. They
+// Connection URLs and headers may include private information. They
 // must not cross the gateway, even if the endpoint itself is no longer usable.
 func publicProvider(p M) M {
 	if u, e := url.Parse(str(p, "base_url")); e != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {

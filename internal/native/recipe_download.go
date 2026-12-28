@@ -2,7 +2,6 @@ package native
 
 import (
 	"archive/zip"
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -113,7 +112,7 @@ func (s *Service) recipeDownloadURL(r *http.Request, id string, j *recipeJob) (M
 			if err != nil {
 				return nil, err
 			}
-			if d.processor == "" && filepath.Base(path) == "recipe_bq_"+id {
+			if d.processor == "" {
 				for _, raw := range list(meta["processors"]) {
 					name, _ := raw.(string)
 					if name == "" || !workspaceBaseName(name) {
@@ -128,9 +127,7 @@ func (s *Service) recipeDownloadURL(r *http.Request, id string, j *recipeJob) (M
 			}
 			if len(d.files) > 1 {
 				d.format = "zip"
-				if filepath.Base(path) == "recipe_bq_"+id {
-					d.files = append(d.files, "metadata.json")
-				}
+				d.files = append(d.files, "metadata.json")
 			}
 		}
 	}
@@ -211,26 +208,6 @@ func (s *Service) downloadRecipe(w http.ResponseWriter, r *http.Request, id stri
 		kind = "application/vnd.apache.parquet"
 	}
 	f, e := openWorkspaceFile(dir, name)
-	if errors.Is(e, os.ErrNotExist) && d.format == "jsonl" && d.processor == "" && filepath.Base(d.path) != "recipe_bq_"+id {
-		w.Header().Set("Content-Type", kind)
-		started := false
-		err := recipeParquetRows(r.Context(), dir, newDatasetRows(0, false), 0, func(v M) error {
-			b, err := json.Marshal(v)
-			if err != nil || len(b) > datasetMaxRecord {
-				return errors.New("无法导出该数据行")
-			}
-			started = true
-			_, err = w.Write(append(b, '\n'))
-			return err
-		})
-		if err != nil {
-			if started {
-				panic(http.ErrAbortHandler)
-			}
-			return nil, err
-		}
-		return nil, sent
-	}
 	if e != nil {
 		return nil, e
 	}
@@ -245,31 +222,6 @@ func (s *Service) downloadRecipe(w http.ResponseWriter, r *http.Request, id stri
 		panic(http.ErrAbortHandler)
 	}
 	return nil, sent
-}
-
-func recipeParquetRows(ctx context.Context, dir *os.Root, rows *datasetRows, offset int, visit func(M) error) error {
-	files, err := recipeShards(dir, "")
-	if err != nil {
-		return err
-	}
-	for _, name := range files {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		f, err := openWorkspaceFile(dir, name)
-		if err != nil {
-			return err
-		}
-		st, err := f.Stat()
-		if err == nil {
-			err = rows.parquetRows(ctx, f, st.Size(), max(0, int64(offset)-rows.total), visit)
-		}
-		f.Close()
-		if err != nil {
-			return err
-		}
-	}
-	return nil
 }
 
 func writeRecipeJSONL(w http.ResponseWriter, rows []json.RawMessage) (any, error) {

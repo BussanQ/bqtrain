@@ -39,7 +39,7 @@ import { restricted } from '../web'
 import { api, blobURL, copy, download, saveText } from '../api'
 import { link as external } from './browser'
 import { contentParts, textOf, visibleMessage, type Message, type Thread, type Tool } from './protocol'
-import { metricsText, legacyMetrics } from './metrics'
+import { metricsText } from './metrics'
 import { pathID, type Lane } from './generation'
 import { openPicture } from './pictures'
 import { attachmentURL } from './attachments'
@@ -750,7 +750,7 @@ function retry(m: Message) {
               {{ replyTime(m) }}
             </time>
             <span v-if="m.role === 'assistant' && m.metadata" class="usage">
-              {{ metricsText(m.metadata.bq ?? legacyMetrics(m.metadata), display.showGenerationDetails, label) }}
+              {{ metricsText(m.metadata.bq, display.showGenerationDetails, label) }}
             </span>
           </div>
           <details v-if="links.forks.has(m.id)" class="fork-list">

@@ -10,8 +10,7 @@ import (
 	"time"
 )
 
-// Project roots are created by this backend. Legacy projects may also have
-// paths, but those paths are never accepted as new local grants.
+// Only verified roots created by BQTrain qualify for project grants.
 const managedProjectCondition = `EXISTS (SELECT 1 FROM bq_project_roots b WHERE b.project_id=p.id) AND COALESCE(p.working_folder,'')=''`
 
 type workspaceState struct {
@@ -57,10 +56,8 @@ CREATE TABLE IF NOT EXISTS library_uploads(id TEXT PRIMARY KEY,name TEXT NOT NUL
 	}
 
 	for table, fields := range map[string][]string{
-		"chat_projects":      {"mcp_server_ids TEXT", "root_path TEXT", "working_folder TEXT", "working_folder_identity TEXT", "working_folder_stable_identity TEXT", "sandbox_working_folder INTEGER NOT NULL DEFAULT 0", "folder_skills INTEGER NOT NULL DEFAULT 0", "skill_choices TEXT", "memory_mode TEXT NOT NULL DEFAULT 'default'"},
 		"bq_project_links":   {"ocr INTEGER NOT NULL DEFAULT 0", "language TEXT", "server_id TEXT"},
 		"bq_project_sources": {"book_link TEXT REFERENCES bq_book_links(id) ON DELETE CASCADE"},
-		"library_entries":    {"opened_at INTEGER", "fingerprint TEXT"},
 	} {
 		info, err := rows(tx, "PRAGMA table_info("+table+")")
 		if err != nil {

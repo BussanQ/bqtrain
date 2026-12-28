@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"bqtrain/internal/engines"
+	"bqtrain/internal/hostenv"
 )
 
 const reminderKey = "bq_engine_reminders"
@@ -143,7 +144,7 @@ func (s *Service) engineReminders(r *http.Request, m M) (any, error) {
 						details["llama.cpp"] = M{
 							"installed_tag": report["installed_tag"],
 							"latest_tag":    report["latest_tag"],
-							"source":        release.Channel(),
+							"source":        hostenv.LlamaOfficial,
 							"size":          report["update_size_bytes"],
 							"backend":       report["to_backend"],
 							"from":          report["from_backend"],

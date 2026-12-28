@@ -2,7 +2,7 @@
 import { label as translateUI } from '../words'
 import { computed, ref, watch } from 'vue'
 import { AlarmClock, Clock3, Copy, History, Pause, Pencil, Play, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
-import { alertError, api, engine, confirmAction, navigate, notify, route } from '../api'
+import { alertError, api, engine, canManageHost, confirmAction, navigate, notify, route } from '../api'
 import { keyOf, type Model } from '../chat/protocol'
 import { useModels } from '../chat/models'
 import { date, duration, esc, lines, useAction, useLoad } from './common'
@@ -48,7 +48,7 @@ const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 const timezones = Array.from(new Set([zone, 'UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])]))
 const { busy, perform } = useAction()
 const form = ref(reset())
-const owner = computed(() => !engine.value?.ownerLocked)
+const owner = computed(canManageHost)
 const originallyNative = ref(false)
 const disablingNative = computed(() => originallyNative.value && !form.value.nativeTools)
 function switchTools() {

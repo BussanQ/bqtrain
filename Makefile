@@ -64,10 +64,10 @@ check-independence:
 check-shell:
 	mkdir -p frontend/dist
 	touch frontend/dist/.keep
-	go test -run '^Test(ColdNavigation|ConfigPreflight|LockedWorkspaceUnchanged|LocalAlwaysOn|EngineOwnerIsolation|NativeCold|NativeModelScopeRequiresOwner)$$' .
+	go test -run '^Test(ColdNavigation|ConfigPreflight|LocalAlwaysOn|EngineOwnerIsolation|NativeCold|NativeModelScopeRequiresOwner)$$' .
 	go test -run '^Test(PrivateConfig|RuntimeSelection|LlamaSelection|LlamaArchiveSafety)$$' ./internal/hostenv
 	go test -run '^TestGateway(Stream|Boundaries)$$' ./internal/gateway
-	go test -run '^Test(FreshOwnerWorkspace|LegacyOwnerContent|ProviderLegacy)$$' ./internal/native
+	go test -run '^Test(FreshOwnerWorkspace|WorkspaceProjects|TaskOwnershipAndConcurrency)$$' ./internal/native
 	node --experimental-strip-types --test frontend/tests/workspace.test.mjs
 
 check-engine:

@@ -3,7 +3,6 @@
 import hmac
 import io
 import base64
-from contextlib import nullcontext
 import json
 import math
 import os
@@ -101,45 +100,14 @@ else:
         trust_remote_code=False,
         tokenizer_config={"trust_remote_code": False, "local_files_only": True},
     )
-    features = {k: options.get("mlx_" + k, False) for k in ("int8_prefill", "ane_prefill", "fast_verify")}
-    offload = {
-        "ple": options.get("mlx_ple_offload", "off"),
-        "experts": options.get("mlx_expert_offload", "off"),
-    }
-    raw = json.loads((Path(base) / "config.json").read_text())
-    cfg = raw.get("text_config") or raw
-    automatic = any(
-        cfg.get(k)
-        for k in ("num_local_experts", "num_experts", "n_routed_experts", "hidden_size_per_layer_input")
-    )
-    manual = any(isinstance(v, (int, float)) and v > 0 for v in offload.values())
-    if manual or automatic and "auto" in offload.values() and not adapter:
-        from unsloth_zoo.mlx.loader import FastMLXModel
+    model, tokenizer, config = load(base, **load_args)
+    if options.get("precision") == "int4":
+        from mlx_lm.utils import quantize_model
 
-        dtype = None
-        if options.get("mlx_preserve_dtype"):
-            dtype = cfg.get("dtype") or cfg.get("torch_dtype")
-        if options.get("precision") in ("fp16", "bf16"):
-            dtype = mx.float16 if options["precision"] == "fp16" else mx.bfloat16
-        model, tokenizer = FastMLXModel.from_pretrained(
-            model_name=base,
-            text_only=True,
-            offload=offload,
-            max_seq_length=int(limit),
-            load_in_4bit=options.get("precision") == "int4",
-            trust_remote_code=False,
-            dtype=dtype,
-        )
-        config = raw
-    else:
-        model, tokenizer, config = load(base, **load_args)
-        if options.get("precision") == "int4":
-            from mlx_lm.utils import quantize_model
-
-            model, config = quantize_model(model, config, 64, 4)
-            model.eval()
-        elif options.get("precision") in ("fp16", "bf16"):
-            model.set_dtype(mx.float16 if options["precision"] == "fp16" else mx.bfloat16)
+        model, config = quantize_model(model, config, 64, 4)
+        model.eval()
+    elif options.get("precision") in ("fp16", "bf16"):
+        model.set_dtype(mx.float16 if options["precision"] == "fp16" else mx.bfloat16)
     if adapter:
         from mlx_lm.tuner.utils import load_adapters
         from mlx_lm.utils import quantize_model
@@ -159,23 +127,6 @@ else:
         generation_options.update(
             kv_bits=int(options["kv_bits"]), kv_group_size=options["kv_group_size"], quantized_kv_start=0
         )
-    if any(features.values()):
-        from unsloth_zoo.mlx.generate import generation_mode
-        from unsloth_zoo.mlx.inference import int8_prefill_available, fast_verify_available
-        from unsloth_zoo.mlx.ane import ane_prefill_available, prepare_ane_prefill
-
-        probes = {
-            "int8_prefill": int8_prefill_available,
-            "ane_prefill": ane_prefill_available,
-            "fast_verify": fast_verify_available,
-        }
-        for feature, enabled in features.items():
-            if enabled:
-                verdict = probes[feature](model)
-                if not verdict.available:
-                    raise ValueError(f"{feature} unavailable: {verdict.reason}")
-        if features["ane_prefill"]:
-            prepare_ane_prefill(model)
 
 
 def turbo_caches(model, bits):
@@ -366,11 +317,6 @@ def generate(body, tokens, maximum, rendered=None, prepared=None):
             presence_penalty=body.get("presence_penalty"),
             frequency_penalty=body.get("frequency_penalty"),
         )
-        context = (
-            generation_mode(model, call="speculative" if draft is not None else None, **features)
-            if any(features.values())
-            else nullcontext()
-        )
         per_turn = dict(generation_options)
         if turbo:
             caches = turbo_caches(model, float(turbo))
@@ -379,16 +325,15 @@ def generate(body, tokens, maximum, rendered=None, prepared=None):
 
                 caches += make_prompt_cache(draft)
             per_turn["prompt_cache"] = caches
-        with context:
-            yield from stream_generate(
-                model,
-                tokenizer,
-                tokens,
-                max_tokens=maximum,
-                sampler=sampler,
-                logits_processors=processors,
-                **per_turn,
-            )
+        yield from stream_generate(
+            model,
+            tokenizer,
+            tokens,
+            max_tokens=maximum,
+            sampler=sampler,
+            logits_processors=processors,
+            **per_turn,
+        )
         return
     import threading
     from types import SimpleNamespace

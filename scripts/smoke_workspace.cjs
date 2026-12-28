@@ -36,7 +36,7 @@ module.exports = async function verifyWorkspace(page, state, requests, errors) {
   const first = await dialog.locator('.samples tbody tr').first().innerText()
   assert.ok(first.includes('计算'))
   await dialog.locator('select').selectOption({ index: 1 })
-  await dialog.getByText('messages', { exact: true }).first().waitFor()
+  await dialog.locator('.samples thead').getByText('messages', { exact: true }).waitFor()
   await btn('JSONL')
   await page.waitForFunction(() => window.saved.length === 1)
   assert.ok((await page.evaluate(() => window.saved[0].head)).includes('messages'))

@@ -522,9 +522,7 @@ function importLocal(s: any) {
               <RefreshCw :size="13" />
               刷新工具
             </button>
-            <button @click="action(s, 'clear-data')" :disabled="busy">
-              {{ native ? '清除凭据和权限' : '清除数据' }}
-            </button>
+            <button @click="action(s, 'clear-data')" :disabled="busy">清除凭据和权限</button>
             <div class="fill" />
             <template v-if="s.use_oauth">
               <button v-if="auth(s)?.state === 'signed_in'" @click="action(s, 'oauth/sign-out')">

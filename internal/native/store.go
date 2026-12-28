@@ -21,8 +21,8 @@ CREATE TABLE IF NOT EXISTS bq_download_history(job TEXT PRIMARY KEY,generation I
 CREATE TABLE IF NOT EXISTS app_settings(key TEXT PRIMARY KEY,value_json TEXT NOT NULL,updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS chat_settings(key TEXT PRIMARY KEY,value_json TEXT NOT NULL,updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS scan_folders(id INTEGER PRIMARY KEY AUTOINCREMENT,path TEXT NOT NULL UNIQUE,created_at TEXT NOT NULL,recursive INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS chat_projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,instructions TEXT,mcp_server_ids TEXT,root_path TEXT,archived INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS chat_threads(id TEXT PRIMARY KEY,title TEXT NOT NULL,model_type TEXT NOT NULL,model_id TEXT,model_gguf_variant TEXT,pair_id TEXT,project_id TEXT REFERENCES chat_projects(id) ON DELETE CASCADE,archived INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER,openai_code_exec_container_id TEXT,anthropic_code_exec_container_id TEXT,forked_from_thread_id TEXT,forked_from_message_id TEXT,fork_boundary_message_id TEXT,fork_title_base TEXT,settings_json TEXT,modified_at INTEGER,scheduled_task_id TEXT);
+CREATE TABLE IF NOT EXISTS chat_projects(id TEXT PRIMARY KEY,name TEXT NOT NULL,instructions TEXT,mcp_server_ids TEXT,root_path TEXT NOT NULL,working_folder TEXT,working_folder_identity TEXT,working_folder_stable_identity TEXT,sandbox_working_folder INTEGER NOT NULL DEFAULT 0,folder_skills INTEGER NOT NULL DEFAULT 0,skill_choices TEXT,memory_mode TEXT NOT NULL DEFAULT 'default',archived INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS chat_threads(id TEXT PRIMARY KEY,title TEXT NOT NULL,model_type TEXT NOT NULL,model_id TEXT,model_gguf_variant TEXT,pair_id TEXT,project_id TEXT REFERENCES chat_projects(id) ON DELETE CASCADE,archived INTEGER NOT NULL DEFAULT 0,created_at INTEGER NOT NULL,updated_at INTEGER,openai_code_exec_container_id TEXT,anthropic_code_exec_container_id TEXT,forked_from_thread_id TEXT,forked_from_message_id TEXT,fork_boundary_message_id TEXT,fork_title_base TEXT,settings_json TEXT,modified_at INTEGER,scheduled_task_id TEXT,sleep_until INTEGER);
 CREATE TABLE IF NOT EXISTS chat_messages(id TEXT PRIMARY KEY,thread_id TEXT NOT NULL REFERENCES chat_threads(id) ON DELETE CASCADE,parent_id TEXT,role TEXT NOT NULL,content_json TEXT NOT NULL,attachments_json TEXT,metadata_json TEXT,created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS bq_messages_thread ON chat_messages(thread_id,created_at);
 CREATE TABLE IF NOT EXISTS credential_secrets(credential_kind TEXT NOT NULL,scope_id TEXT NOT NULL,format_version INTEGER NOT NULL,nonce BLOB NOT NULL,ciphertext BLOB NOT NULL,created_at TEXT NOT NULL,updated_at TEXT NOT NULL,PRIMARY KEY(credential_kind,scope_id)) WITHOUT ROWID;
@@ -98,7 +98,7 @@ func (s *Service) secret(store secretStore, kind, scope, save string) (string, e
 			return "", e
 		}
 	}
-	path := filepath.Join(s.root, s.dataDir, "auth", "auth.db")
+	path := filepath.Join(s.root, workspaceDir, "auth", "auth.db")
 	if save == "" {
 		if _, e := os.Stat(path); e != nil {
 			return "", e
@@ -135,10 +135,7 @@ func (s *Service) secret(store secretStore, kind, scope, save string) (string, e
 	if e != nil {
 		return "", e
 	}
-	domain := "bqtrain-credential"
-	if s.dataDir == "studio" {
-		domain = "unsloth-studio-credential"
-	}
+	const domain = "bqtrain-credential"
 	aad := []byte(domain + "\x00" + kind + "\x00" + scope)
 	if save == "" {
 		if len(nonce) != a.NonceSize() {

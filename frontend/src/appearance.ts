@@ -183,11 +183,7 @@ export async function quickStyle(values: Partial<Appearance>) {
   await saveAppearance(values)
 }
 export function styleSession() {
-  return (
-    (connected() && !engine.value?.ownerLocked ? engine.value?.base : '') +
-    '-' +
-    (browserMode ? user.value?.id : '')
-  )
+  return (connected() ? engine.value?.base : '') + '-' + (browserMode ? user.value?.id : '')
 }
 export const activeDark = computed(() =>
   appearance.theme === 'system' ? dark.value : appearance.theme === 'dark'

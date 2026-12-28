@@ -21,7 +21,7 @@ func launchTuning(m M) M {
  llama_extra_args kv_cache_dtype cache_type_kv gpu_ids gpu_layers gpu_memory_mode n_cpu_moe tensor_split tensor_parallel
  n_parallel n_batch n_ubatch load_mode speculative_type spec_draft_n_max spec_draft_model spec_draft_cache_type ctx_checkpoints
  cache_ram reasoning_budget reasoning_budget_message chat_template_override engram_precision
- mlx_preserve_dtype mlx_kv_quant mlx_int8_prefill mlx_ane_prefill mlx_fast_verify mlx_ple_offload mlx_expert_offload
+ mlx_kv_quant
  engine_precision engine_parallelism engine_kv_cache_dtype engine_seed engine_gpu_memory_utilization engine_mtp engine_parallel_requests
  npu_family npu_power_mode npu_prefill_chunk_len npu_img_pre_resize splash_draft splash_memory_gib
  mirrors_server_tuning mirrors_reasoning_budget mirrors_spec_draft_model mirrors_engram_precision`) {

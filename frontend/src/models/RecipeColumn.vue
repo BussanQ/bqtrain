@@ -35,22 +35,6 @@ function normalizeCheck(item: Column) {
     item.validator_params = { code_lang: item.validator_type }
     item.validator_type = 'code'
   }
-  if (item.validator_type === 'local_callable') {
-    const field = item.validator_params?.validation_function || item.validation_function
-    if (typeof field !== 'string') return
-    const parts = field.split(':')
-    if (['unsloth_json_validator', 'unsloth_markdown_validator'].includes(field)) {
-      item.validator_params = { code_lang: field.split('_')[1] }
-    } else if (parts[0] === 'unsloth_oxc_validator' && parts.length >= 2 && parts.length <= 4) {
-      item.validator_params = {
-        code_lang: parts[1],
-        validation_mode: parts[2] || 'syntax',
-        code_shape: parts[3] || 'auto',
-      }
-    } else return
-    item.validator_type = 'code'
-    delete item.validation_function
-  }
   if (item.validator_type === 'code' && isMap(item.validator_params)) {
     const p = item.validator_params
     if (p.code_lang === 'js') p.code_lang = 'javascript'

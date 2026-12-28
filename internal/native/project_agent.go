@@ -34,16 +34,12 @@ func projectToolScope(db reader, request M) (string, error) {
 			project = stored
 		}
 	}
-	if session := str(request, "session_id"); session != "" && session != thread && session != project {
-		legacy, e := rows(db, "SELECT id FROM chat_projects WHERE id=?", session)
-		if e != nil {
+	// An opaque session must never confer project tools or bypass project limits.
+	if session := str(request, "session_id"); session != "" && session != project && session != thread {
+		if matches, e := rows(db, "SELECT 1 FROM chat_projects WHERE id=?", session); e != nil {
 			return "", e
-		}
-		if len(legacy) > 0 {
-			if project != "" {
-				return "", noAccess
-			}
-			project = session
+		} else if len(matches) != 0 {
+			return "", noAccess
 		}
 	}
 	if project == "" {

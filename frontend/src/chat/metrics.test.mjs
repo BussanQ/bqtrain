@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { acceptEvent, settleMessage, turnMetrics } from './events.ts'
-import { mergeStats, metricsText, legacyMetrics } from './metrics.ts'
+import { mergeStats, metricsText } from './metrics.ts'
 import { readHistory } from './history.ts'
 
 const original = () => ({
@@ -69,7 +69,7 @@ test('独立流按通道计算，MLX 最终引擎速度替代实时采样，未�
     assert.equal(metricsText(turnMetrics(lanes[i].state, 0, 5500)), expected(rate))
 })
 
-test('缺失字段、旧记录、无效窗口和多轮不完整统计不会伪装成解码速度', () => {
+test('缺失字段、无效窗口和多轮不完整统计不会伪装成解码速度', () => {
   assert.equal(metricsText({ tokens: 101, elapsed: 5500 }), '101 tokens · 整轮均速 18.4 tok/s · 总耗时 5.5s')
   for (const elapsed of [0, -5, Infinity, NaN]) {
     assert.equal(metricsText({ elapsed, decodeMs: elapsed, decodeTps: 99, firstMs: -1, tokens: 0 }), '')
@@ -85,11 +85,11 @@ test('缺失字段、旧记录、无效窗口和多轮不完整统计不会伪�
   assert.equal(metricsText(turnMetrics(state, 0, 5500)), '已统计 101 tokens · 总耗时 5.5s')
   send({ type: 'bq_tool_usage', usage: { completion_tokens: 142 }, timings: {} })
   assert.equal(metricsText(turnMetrics(state, 0, 5500)), '142 tokens · 整轮均速 25.8 tok/s · 总耗时 5.5s')
-  send({ timings: { predicted_per_second: 45.45, source: 'studio' } })
+  send({ timings: { predicted_per_second: 45.45, estimated: true } })
   assert.match(metricsText(turnMetrics(state, 0, 5500)), /约 45.5 tok\/s/)
 })
 
-test('Studio 外部工具将合计用量和末轮计时同帧发出时，只保留整轮均速', () => {
+test('外部工具将合计用量和末轮计时同帧发出时，只保留整轮均速', () => {
   const state = { seq: 0, status: 'running' }
   const m = original()
   acceptEvent(
@@ -103,21 +103,6 @@ test('Studio 外部工具将合计用量和末轮计时同帧发出时，只保�
     false
   )
   assert.equal(metricsText(turnMetrics(state, 0, 5500)), '142 tokens · 整轮均速 25.8 tok/s · 总耗时 5.5s')
-})
-
-test('旧 Studio 记录只采用可靠统计，忽略可能由字符数估计的 tokenCount 与预填充回退时间', () => {
-  const timing = { totalStreamTime: 5500, tokenCount: 200, firstTokenTime: 900 }
-  assert.equal(metricsText(legacyMetrics({ timing })), '总耗时 5.5s')
-  assert.equal(
-    metricsText(
-      legacyMetrics({
-        timing,
-        contextUsage: { completionTokens: 101 },
-        serverTimings: { predicted_n: 101, predicted_per_second: 50, predicted_ms: 2000 },
-      })
-    ),
-    '101 tokens · 50.0 tok/s · 总耗时 5.5s'
-  )
 })
 
 test('只对已知引擎的同帧解码窗口做标注推算，真实速率优先', () => {

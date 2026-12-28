@@ -22,7 +22,6 @@ export interface TrainingInstallPlan {
 }
 export interface Engine {
   trainingInstall?: TrainingInstallPlan
-  ownerLocked?: boolean
   modelCount?: number
   modelLoading?: boolean
   phase: 'stopped' | 'starting' | 'running' | 'stopping' | 'error' | 'installing'
@@ -132,7 +131,7 @@ export async function refreshState() {
 }
 let stateRequest = 0
 export const connected = () => engine.value?.phase === 'running'
-export const nativeOwner = () => connected() && !engine.value?.ownerLocked
+export const nativeOwner = connected
 export const canManageHost = () => nativeOwner() && !restricted.value && (!user.value || user.value.owner)
 export const route = reactive({ page: 'chat', params: {} as Record<string, string>, key: 0 })
 export function navigate(page: string, params: Record<string, string> = {}) {

@@ -21,7 +21,7 @@ type datasetCache struct {
 
 func (s *Service) datasetCaches() []string {
 	var result []string
-	paths := append(s.caches(), join(s.root, s.dataDir, "cache", "huggingface", "hub"))
+	paths := append(s.caches(), join(s.root, workspaceDir, "cache", "huggingface", "hub"))
 	for _, candidate := range append(paths, join(os.Getenv("HF_HOME"), "hub"), join(os.Getenv("XDG_CACHE_HOME"), "huggingface", "hub")) {
 		if !filepath.IsAbs(candidate) {
 			continue

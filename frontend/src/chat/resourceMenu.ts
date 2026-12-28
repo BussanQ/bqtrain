@@ -37,13 +37,7 @@ export function fileActions(e: MouseEvent, file: FileTarget) {
   resourceMenu.value = { ...point(e), type: 'file', file }
 }
 export const resourceScope = () =>
-  JSON.stringify([
-    engine.value?.base,
-    engine.value?.ownerLocked,
-    engine.value?.phase,
-    user.value?.id,
-    restricted.value,
-  ])
+  JSON.stringify([engine.value?.base, engine.value?.phase, user.value?.id, restricted.value])
 let draftFile: { id: string; scope: string; file: File; route: number } | undefined
 export function resetResourceMenu(resetDraft = false) {
   resourceMenu.value = undefined

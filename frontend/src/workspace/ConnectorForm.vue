@@ -1,12 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
 import { Cable, ExternalLink, Loader2 } from 'lucide-vue-next'
-import { nativeOwner, api, confirmAction, external, download, notify, pick, copy } from '../api'
+import { api, confirmAction, external, download, notify, pick, copy } from '../api'
 import { esc, lines, useAction } from './common'
 import Sheet from './Sheet.vue'
 const props = defineProps<{ server?: any; catalog?: any; builtin?: any; draft?: any; accounts?: any[] }>()
 const emit = defineEmits<{ close: []; saved: [server?: any, oauth?: boolean] }>()
-const native = computed(() => nativeOwner())
 const old = props.server,
   app = props.catalog,
   builtin = props.builtin,
@@ -170,11 +169,7 @@ onMounted(async () => {
   }
 })
 const notice = computed(() =>
-  local.value && native.value
-    ? '可信程序以当前用户身份运行，不在代码沙盒内。参数明文保存，密钥请写入环境变量。'
-    : local.value
-      ? '本地命令会在运行 BQTrain 的电脑上启动程序，请先核对命令、参数和环境变量。'
-      : ''
+  local.value ? '可信程序以当前用户身份运行，不在代码沙盒内。参数明文保存，密钥请写入环境变量。' : ''
 )
 function parseHeader() {
   if (clear.value) return null

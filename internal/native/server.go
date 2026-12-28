@@ -162,8 +162,6 @@ func (s *Service) inferenceRequest(w http.ResponseWriter, r *http.Request, p str
 		return s.adapterSettings(r, m)
 	case "inference/npu-models":
 		return s.npuModels(r)
-	case "inference/mlx-features":
-		return s.mlxFeatures(r, m)
 	case "inference/tool-confirm", "inference/tool-approval-status":
 		if strings.HasPrefix(str(m, "approval_id"), "bqa-") {
 			if r.Method != "POST" {
@@ -1141,7 +1139,7 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 		if pythonEngine(srv.engine) {
 			cmd = exec.CommandContext(lifetime, dir, "-IB", "-c", inferenceWorker, srv.file, srv.alias, strconv.Itoa(srv.ctx), strconv.Itoa(port), srv.engine)
 			cmd.Stdin = strings.NewReader(args[0])
-			cmd.Env = append(mlxEnv(), "BQ_MODEL_KEY="+srv.key, "UNSLOTH_DISABLE_STATISTICS=1")
+			cmd.Env = append(mlxEnv(), "BQ_MODEL_KEY="+srv.key)
 			if mask := str(srv.textOptions, "devices"); mask != "" {
 				cmd.Env = append(cmd.Env, acceleratorMask(str(srv.textOptions, "device_type"), mask)...)
 			}

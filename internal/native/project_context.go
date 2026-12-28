@@ -109,7 +109,7 @@ func projectSkillItems(root *os.Root, choices M) []projectContextItem {
 	add("SKILL.md", "SKILL.md", root)
 	// Only inspect well-known, one-level skill directories. Do not walk
 	// dependencies, Git metadata, scripts, or adjacent user documents.
-	for _, base := range []string{"skills", ".agents/skills", ".codex/skills", ".claude/skills", ".unsloth/skills"} {
+	for _, base := range []string{"skills", ".agents/skills", ".codex/skills", ".claude/skills"} {
 		parent, e := openWorkspaceDir(root, base)
 		if e != nil {
 			continue

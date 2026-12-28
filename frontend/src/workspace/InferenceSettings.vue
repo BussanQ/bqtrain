@@ -50,7 +50,7 @@ const limits = [
 <template>
   <div class="stack">
     <SettingsHead title="推理与资源" :errors="errors" :loading="loading" @refresh="reload" />
-    <NativeRuntime v-if="route.page === 'settings' && engine && !engine.ownerLocked" :key="engine.base" />
+    <NativeRuntime v-if="route.page === 'settings' && engine" :key="engine.base" />
     <section class="panel stack">
       <h2>模型驻留与显存</h2>
       <div v-if="s['multi-model']" class="between">

@@ -8,7 +8,7 @@ import (
 
 func makeChatFolder(t *testing.T, s *Service, id string) string {
 	t.Helper()
-	path := join(s.root, s.dataDir, "sandbox", id)
+	path := join(s.root, workspaceDir, "sandbox", id)
 	if e := os.MkdirAll(path, 0700); e != nil {
 		t.Fatal(e)
 	}
@@ -88,7 +88,7 @@ func TestChatCleanupBoundaries(t *testing.T) {
 		t.Fatal(e)
 	}
 	link := queueThread(t, s)
-	if e = os.Symlink(path, join(s.root, s.dataDir, "sandbox", link)); e != nil {
+	if e = os.Symlink(path, join(s.root, workspaceDir, "sandbox", link)); e != nil {
 		t.Skip("symlinks unavailable")
 	}
 	body["ids"] = []string{link}

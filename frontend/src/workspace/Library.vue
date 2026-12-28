@@ -39,7 +39,6 @@ import {
   navigate,
   route,
   notify,
-  pick,
   upload,
 } from '../api'
 import { esc, date, bytes, useLoad, useAction, errorText } from './common'
@@ -201,12 +200,7 @@ function submitFolder() {
 }
 async function removeFolder() {
   const f = folder.value
-  if (
-    !f ||
-    !(await confirmAction(
-      '删除资源文件夹「' + f.name + '」？' + (nativeOwner() ? '其中的资源和子文件夹会移到上级目录。' : '')
-    ))
-  )
+  if (!f || !(await confirmAction('删除资源文件夹「' + f.name + '」？' + '其中的资源和子文件夹会移到上级目录。')))
     return
   await api(base + '/folders/' + esc(f.id), undefined, 'DELETE')
   popup.value = ''
@@ -254,7 +248,7 @@ function saveItem() {
 }
 async function remove(it: Item) {
   const message =
-    nativeOwner() && it.source === 'attachment'
+    it.source === 'attachment'
       ? '将从原对话移除附件「' + it.name + '」。'
       : '将删除「' + it.name + '」对应的资源及文件。'
   if (!(await confirmAction(message + '此操作不可撤销。', '删除资源？'))) return
@@ -266,7 +260,6 @@ async function toProject() {
   if (!project.value || !chosen.value) return
   const p = projects.value.find((entry) => entry.id === project.value)
   if (
-    nativeOwner() &&
     p?.workingFolder &&
     !(await confirmAction('文件将写入项目「' + p.name + '」关联的目录 ' + p.workingFolder + '。继续复制？'))
   )
@@ -335,7 +328,7 @@ function saveContent() {
       {
         text,
         ...(encoding.value !== 'utf-8' ? { encoding: encoding.value } : {}),
-        ...(nativeOwner() ? { fingerprint: item.fingerprint } : {}),
+        fingerprint: item.fingerprint,
       },
       'PUT'
     )
@@ -353,7 +346,7 @@ async function locations() {
 function moveLocation(place: any, reset = false) {
   perform(async () => {
     let params
-    if (nativeOwner() && !reset) {
+    if (!reset) {
       if (
         !(await confirmAction(
           '将把现有的' + (locationNames[place.key] || '资源') + '移到所选目录下的专用子目录。继续选择？'
@@ -364,9 +357,8 @@ function moveLocation(place: any, reset = false) {
       if (!lease) return
       params = { nativePathLease: lease }
     } else {
-      const path = reset ? null : await pick('directory', '选择存储目录')
-      if (!reset && !path) return
-      if (!(await confirmAction('该类型的现有文件也会随迁到' + (path || '默认目录') + '。继续移动？'))) return
+      const path = null
+      if (!(await confirmAction('该类型的现有文件也会随迁到默认目录。继续移动？'))) return
       params = { path }
     }
     const result = await api(base + '/locations/move', { key: place.key, ...params })
@@ -587,7 +579,7 @@ watch(
             管理模型
           </button>
           <button
-            v-if="!browserMode && (!nativeOwner() || chosen.source !== 'attachment')"
+            v-if="!browserMode && chosen.source !== 'attachment'"
             @click="perform(() => api(base + '/items/reveal', { id: chosen!.id }))"
           >
             <FolderOpen :size="15" />
@@ -597,7 +589,7 @@ watch(
       </div>
       <template #footer>
         <button
-          v-if="!nativeOwner() || (!chosen.id.startsWith('model:') && chosen.source !== 'dataset')"
+          v-if="!chosen.id.startsWith('model:') && chosen.source !== 'dataset'"
           class="danger"
           :disabled="busy"
           @click="perform(() => remove(chosen!))"

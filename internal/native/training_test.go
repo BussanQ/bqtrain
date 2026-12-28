@@ -211,8 +211,8 @@ func TestGoTrainingLifecycle(t *testing.T) {
 	if _, e := os.Stat(join(s.workspaceLocation("exports"), "saved", "adapters.safetensors")); e != nil {
 		t.Fatal(e)
 	}
-	if _, e := os.Stat(join(s.root, "studio")); !os.IsNotExist(e) {
-		t.Fatal("created legacy workspace")
+	if _, e := os.Stat(join(s.root, workspaceDir, workspaceDB)); e != nil {
+		t.Fatal(e)
 	}
 }
 func TestGoTrainingConcurrentStart(t *testing.T) {

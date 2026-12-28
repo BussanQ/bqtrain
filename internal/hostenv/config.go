@@ -1,17 +1,13 @@
 package hostenv
 
 import (
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
-
-	_ "github.com/mattn/go-sqlite3"
 )
 
 type Config struct {
@@ -38,9 +34,7 @@ func Root() (string, error) {
 	return filepath.Clean(dir), nil
 }
 
-// Check the existing parent of a new path before MkdirAll. Neither a command
-// line override nor a symlink should turn another application's live data
-// into a writeable workspace. This never probes a default import source.
+// Check both the requested directory and its resolved parent before MkdirAll.
 func ValidateWorkspacePath(name string) error {
 	if !filepath.IsAbs(name) {
 		return errors.New("BQTRAIN_HOME 必须使用绝对路径")
@@ -58,10 +52,7 @@ func ValidateWorkspacePath(name string) error {
 		if runtime.GOOS == "darwin" {
 			base, target = strings.ToLower(base), strings.ToLower(target)
 		}
-		if rel, e := filepath.Rel(target, base); e == nil && (rel == "." || filepath.IsLocal(rel)) {
-			return true
-		}
-		rel, e := filepath.Rel(filepath.Join(base, ".unsloth"), target)
+		rel, e := filepath.Rel(target, base)
 		return e == nil && (rel == "." || filepath.IsLocal(rel))
 	}
 	if reserved(home, dir) {
@@ -235,34 +226,3 @@ func interpreter(root string, c Config) string {
 	return ""
 }
 func Interpreter(root string, c Config) string { return interpreter(root, c) }
-
-// Preserve the ownership boundary of password-protected legacy workspaces.
-func newWorkspace(root string) (bool, error) {
-	_, dbErr := os.Stat(filepath.Join(root, "studio", "auth", "auth.db"))
-	first := os.IsNotExist(dbErr)
-	if dbErr == nil {
-		u := url.URL{Scheme: "file", Path: filepath.ToSlash(filepath.Join(root, "studio", "auth", "auth.db"))}
-		if db, e := sql.Open("sqlite3", u.String()+"?mode=ro"); e == nil {
-			defer db.Close()
-			var virgin bool
-			if db.QueryRow("SELECT count(*)=1 AND min(name)='app_secrets' FROM sqlite_master WHERE type='table'").
-				Scan(&virgin) ==
-				nil &&
-				virgin {
-				first = true
-			}
-		}
-	}
-	if dbErr != nil && !first {
-		return false, dbErr
-	}
-	return first, nil
-}
-
-func WorkspaceLocked(root string) bool {
-	if key, e := os.ReadFile(filepath.Join(root, "local.key")); e == nil && len(key) > 0 {
-		return false
-	}
-	fresh, e := newWorkspace(root)
-	return e != nil || !fresh
-}

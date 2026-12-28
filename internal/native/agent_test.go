@@ -637,13 +637,13 @@ func TestAgentTaskEditGrant(t *testing.T) {
 		t.Fatal(err)
 	}
 	// An old editor's full save omitted nativeTools and authorizeTools.
-	taskAPI(t, s, "PATCH", path, M{"tools": original["tools"], "mcpServerIds": []string{"studio-only"}}, 200)
+	taskAPI(t, s, "PATCH", path, M{"tools": original["tools"], "mcpServerIds": []string{"unavailable"}}, 200)
 	revoked := taskAPI(t, s, "GET", path, nil, 200)
 	if revoked["toolGrant"] != "" || revoked["blockedReason"] == nil || len(list(revoked["mcpServerIds"])) != 0 || s.validTaskGrant(original) == nil {
 		t.Fatal(revoked)
 	}
 	taskAPI(t, s, "POST", path+"/run", M{}, 403)
-	taskAPI(t, s, "PATCH", path, M{"authorizeTools": true, "mcpServerIds": []string{"studio-only"}}, 422)
+	taskAPI(t, s, "PATCH", path, M{"authorizeTools": true, "mcpServerIds": []string{"unavailable"}}, 422)
 	updated := taskAPI(t, s, "PATCH", path, M{"schedule": M{"kind": "hourly", "hours": 6}, "authorizeTools": true}, 200)
 	if s.validTaskGrant(updated) != nil || s.validTaskGrant(original) == nil {
 		t.Fatal(updated)
@@ -655,8 +655,8 @@ func TestAgentTaskEditGrant(t *testing.T) {
 	taskAPI(t, s, "POST", path+"/run", M{}, 403)
 	authorized := taskAPI(t, s, "PATCH", path, M{"authorizeTools": true}, 200)
 	taskAPI(t, s, "PATCH", path, M{
-		"nativeTools": false, "authorizeTools": true, "knowledgeId": "studio-only", "tools": []string{"web_search"},
-		"mcpServerIds": []string{"studio-only"}, "skills": "*", "sandboxLevel": "low",
+		"nativeTools": false, "authorizeTools": true, "knowledgeId": "unavailable", "tools": []string{"web_search"},
+		"mcpServerIds": []string{"unavailable"}, "skills": "*", "sandboxLevel": "low",
 	}, 200)
 	off := taskAPI(t, s, "GET", path, nil, 200)
 	if s.validTaskGrant(authorized) == nil || off["nativeTools"] != false || off["toolGrant"] != "" || usesAgent(off) || taskUsesTools(off) || off["sandboxLevel"] != "high" {

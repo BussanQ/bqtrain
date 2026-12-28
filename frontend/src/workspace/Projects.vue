@@ -22,19 +22,7 @@ import {
   Trash2,
   Upload,
 } from 'lucide-vue-next'
-import {
-  api,
-  blob,
-  blobURL,
-  confirmAction,
-  desktop,
-  download,
-  engine,
-  nativeOwner,
-  navigate,
-  notify,
-  route,
-} from '../api'
+import { api, blob, blobURL, confirmAction, desktop, download, nativeOwner, navigate, notify, route } from '../api'
 import { useLoad, useAction, id, date, bytes, esc, lines, errorText } from './common'
 import Blank from './Blank.vue'
 import Knowledge from './Knowledge.vue'
@@ -77,8 +65,7 @@ const prompt = ref(''),
   disableMCP = ref(false),
   filePermission = ref(false),
   folderSkills = ref(false)
-const workingServer = ref(''),
-  deleting = ref(false)
+const deleting = ref(false)
 const memoryScope = ref('project'),
   memoryText = ref(''),
   memoryOriginal = ref(''),
@@ -110,7 +97,7 @@ function threadAction(t: any, action: string) {
 }
 const path = computed(() => root + '/' + esc(selected.value))
 const writable = computed(() => nativeOwner() && !!current.value && !current.value.archived)
-const localPicker = computed(() => nativeOwner() || engine.value?.platform !== 'windows')
+
 const tabs = { chat: '对话', files: '文件', sources: '资料与检索', git: '版本控制' }
 const popup = ref(''),
   listing = ref<any>(),
@@ -206,7 +193,7 @@ function save() {
       instructions: prompt.value,
       memoryMode: memory.value,
       sandboxWorkingFolder: filePermission.value,
-      mcpServerIds: nativeOwner() && disableMCP.value ? [] : lines(mcp.value).length ? lines(mcp.value) : null,
+      mcpServerIds: disableMCP.value ? [] : lines(mcp.value).length ? lines(mcp.value) : null,
       updatedAt: now,
     }
     const data = editing.value
@@ -253,21 +240,10 @@ async function remove() {
 }
 function attach() {
   perform(async () => {
-    const local = localPicker.value
     const target = path.value
-    const lease = nativeOwner()
-      ? await desktop().PickWorkspaceFolder()
-      : local
-        ? await desktop().PickWorkspaceFolder()
-        : ''
-    if (target !== path.value) return
-    if (local && !lease) return
-    if (!local && !workingServer.value) return
-    await api(
-      path.value + '/working-folder',
-      local ? { nativePathLease: lease } : { serverPath: workingServer.value },
-      'PUT'
-    )
+    const lease = await desktop().PickWorkspaceFolder()
+    if (!lease || target !== path.value || !nativeOwner()) return
+    await api(path.value + '/working-folder', { nativePathLease: lease }, 'PUT')
     popup.value = ''
     await reload()
   })
@@ -503,12 +479,11 @@ function chooseTab(key: string) {
             取消关联
           </button>
           <button
-            v-if="!nativeOwner() || (writable && !current.worktree)"
+            v-if="writable && !current.worktree"
             class="secondary"
             :disabled="busy"
             @click="
               () => {
-                workingServer = ''
                 popup = 'attach'
               }
             "
@@ -598,7 +573,7 @@ function chooseTab(key: string) {
         <label>
           记忆范围
           <select v-model="memory">
-            <option value="default">{{ nativeOwner() ? '允许选择个人和项目记忆' : '使用默认设置' }}</option>
+            <option value="default">允许选择个人和项目记忆</option>
             <option value="project_only">仅当前项目</option>
             <option value="off">关闭</option>
           </select>
@@ -614,7 +589,7 @@ function chooseTab(key: string) {
               <textarea
                 v-model="mcp"
                 rows="2"
-                :disabled="nativeOwner() && disableMCP"
+                :disabled="disableMCP"
                 placeholder="每行一个，留空使用默认值"
               ></textarea>
             </label>
@@ -689,11 +664,6 @@ function chooseTab(key: string) {
         <p v-if="nativeOwner()">
           关联后可在项目中浏览和修改这个文件夹。原工作区文件仍会保留。请只选择与此项目相关的目录。
         </p>
-        <p v-else>项目中的工具可按其权限访问所选文件夹。请只选择与此项目相关的目录。</p>
-        <label v-if="!localPicker">
-          服务端路径
-          <input v-model="workingServer" placeholder="输入服务器可访问的目录" />
-        </label>
       </div>
       <template #footer><button class="primary" @click="attach" :disabled="busy">选择并关联</button></template>
     </Sheet>
@@ -704,7 +674,7 @@ function chooseTab(key: string) {
         <p v-if="nativeOwner() && current?.worktree" class="hint">
           Git 工作树会保留在磁盘中。要一并移除，请先到版本控制页移除工作树。
         </p>
-        <label class="check" v-if="!nativeOwner() || current?.canDeleteFiles">
+        <label class="check" v-if="current?.canDeleteFiles">
           <input type="checkbox" v-model="deleting" />
           同时删除项目工作区文件
         </label>

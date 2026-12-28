@@ -84,8 +84,8 @@ function activeNav(id: string) {
     (id === 'more' && overflowPages.value.some((page) => page.id === route.page))
   )
 }
-const needsService = computed(() => current.value.id !== 'runtime' && (!connected() || engine.value?.ownerLocked))
-const sessionKey = computed(() => [engine.value?.base, engine.value?.ownerLocked].join(':'))
+const needsService = computed(() => current.value.id !== 'runtime' && !connected())
+const sessionKey = computed(() => [engine.value?.base, engine.value?.phase].join(':'))
 const trainingLabel = computed(() => {
   const job = live.training
   if (!prefs.requestStats || !job) return ''
@@ -106,7 +106,7 @@ watch(
   }
 )
 watch(
-  [() => (connected() && !engine.value?.ownerLocked ? engine.value?.base : ''), () => user.value?.id],
+  [() => (connected() ? engine.value?.base : ''), () => user.value?.id],
   ([base]) => {
     clearCommands()
     resetBrowserTabs()
@@ -186,7 +186,7 @@ async function showPalette() {
   await nextTick()
   search.value?.focus()
   const key = sessionKey.value
-  if (connected() && !engine.value?.ownerLocked)
+  if (connected())
     try {
       const items = (await api('/api/chat/threads')).threads ?? []
       if (key === sessionKey.value) threads.value = items
@@ -355,7 +355,6 @@ if (browserMode) {
   const [key, id, action] = location.pathname.slice(1).split('/')
   const aliases: Record<string, string> = {
     hub: 'models',
-    studio: 'train',
     images: 'media',
     audio: 'media',
     video: 'media',
@@ -438,7 +437,7 @@ function hideSeason() {
 }
 watch(() => prefs.requestStats, checkLive)
 watch(
-  [() => (connected() && !engine.value?.ownerLocked ? engine.value?.base : ''), () => user.value?.id],
+  [() => (connected() ? engine.value?.base : ''), () => user.value?.id],
   ([base]) => {
     setProfile()
     if (base) void refreshProfile().catch(() => {})
@@ -446,7 +445,7 @@ watch(
   { immediate: true }
 )
 watch(
-  [() => connected() && !engine.value?.ownerLocked && !restricted.value, () => user.value?.id],
+  [() => connected() && !restricted.value, () => user.value?.id],
   ([ready]) => {
     if (ready) void refreshVoice().catch(() => {})
     else clearVoice()

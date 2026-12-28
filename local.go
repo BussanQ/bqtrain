@@ -15,9 +15,8 @@ import (
 var errWorkspaceOwner = workbench.ErrOwner
 
 type localSession struct {
-	native      *native.Service
-	bench       *workbench.Workbench
-	ownerLocked bool
+	native *native.Service
+	bench  *workbench.Workbench
 }
 
 func (a *App) startLocal(ctx context.Context, root string, cfg hostenv.Config) (*localSession, error) {
@@ -45,12 +44,12 @@ func (a *App) startLocal(ctx context.Context, root string, cfg hostenv.Config) (
 	n.OwnerActive = func() bool {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		return a.local == l && a.state.Phase == "running" && !l.ownerLocked
+		return a.local == l && a.state.Phase == "running"
 	}
 	n.SaveLlamaDir = func(path string) error {
 		a.mu.Lock()
 		defer a.mu.Unlock()
-		if a.local != l || a.state.Phase != "running" || l.ownerLocked {
+		if a.local != l || a.state.Phase != "running" {
 			return errWorkspaceOwner
 		}
 		cfg := a.state.Config

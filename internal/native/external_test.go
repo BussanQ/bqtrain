@@ -2,77 +2,16 @@ package native
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"bqtrain/internal/hostenv"
 )
-
-func TestProviderLegacy(t *testing.T) {
-	root := t.TempDir()
-	auth, e := openDB(filepath.Join(root, "studio", "auth", "auth.db"))
-	if e != nil {
-		t.Fatal(e)
-	}
-	key := []byte(strings.Repeat("a", 32))
-	_, e = auth.Exec(
-		"CREATE TABLE app_secrets(key TEXT PRIMARY KEY,value TEXT NOT NULL);INSERT INTO app_secrets VALUES('credential_encryption_key_v1',?)",
-		hex.EncodeToString(key),
-	)
-	auth.Close()
-	if e != nil {
-		t.Fatal(e)
-	}
-	db, e := openDB(filepath.Join(root, "studio", "studio.db"))
-	if e != nil {
-		t.Fatal(e)
-	}
-	if _, e = db.Exec(schema + `CREATE TABLE llm_providers(id TEXT PRIMARY KEY,provider_type TEXT,display_name TEXT,base_url TEXT,is_enabled INTEGER,created_at TEXT,updated_at TEXT,legacy TEXT);
- INSERT INTO llm_providers VALUES('old','custom','legacy','http://localhost:1234/v1',1,'a','a','retained');`); e != nil {
-		t.Fatal(e)
-	}
-	block, _ := aes.NewCipher(key)
-	gcm, _ := cipher.NewGCM(block)
-	nonce := []byte("test-nonce-1")
-	sealed := gcm.Seal(
-		nil,
-		nonce,
-		[]byte("legacy-synthetic"),
-		[]byte("unsloth-studio-credential\x00provider_api_key\x00old"),
-	)
-	_, e = db.Exec("INSERT INTO credential_secrets VALUES('provider_api_key','old',1,?,?,'a','a')", nonce, sealed)
-	db.Close()
-	if e != nil {
-		t.Fatal(e)
-	}
-	s, e := New(t.Context(), root, hostenv.Config{}, func(string) {})
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer s.Close()
-	srv, e := s.externalServer("old", "fixture")
-	if e != nil || srv.external.key != "legacy-synthetic" {
-		t.Fatal("legacy credential not usable", e)
-	}
-	if _, e = s.providers(httptest.NewRequest("PUT", "/api/providers/old", nil), "old", M{"display_name": "new"}); e != nil {
-		t.Fatal(e)
-	}
-	row, e := one(s.db, "SELECT legacy,display_name FROM llm_providers")
-	if e != nil || row["legacy"] != "retained" || row["display_name"] != "new" {
-		t.Fatal(row, e)
-	}
-}
 
 func TestExternalProtocols(t *testing.T) {
 	s := testService(t)

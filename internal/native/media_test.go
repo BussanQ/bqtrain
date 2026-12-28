@@ -357,7 +357,7 @@ func TestMediaAudioProviderAndTranscript(t *testing.T) {
 func TestMediaLocalOwnership(t *testing.T) {
 	s := testService(t)
 	var err error
-	if _, err = s.db.Exec("INSERT INTO llm_providers(id,provider_type,display_name,base_url,is_enabled,created_at,updated_at) VALUES ('legacy','legacy','legacy','http://127.0.0.1:1/v1',1,'1','1')"); err != nil {
+	if _, err = s.db.Exec("INSERT INTO llm_providers(id,provider_type,display_name,base_url,is_enabled,created_at,updated_at) VALUES ('unsupported','unsupported','unsupported','http://127.0.0.1:1/v1',1,'1','1')"); err != nil {
 		t.Fatal(err)
 	}
 	provider := mediaServer(t, s, func(w http.ResponseWriter, r *http.Request) {
@@ -369,7 +369,7 @@ func TestMediaLocalOwnership(t *testing.T) {
 		if !s.Handle(rec, r) || rec.Code != 200 {
 			t.Fatalf("incorrect local dispatch %s %d %.150s", path, rec.Code, rec.Body)
 		}
-		if strings.HasSuffix(path, "/media/providers") && (!strings.Contains(rec.Body.String(), provider) || strings.Contains(rec.Body.String(), "legacy") || strings.Contains(rec.Body.String(), "base_url")) {
+		if strings.HasSuffix(path, "/media/providers") && (!strings.Contains(rec.Body.String(), provider) || strings.Contains(rec.Body.String(), "unsupported") || strings.Contains(rec.Body.String(), "base_url")) {
 			t.Fatal("incorrect media provider list", rec.Body)
 		}
 	}
@@ -393,10 +393,6 @@ func TestMediaArchivedAssetIntegrity(t *testing.T) {
 	item := audioAPI + "gallery/" + str(rec, "id")
 	mediaResponse(t, s, "PATCH", item, M{"archived": true})
 	dir := s.workspaceLocation("audio")
-	privateSource := join(dir, str(rec, "id")+".source.wav")
-	if err := os.WriteFile(privateSource, waveFixture(), 0600); err != nil {
-		t.Fatal(err)
-	}
 	path := join(dir, ".flags.json")
 	valid, err := os.ReadFile(path)
 	if err != nil {
@@ -414,15 +410,12 @@ func TestMediaArchivedAssetIntegrity(t *testing.T) {
 	if _, err = os.Stat(join(dir, str(rec, "id")+".wav")); err != nil {
 		t.Fatal("removed archived clip", err)
 	}
-	if _, err = os.Stat(privateSource); err != nil {
-		t.Fatal("removed source before validation", err)
-	}
 	if err := os.WriteFile(path, valid, 0600); err != nil {
 		t.Fatal(err)
 	}
 	mediaCall(t, s, "DELETE", item, nil, 200)
-	if _, err = os.Stat(privateSource); !errors.Is(err, os.ErrNotExist) {
-		t.Fatal("left private source behind", err)
+	if _, err = os.Stat(join(dir, str(rec, "id")+".wav")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("left clip behind", err)
 	}
 }
 

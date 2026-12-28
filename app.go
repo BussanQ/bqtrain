@@ -20,7 +20,6 @@ import (
 type State struct {
 	LongPaths    string `json:"longPaths,omitempty"`
 	VideoHelp    string `json:"videoHelp,omitempty"`
-	OwnerLocked  bool   `json:"ownerLocked"`
 	ModelCount   int    `json:"modelCount"`
 	ModelLoading bool   `json:"modelLoading"`
 
@@ -118,9 +117,6 @@ func (a *App) State() State {
 	a.mu.Lock()
 	s := a.state
 	local := a.local
-	if local != nil {
-		s.OwnerLocked = local.ownerLocked
-	}
 	a.mu.Unlock()
 	if local != nil {
 		s.ModelCount, s.ModelLoading = local.native.ModelState()

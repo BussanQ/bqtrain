@@ -53,7 +53,6 @@ const files = ref<HTMLInputElement>(),
 const active = computed(() => bases.value.find((k) => k.id === selected.value))
 const owner = computed(() => props.project || selected.value)
 const projectNative = computed(() => !!props.project && nativeOwner())
-const nativeIndex = computed(() => nativeOwner())
 const root = '/api/rag/'
 const base = computed(() => root + (props.project ? 'projects/' : 'knowledge-bases/') + esc(owner.value))
 const local = computed(() => user.value?.owner !== false)
@@ -166,10 +165,7 @@ function add() {
         }
         await upload(path, data)
       }
-      notify(
-        nativeIndex.value ? '文档已在本机完成索引。' : '已提交索引任务。首次使用可能需要下载嵌入模型。',
-        'info'
-      )
+      notify('文档已在本机完成索引。', 'info')
     } finally {
       uploadProgress.value = ''
       await load()
@@ -277,7 +273,7 @@ async function search() {
         </button>
       </div>
     </div>
-    <p class="hint" v-if="nativeIndex">
+    <p class="hint">
       支持文本、PDF、图片、Office 文档、HTML 和电子书。上传文件最多 32 MiB，关联文档最多 8 MiB，单份正文最多 1
       MiB。上传时保留原文件，关联资料从选定目录读取。
     </p>
@@ -358,7 +354,7 @@ async function search() {
                 {{ stateNames[d.status] || d.status }}
               </span>
               <button
-                v-if="!nativeIndex || d.downloadable"
+                v-if="d.downloadable"
                 class="icon"
                 title="保存文件"
                 :disabled="busy"
@@ -376,15 +372,7 @@ async function search() {
               </button>
             </div>
           </div>
-          <Blank
-            v-else
-            title="还没有文档"
-            :info="
-              nativeIndex
-                ? '可上传文本、PDF 或办公文档，无需下载嵌入模型。'
-                : '可上传 PDF、文本或办公文档，首次生成向量时可能需要下载嵌入模型。'
-            "
-          />
+          <Blank v-else title="还没有文档" info="可上传文本、PDF 或办公文档，无需下载嵌入模型。" />
         </template>
         <template v-else-if="mode === 'folders'">
           <p class="hint">

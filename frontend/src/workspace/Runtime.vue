@@ -250,9 +250,7 @@ async function browse() {
             <h2>本机推理 · {{ engine.modelLoading ? '加载中' : engine.modelCount ? '运行中' : '未加载模型' }}</h2>
             <p>{{ engine.modelCount || 0 }} 个原生模型驻留，加载时启动，卸载时停止。</p>
           </div>
-          <button v-if="!engine.ownerLocked" class="secondary" @click="navigate('settings', { tab: 'inference' })">
-            推理与资源
-          </button>
+          <button class="secondary" @click="navigate('settings', { tab: 'inference' })">推理与资源</button>
           <button class="secondary" @click="navigate('models')">管理模型</button>
         </div>
         <div class="between service">

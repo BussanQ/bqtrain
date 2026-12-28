@@ -104,7 +104,7 @@ func (s *Service) runCode(ctx context.Context, t toolSpec, args M, budget int) (
 	if !scopeExists(s.db, "threads/"+t.remote) {
 		return "", nil, noAccess
 	}
-	dir, e := s.openDataFolder(join(s.dataDir, "sandbox", t.remote), true)
+	dir, e := s.openDataFolder(join(workspaceDir, "sandbox", t.remote), true)
 	if e != nil {
 		return "", nil, e
 	}
@@ -112,7 +112,7 @@ func (s *Service) runCode(ctx context.Context, t toolSpec, args M, budget int) (
 	release := s.trackScratch(t, dir)
 	defer release()
 	if len(t.files) > 0 {
-		originals, e := s.openDataFolder(join(s.dataDir, "chat-originals"), false)
+		originals, e := s.openDataFolder(join(workspaceDir, "chat-originals"), false)
 		if e != nil {
 			return "", nil, e
 		}

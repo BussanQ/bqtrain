@@ -34,7 +34,7 @@ const approvals = computed(() =>
   ((props.job.approvals || []) as Config[]).filter((a) => !confirmed.value.includes(a.approval_id))
 )
 async function confirmTool(id: string, decision: 'allow' | 'deny') {
-  if (responding.value || !props.live || !props.job.bqNative || !nativeOwner()) return
+  if (responding.value || !props.live || !nativeOwner()) return
   responding.value = id
   error.value = ''
   try {
@@ -303,7 +303,7 @@ onMounted(() => {
           <span v-if="job.source_progress.retry_at">· {{ clock(job.source_progress.retry_at) }} 自动重试</span>
         </p>
       </div>
-      <template v-if="running && job.bqNative && nativeOwner()">
+      <template v-if="running && nativeOwner()">
         <div v-for="approval in approvals" :key="approval.approval_id" class="note stack">
           <strong>允许 {{ approval.server }} 调用 {{ approval.tool_name }} 吗？</strong>
           <pre class="arguments">{{ approval.arguments_text }}</pre>
@@ -331,7 +331,7 @@ onMounted(() => {
       </div>
       <template v-if="tab === 'dataset'">
         <template v-if="readable">
-          <label v-if="job.bqNative && stats?.processors?.length" class="field">
+          <label v-if="stats?.processors?.length" class="field">
             查看和导出
             <select :value="processor" :disabled="!!busy" @change="selectProcessor">
               <option value="">主数据集</option>

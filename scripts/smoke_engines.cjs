@@ -186,19 +186,17 @@ module.exports = async function verifyEngines(page, state, requests, errors) {
         },
       })
     }
-    const newSource = route.request().url().includes('catalog=unslothai')
     return route.fulfill({
       json: {
         channel: 'ggml-org',
-        catalog: newSource ? 'unslothai' : 'ggml-org',
-        version: 'b12345-mix-1234567',
+        version: 'b12345',
         backend_request: 'auto',
         backend: 'metal',
-        selection_applied: !newSource,
+        selection_applied: false,
         supported: true,
         options: [
           {
-            backend: newSource ? 'vulkan' : 'auto',
+            backend: 'vulkan',
             download_size_bytes: 1000,
             files: ['fixture.zip'],
             available: true,
@@ -208,17 +206,13 @@ module.exports = async function verifyEngines(page, state, requests, errors) {
       },
     })
   })
-  await page
-    .getByRole('button', { name: /查看其他来源/ })
-    .first()
-    .click()
+  await button('检查后端与更新').click()
   await page.locator('select[aria-label="llama.cpp 后端"] option[value=vulkan]').waitFor({ state: 'attached' })
   await button('切换后端').click()
   await button('取消引擎下载').waitFor()
   assert.deepEqual(chosen, {
     backend: 'vulkan',
-    version: 'b12345-mix-1234567',
-    catalog: 'unslothai',
+    version: 'b12345',
     confirmed: true,
   })
   let cancelled = false

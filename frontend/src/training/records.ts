@@ -9,7 +9,7 @@ export async function getDetail(id: string, media: boolean): Promise<RunDetail> 
 }
 export function fromRecord(d: RunDetail, resume: boolean) {
   const run = d.run
-  if (!d.config || !Object.keys(d.config).length) throw new Error('旧记录没有可复用的训练参数。')
+  if (!d.config || !Object.keys(d.config).length) throw new Error('该记录没有可复用的训练参数。')
   const form = hydrate(d.config, !!run.diffusion)
   if (resume) {
     if (!run.can_resume || !run.output_dir)

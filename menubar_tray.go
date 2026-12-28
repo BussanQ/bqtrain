@@ -107,7 +107,7 @@ func (a *App) SetMenuBar(enabled bool) {
 						state, l := a.state, a.local
 						a.mu.Unlock()
 						title := menuPhase(state)
-						if l != nil && !l.ownerLocked && state.Phase == "running" {
+						if l != nil && state.Phase == "running" {
 							if progress := l.native.TrainingSummary(); progress != "" {
 								title = progress
 							}

@@ -10,28 +10,30 @@ func TestRecipeFormatChecks(t *testing.T) {
 		tag, code   string
 		valid, warn bool
 	}{
-		{"unsloth_json_validator", `{"tag":"ok","count":3}`, true, false},
-		{"unsloth_json_validator", `{"bad":3,}`, false, false},
-		{"unsloth_json_validator", `true null`, false, false},
-		{"unsloth_markdown_validator", "# Heading\n\n~~~py\npass\n~~~", true, false},
-		{"unsloth_markdown_validator", "> ~~~~py\n> pass\n> ~~~", false, false},
-		{"unsloth_markdown_validator", "    ", false, false},
-		{"unsloth_oxc_validator:typescript:syntax:module", "export const twice = (n:number) => n*2", true, false},
-		{"unsloth_oxc_validator:ts:syntax:snippet", "return 123;", true, false},
-		{"unsloth_oxc_validator:typescript:syntax+lint:auto", "return 123;", true, false},
-		{"unsloth_oxc_validator:ts:syntax:module", "return 123;", false, false},
-		{"unsloth_oxc_validator:tsx:syntax:module", "export const Page = () => <div/>", true, false},
-		{"unsloth_oxc_validator:jsx:syntax:auto", "const node = <div>", false, false},
-		{"unsloth_oxc_validator:javascript:syntax:module", "const answer: number = 1", false, false},
-		{"unsloth_oxc_validator:js:lint:module", "const unused = 1; debugger;", true, true},
-		{"unsloth_oxc_validator:js:lint:module", "let n=3;n=n;", false, false},
-		{"unsloth_oxc_validator:js:syntax+lint:module", "export function f(a){return a; a+=1;}", false, false},
-		{"unsloth_oxc_validator:js:syntax+lint:module", "export function f(){const x=1; return ()=>x}", true, false},
+		{"json", `{"tag":"ok","count":3}`, true, false},
+		{"json", `{"bad":3,}`, false, false},
+		{"json", `true null`, false, false},
+		{"markdown", "# Heading\n\n~~~py\npass\n~~~", true, false},
+		{"markdown", "> ~~~~py\n> pass\n> ~~~", false, false},
+		{"markdown", "    ", false, false},
+		{"typescript:syntax:module", "export const twice = (n:number) => n*2", true, false},
+		{"ts:syntax:snippet", "return 123;", true, false},
+		{"typescript:syntax+lint:auto", "return 123;", true, false},
+		{"ts:syntax:module", "return 123;", false, false},
+		{"tsx:syntax:module", "export const Page = () => <div/>", true, false},
+		{"jsx:syntax:auto", "const node = <div>", false, false},
+		{"javascript:syntax:module", "const answer: number = 1", false, false},
+		{"js:lint:module", "const unused = 1; debugger;", true, true},
+		{"js:lint:module", "let n=3;n=n;", false, false},
+		{"js:syntax+lint:module", "export function f(a){return a; a+=1;}", false, false},
+		{"js:syntax+lint:module", "export function f(){const x=1; return ()=>x}", true, false},
 	} {
 		t.Run(tt.tag, func(t *testing.T) {
+			lang, options, _ := strings.Cut(tt.tag, ":")
+			mode, shape, _ := strings.Cut(options, ":")
 			cfg := Map{
-				"validator_type":   "local_callable",
-				"validator_params": Map{"validation_function": tt.tag},
+				"validator_type":   "code",
+				"validator_params": Map{"code_lang": lang, "validation_mode": mode, "code_shape": shape},
 				"target_columns":   []any{"field"},
 			}
 			c, e := compileCheck(cfg)
@@ -47,9 +49,9 @@ func TestRecipeFormatChecks(t *testing.T) {
 			}
 		})
 	}
-	for _, tag := range []string{"open", "unsloth_oxc_validator:js:lint:hook", "unsloth_oxc_validator:js:execute", "unsloth_oxc_validator:ts:syntax:module:extra", "unsloth_markdown_validator:hook"} {
-		if _, e := compileCheck(Map{"validator_type": "local_callable", "validator_params": Map{"validation_function": tag}}); e == nil {
-			t.Fatal(tag)
+	for _, params := range []Map{{"code_lang": "open"}, {"code_lang": "js", "code_shape": "hook"}, {"code_lang": "js", "validation_mode": "execute"}} {
+		if _, e := compileCheck(Map{"validator_type": "code", "validator_params": params}); e == nil {
+			t.Fatal(params)
 		}
 	}
 	if n := openMarkdownFence(strings.Repeat("`", 3) + "js\nok\n" + strings.Repeat("`", 4)); n != 0 {

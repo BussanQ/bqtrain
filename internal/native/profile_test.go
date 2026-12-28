@@ -95,7 +95,6 @@ func TestProfileUsageTotals(t *testing.T) {
 	for _, m := range []M{
 		{"id": "user", "role": "user", "attachments": []M{{"name": "private"}}, "createdAt": day.AddDate(0, 0, -2).UnixMilli()},
 		{"id": "assistant", "role": "assistant", "content": []M{{"type": "tool-call", "toolName": "private"}}, "createdAt": day.UnixMilli(), "metadata": M{"bq": M{"input": 40, "tokens": 10, "cached": 100, "model": "chatModel", "elapsed": 500, "decodeMs": 420, "decodeTps": 25, "firstMs": 80}}},
-		{"id": "legacy", "role": "assistant", "createdAt": day.UnixMilli(), "metadata": M{"contextUsage": M{"promptTokens": 5, "completionTokens": 8}, "serverTimings": M{"predicted_per_second": 15}}},
 	} {
 		m["threadId"] = "one"
 		if e = putMessage(s.db, m); e != nil {
@@ -110,18 +109,18 @@ func TestProfileUsageTotals(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	if data.Messages != 3 || data.LongestChat != 3 || data.Chats != 1 || data.Total != 193 || data.Input != 75 ||
+	if data.Messages != 2 || data.LongestChat != 2 || data.Chats != 1 || data.Total != 180 || data.Input != 70 ||
 		data.Cached != 47 ||
 		data.Peak != 130 ||
 		data.PeakDay != "2025-03-09" ||
 		data.APITokens != 130 ||
-		data.ChatTokens != 63 ||
+		data.ChatTokens != 50 ||
 		data.Streak != 3 ||
 		data.LongestStreak != 3 ||
 		data.Tools != 1 ||
 		data.Attachments != 1 ||
 		data.BestSpeed != 25 ||
-		data.AverageSpeed != 20 ||
+		data.AverageSpeed != 25 ||
 		data.First != 80 ||
 		len(data.Models) != 2 ||
 		data.Models[0].Name != "apiModel" ||

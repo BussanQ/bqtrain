@@ -112,8 +112,8 @@ func (s *Service) taskUnavailableReason(db reader, t M) string {
 		return "本机任务仅允许沙盒访问。"
 	case taskUsesTools(t):
 		return "请在本机工具中选择并授权工具或连接器。"
-	case t["legacyContext"] == true:
-		return "本机任务不支持此旧版项目上下文。"
+	case t["unmanagedProject"] == true:
+		return "本机任务需要已确认归属的项目工作区。"
 	case strings.HasPrefix(str(t, "model"), "external::"):
 		id, _ := externalTarget(str(t, "model"))
 		if p, e := providerByID(db, id); e == nil && p["native"] == true {
@@ -244,7 +244,7 @@ func (q *taskScheduler) claim(ts int64) (M, M, error) {
 		case sql.ErrNoRows:
 			next, err := nextTime(t, ts, int64(num(t, "nextRunAt")))
 			if err != nil {
-				// An obsolete timezone or unsupported legacy plan must not starve
+				// An obsolete timezone or invalid plan must not starve
 				// unrelated jobs, nor silently execute under a different schedule.
 				_, e = tx.Exec(
 					`INSERT INTO scheduled_task_runs(id,task_id,source,status,scheduled_for,created_at,finished_at,error_code,error)

@@ -178,7 +178,7 @@ func (s *Service) stageChatFiles(ctx context.Context, tx *sql.Tx, targets []stri
 	if running {
 		return nil, busy
 	}
-	parent, e := s.openDataFolder(s.dataDir, false)
+	parent, e := s.openDataFolder(workspaceDir, false)
 	if e != nil {
 		return nil, e
 	}

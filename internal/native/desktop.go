@@ -135,7 +135,7 @@ func (s *Service) desktopHTTP(w http.ResponseWriter, r *http.Request, p string, 
 			return nil, e
 		}
 		digest := fmt.Sprintf("%x", sha256.Sum256(data))
-		dir, e := s.openDataFolder(join(s.dataDir, "chat-originals"), true)
+		dir, e := s.openDataFolder(join(workspaceDir, "chat-originals"), true)
 		if e != nil {
 			return nil, e
 		}

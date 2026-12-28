@@ -20,7 +20,7 @@ func TestTrainingCandidateCommit(t *testing.T) {
 	if e := os.WriteFile(fake, []byte(`#!/bin/sh
 set -eu
 if [ "$3" = venv ]; then
- /bin/mkdir -p "$6/bin" "$6/lib/python3.13/site-packages/studio"
+ /bin/mkdir -p "$6/bin"
  echo '#!/bin/sh' > "$6/bin/python"
  echo 'exit 0' >> "$6/bin/python"
  /bin/chmod 700 "$6/bin/python"
@@ -41,11 +41,6 @@ fi
 	info := TrainingInstallPlan(root, previous)
 	if previous == "" || !info.Managed || !info.Existing || info.Broken || info.Repair != "cpu" {
 		t.Fatal(info)
-	}
-	if _, e := os.Stat(filepath.Join(filepath.Dir(filepath.Dir(previous)), "lib/python3.13/site-packages/studio")); !os.IsNotExist(
-		e,
-	) {
-		t.Fatal(e)
 	}
 	bad := errors.New("fixture save failed")
 	var discarded string

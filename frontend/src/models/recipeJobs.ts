@@ -1,5 +1,5 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { ApiError, api, confirmAction, nativeOwner, notify, stream } from '../api'
+import { ApiError, api, confirmAction, notify, stream } from '../api'
 import { errorText } from './catalog'
 import { prefix, type Config, type RecipeRecord } from './recipe'
 
@@ -69,20 +69,8 @@ export function useRecipeJobs() {
     stop()
   })
 
-  async function persist(item: Execution) {
-    if (!item.recipeId || !item.bqTrain || item.bqNative) return
-    const record = { ...item, executionType: item.execution_type, artifactPath: item.artifact_path }
-    // Persist summaries only. Source rows, generated samples and server output
-    // are read on demand, so large jobs never turn into large history writes.
-    if (record.analysis) record.analysis = { ...record.analysis, column_profiles: undefined }
-    try {
-      await api(executionPath(item.recipeId) + '/' + encodeURIComponent(item.id), record, 'PUT')
-    } catch (e) {
-      if (!disposed) notify('运行记录未保存。' + errorText(e), 'error')
-    }
-  }
   function subscribe(item: Execution, token: number) {
-    if (controller || token !== generation || (terminal(item.status) && !item.bqNative)) return
+    if (controller || token !== generation) return
     const c = new AbortController()
     controller = c
     stream(
@@ -125,14 +113,12 @@ export function useRecipeJobs() {
       if (!wasWaiting && item.approvals?.length && !visible.value)
         notify('配方正在等待确认工具调用，请打开运行窗口。', 'info')
       if (terminal(item.status)) {
-        if (!item.bqNative) controller?.abort()
-        else subscribe(item, token)
+        subscribe(item, token)
         if (item.has_analysis && !item.analysis) {
           try {
             item.analysis = await api(jobPath(item.jobId) + '/analysis')
           } catch {}
         }
-        await persist(item)
         if (token === generation && !visible.value)
           notify('数据配方' + (stateNames[item.status] || item.status), item.status === 'error' ? 'error' : 'info')
         return
@@ -189,22 +175,19 @@ export function useRecipeJobs() {
   async function start(record: RecipeRecord) {
     if (running.value) throw Error('另一个配方正在运行。')
     const payload = record.payload
-    const { job_id, native } = await api<{ job_id: string; native?: boolean }>(prefix + '/jobs', {
-      recipe_id: nativeOwner() ? record.id : undefined,
+    const { job_id } = await api<{ job_id: string }>(prefix + '/jobs', {
+      recipe_id: record.id,
       recipe: payload.recipe,
       run: { ...payload.run, run_name: payload.run.run_name || record.name },
     })
     const item = normalizeExecution({
       job_id,
       recipeId: record.id,
-      bqTrain: !native,
-      bqNative: !!native,
       recipeName: record.name,
       status: 'created',
       execution_type: payload.run.execution_type,
       rows: payload.run.rows,
     })
-    void persist(item)
     if (disposed) return
     attach(item)
     show()
@@ -212,7 +195,7 @@ export function useRecipeJobs() {
   async function cancel() {
     const item = live.value
     if (!item || terminal(item.status) || item.status === 'cancelling') return
-    const detail = item.bqNative ? '尚未发布的数据文件会被清理。' : '已经完成的批次可能保留在工作区。'
+    const detail = '尚未发布的数据文件会被清理。'
     if (!(await confirmAction('取消当前生成任务？' + detail, '取消任务'))) return
     const snapshot = await api<Config>(jobPath(item.jobId) + '/cancel', {})
     if (!terminal(item.status)) Object.assign(item, snapshot)
@@ -227,9 +210,7 @@ export function useRecipeJobs() {
           l.recipeId = item.recipeId
           l.recipeName = item.recipeName
           l.id = item.id
-          l.bqTrain = item.bqTrain
           l.analysis ??= item.analysis
-          if (terminal(l.status) && !terminal(item.status)) void persist(l)
         }
         return l
       }

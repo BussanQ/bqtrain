@@ -104,7 +104,7 @@ func TestLocalSQLiteSources(t *testing.T) {
  INSERT INTO session_message VALUES('m1','s',1,'user'),('m2','s',2,'assistant');
  CREATE TABLE session_part(id TEXT,message_id TEXT,type TEXT,data TEXT);
  INSERT INTO session_part VALUES('p1','m1','text','{"text":"hello"}'),('p2','m2','text','{"text":"hidden-answer"}');`},
-		{"legacy", "workspace/bqtrain.db", `CREATE TABLE chat_projects(id TEXT,name TEXT,instructions TEXT);INSERT INTO chat_projects VALUES('demo','example','none');
+		{"bqtrain", "workspace/bqtrain.db", `CREATE TABLE bq_train_runs(id TEXT);CREATE TABLE bq_project_roots(project_id TEXT);CREATE TABLE chat_projects(id TEXT,name TEXT,instructions TEXT);INSERT INTO chat_projects VALUES('demo','example','none');
  CREATE TABLE chat_threads(id TEXT,project_id TEXT);INSERT INTO chat_threads VALUES('a','demo');
  CREATE TABLE chat_messages(id TEXT,thread_id TEXT,role TEXT,content_json TEXT,created_at INTEGER);
  INSERT INTO chat_messages VALUES('a1','a','user','[{"type":"text","text":"hello"}]',1),('a2','a','assistant','[{"type":"text","text":"hidden-answer"}]',2);
@@ -156,15 +156,39 @@ func TestInertImports(t *testing.T) {
 	}
 }
 
-func TestLegacyBackupNeedsSelection(t *testing.T) {
+func TestBackupRequiresBQTrainSchema(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite3", filepath.Join(dir, "bqtrain.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`CREATE TABLE chat_threads(id TEXT,project_id TEXT);
+   INSERT INTO chat_threads VALUES('a','demo');
+   CREATE TABLE chat_messages(id TEXT,thread_id TEXT,role TEXT,content_json TEXT);
+   INSERT INTO chat_messages VALUES('m','a','user','"secret"')`); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := Review(t.Context(), "bqtrain", dir, Selection{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(idx.Threads) != 0 || len(idx.Projects) != 0 || len(idx.Warnings) != 1 {
+		t.Fatal("unrecognized database accepted", idx)
+	}
+}
+
+func TestBackupNeedsSelection(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	source, e := Lookup("legacy")
+	source, e := Lookup("bqtrain")
 	if e != nil || len(source.Locations(home)) != 0 {
-		t.Fatal("unexpected legacy discovery", e)
+		t.Fatal("unexpected backup discovery", e)
 	}
-	if _, err := Review(t.Context(), "legacy", "", Selection{}); err == nil || !strings.Contains(err.Error(), "备份目录") {
+	if _, err := Review(t.Context(), "bqtrain", "", Selection{}); err == nil || !strings.Contains(err.Error(), "备份目录") {
 		t.Fatal(err)
 	}
 }

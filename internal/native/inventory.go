@@ -273,9 +273,9 @@ func (s *Service) listWeights() []weight {
 	h, _ := os.UserHomeDir()
 	for _, x := range []struct{ dir, src string }{
 		{join(s.root, "models"), "models_dir"},
-		{join(s.root, s.dataDir, "models"), "models_dir"},
-		{join(s.root, s.dataDir, "outputs"), "bqtrain"},
-		{join(s.root, s.dataDir, "exports"), "bqtrain"},
+		{join(s.root, workspaceDir, "models"), "models_dir"},
+		{join(s.root, workspaceDir, "outputs"), "bqtrain"},
+		{join(s.root, workspaceDir, "exports"), "bqtrain"},
 		{join(h, ".lmstudio/models"), "lmstudio"},
 		{join(h, ".cache/lm-studio/models"), "lmstudio"},
 		{join(h, ".omlx/models"), "omlx"},

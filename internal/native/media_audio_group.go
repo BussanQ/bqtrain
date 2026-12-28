@@ -82,16 +82,6 @@ func (s *Service) audioSource(w http.ResponseWriter, r *http.Request, id string)
 	if err != nil {
 		return nil, err
 	}
-	root, err := s.mediaRoot("audio", false)
-	if err != nil {
-		return nil, errMediaMissing
-	}
-	defer root.Close()
-	if f, e := openMediaFile(root, id+".source.wav", mediaSoundMax); e == nil {
-		defer f.Close()
-		return serveMedia(w, r, id+"-source.wav", "audio/wav", f)
-	}
-	// New groups retain a link, not a second copy of private recordings.
 	// Removing the input also removes access through this endpoint.
 	ref := obj(meta["source"])
 	if len(ref) != 1 {
@@ -255,12 +245,9 @@ func (s *Service) deleteTracks(ctx context.Context, dir *os.Root, flags M, clips
 	}()
 	for _, clip := range clips {
 		id := str(clip, "id")
-		for _, suffix := range []string{".json", ".wav", ".source.wav"} {
+		for _, suffix := range []string{".json", ".wav"} {
 			name := id + suffix
 			st, e := dir.Lstat(name)
-			if suffix == ".source.wav" && errors.Is(e, fs.ErrNotExist) {
-				continue
-			}
 			if e != nil || !st.Mode().IsRegular() {
 				return errMediaMissing
 			}

@@ -115,7 +115,7 @@ func (s *Service) modelDrop(w http.ResponseWriter, r *http.Request, m M) (any, e
 	if e != nil {
 		return nil, invalidModelDrop
 	}
-	root, e := s.openDataFolder(join(s.dataDir, "models"), true)
+	root, e := s.openDataFolder(join(workspaceDir, "models"), true)
 	if e != nil {
 		return nil, e
 	}

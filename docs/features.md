@@ -1,34 +1,34 @@
-# BQTrain 功能对照与验收
+# BQTrain 功能清单与验收
 
-以 Unsloth 桌面 0.1.942-beta、应用包 2026.12.16 的可见页面和动作作为对照。BQTrain 在 Go 中实现工作区、权限、进程调度和存储，数值计算交给独立库进程。参考资料包括 [Studio 功能概览](https://unsloth.ai/docs/new/studio) 和 [Unsloth 核心库](https://github.com/unslothai/unsloth)。参考包仅用于离线列举页面与功能，部署和运行不需要安装它。
+BQTrain 的 Go 后端负责工作区、权限、进程调度和存储。训练工作进程可以直接调用 [Unsloth 核心库](https://github.com/unslothai/unsloth)。
 
-下表按用户能执行的操作验收。能显示控件不算通过。标记为「模块」的项已用本地数据或替身验证代码路径，「实机」表示在本机完成了对应操作。外部账号、模型、驱动或其他操作系统需要另行标出验证范围。没有明确验收记录的项目均视作待核对。路径是界面定位依据，不承诺复用上游的私有接口。
+下表按用户能执行的操作验收。能显示控件不算通过。标记为「模块」的项已用本地数据或替身验证代码路径，「实机」表示在本机完成了对应操作。外部账号、模型、驱动或其他操作系统需要另行标出验证范围。没有明确验收记录的项目均视作待核对。
 
 ## 页面索引
 
-| 参考页面 | BQTrain 入口 | 核对项 |
-| --- | --- | --- |
-| / | 导航和启动页 | 最近工作区、搜索、快捷键、后台操作 |
-| /login、/change-password | 网页登录、设置 → 账户与权限 | 激活、退出、登录名、密码、撤销会话 |
-| /chat | 对话 | 历史、附件、记忆、分支、工具、上下文、浏览器、作品预览、任务 |
-| /projects | 项目 | 工作目录、指令、资料、权限、Git、工作树 |
-| /library | 资源库 | 位置、目录、上传、预览、下载、移动、收藏、删除 |
-| /hub | 模型库、数据集 | 多源、扫描、下载、版本、引擎、加载、显存 |
-| /images、/video、/audio | 多媒体 | 生成、编辑、队列、图库、模型、语音、转写、字幕、部署 |
-| /studio | 训练、训练记录 | 数据准备、并行、训练参数、生命周期、监控、复用、公开试用 |
-| /data-recipes、/data-recipes/:id | 数据集 → 数据配方 | 画布、导入、种子、验证、任务、分析、下载、发布 |
-| /export | 训练 → 导出 | 适配器、合并、GGUF、压缩、媒体、决策、推送 |
-| /api-monitor | 更多工具 → API 监控 | 状态、用量、耗时、取消、清除 |
-| /tasks | 定时任务 | 日程、资源、授权、执行、通知、记录 |
-| /translate | 更多工具 → 翻译 | 文本、图片、字幕、历史、导入 |
-| /monitor | 系统监控 | CPU、内存、显卡、训练、推理、独立窗口 |
-| /characters、/characters/:id、/characters/:id/edit、/characters/:id/settings | 更多工具 → 角色 | 角色卡、头像、编辑、人格、场景和会话 |
-| /assistants | 更多工具 → 助手 | 模板、指令、模型、工具、复制和导入导出 |
-| /settings | 设置 | 见下表 |
+| BQTrain 入口 | 核对项 |
+| --- | --- |
+| 导航和启动页 | 最近工作区、搜索、快捷键、后台操作 |
+| 网页登录、设置 → 账户与权限 | 激活、退出、登录名、密码、撤销会话 |
+| 对话 | 历史、附件、记忆、分支、工具、上下文、浏览器、作品预览、任务 |
+| 项目 | 工作目录、指令、资料、权限、Git、工作树 |
+| 资源库 | 位置、目录、上传、预览、下载、移动、收藏、删除 |
+| 模型库、数据集 | 多源、扫描、下载、版本、引擎、加载、显存 |
+| 多媒体 | 生成、编辑、队列、图库、模型、语音、转写、字幕、部署 |
+| 训练、训练记录 | 数据准备、并行、训练参数、生命周期、监控、复用、公开试用 |
+| 数据集 → 数据配方 | 画布、导入、种子、验证、任务、分析、下载、发布 |
+| 训练 → 导出 | 适配器、合并、GGUF、压缩、媒体、决策、推送 |
+| 更多工具 → API 监控 | 状态、用量、耗时、取消、清除 |
+| 定时任务 | 日程、资源、授权、执行、通知、记录 |
+| 更多工具 → 翻译 | 文本、图片、字幕、历史、导入 |
+| 系统监控 | CPU、内存、显卡、训练、推理、独立窗口 |
+| 更多工具 → 角色 | 角色卡、头像、编辑、人格、场景和会话 |
+| 更多工具 → 助手 | 模板、指令、模型、工具、复制和导入导出 |
+| 设置 | 见下表 |
 
 ## 设置入口
 
-| 参考分区 | 对照操作 |
+| 设置分区 | 操作 |
 | --- | --- |
 | accounts | 成员、模型访问、设置码、登入状态、登出、密码 |
 | remoteLan | 端口、地址、启动和停止、自动启动、临时链接、工具许可 |
@@ -57,7 +57,7 @@
 
 | 用户动作 | 实现位置 | 验收 |
 | --- | --- | --- |
-| 桌面与独立进程打开同一旧工作区、检查归属、拒绝并发写 | internal/hostenv/lock*.go、internal/workbench/workbench.go、local.go、cmd/bqtraind | 模块 TestWebAccountBoundary、TestLockedWorkspaceUnchanged |
+| 桌面与独立进程打开同一工作区、检查归属、拒绝并发写 | internal/hostenv/lock*.go、internal/workbench/workbench.go、local.go、cmd/bqtraind | 模块 TestWebAccountBoundary |
 | 首次设置、一次性码、密码与登录别名、改密、撤销其他会话、退出 | internal/native/access.go、internal/workbench/session.go、Login.vue | 实机 scripts/smoke_web.cjs，模块 TestWebAccountBoundary |
 | 新增、重命名、停用、密钥和模型授权、成员隔离 | AccountSettings.vue、api_accounts.go、member.go | 两个账号相同 ID 的对话与项目互相隔离，停用后会话失效。成员工作区独立，不能操作宿主工具 |
 | 选择监听地址、端口、TLS、明文确认、反向代理、自动启动、查看和注销在线会话 | web.go、AccessSettings.vue | 回环实机，Host 与来源限制已测，外部 TLS 代理待实机验证 |
@@ -73,7 +73,7 @@
 | FSDP2、TP、PP、CP、EP、组合和分片嵌入 | train_parallel.go、train_worker.go、worker/finetune.py | TestGoTrainingParallelLayouts 在模拟设备上核对分组、掩码及冲突，TestUnslothParallelEnvironment 用独立库解析布局。CUDA、ROCm 和 XPU 多卡待实机验证 |
 | 保存、载入 JSON 或 YAML 预设、凭据清除 | Presets.vue、train_preset.go | TestTrainingYAML，拒绝文档串联、标签、别名与无效类型 |
 | 检查自定义代码、按版本允许、重新核验和撤销 | RemoteCode.vue、model_code.go、worker/review.py | TestReviewedModelCode 和 scripts/check_worker.py。默认关闭，执行获准代码将具有当前系统用户的文件和网络权限 |
-| Laya、Clef、d1 决策训练、选择题、等级评分、真假判断和混合问题 | 模型步骤、训练记录、结构化决策，train_decision.go、worker/decision.py、systemone.go | 在不含 Studio 的独立 Python 环境测试。随机 ModernBERT 训练两步后导出 Laya 并重新加载，三类问题均有结果。Clef 训练、恢复、评分和适配器导出通过，d1 和多模态素材待实测 |
+| Laya、Clef、d1 决策训练、选择题、等级评分、真假判断和混合问题 | 模型步骤、训练记录、结构化决策，train_decision.go、worker/decision.py、systemone.go | 在独立 Python 环境测试。随机 ModernBERT 训练两步后导出 Laya 并重新加载，三类问题均有结果。Clef 训练、恢复、评分和适配器导出通过，d1 和多模态素材待实测 |
 | 发布决策模型、连接外部 SystemOne | 设置 → 结构化决策 | 注册本机检查点后可单独开放 /v1/systemone。外部连接需要本次分享确认，不向其他 API 客户端转发 |
 | 下载方式、断点和完整性 | 模型库与数据集下载、模型源设置，xet.go、download.go | TestXetPublicFixture 通过 [Hugging Face 下载库](https://huggingface.co/docs/huggingface_hub/guides/download) 实际传输 449599 字节并校验摘要，TestLocalSnapshotMatrix 检查 HTTP 和 ModelScope |
 | 按模型授权、客户端别名、按需加载、空闲卸载、浏览器来源和本机免密 | 账户、API 密钥、网络与工具，api_policy.go | TestMLXAutoSwitch 本机实测，拒绝无权密钥和变更后的登记。TestLocalAPIOrigin 验证浏览器来源和免密范围 |
@@ -137,7 +137,7 @@ TestDiffusionFamilies、TestDiffusionPlanDevices 检查模型选择、部署基�
 
 | 用户操作 | 实现 | 验收范围 |
 | --- | --- | --- |
-| 训练库自动检测、指定平台、切换解释器 | 运行环境、hostenv/training.go、training_environment.go | TestTrainingEnvironment 在 Apple 芯片临时目录安装完成，导入 PyTorch 2.14.1、MLX、MLX-VLM、Transformers 5.18.0、Laya 与 Unsloth 核心后验证没有 studio 模块。TestTrainingWheelResolution 解析 Linux x64 上的 CPU、CUDA 12.8 / 13.0、ROCm 7.2、XPU 及 Windows x64 上的 CPU、CUDA 12.8 / 13.0、XPU。Windows 使用普通 TorchAO wheel。未实测独显硬件 |
+| 训练库自动检测、指定平台、切换解释器 | 运行环境、hostenv/training.go、training_environment.go | TestTrainingEnvironment 在 Apple 芯片临时目录安装完成，导入 PyTorch 2.14.1、MLX、MLX-VLM、Transformers 5.18.0、Laya 与 Unsloth 核心库。TestTrainingWheelResolution 解析 Linux x64 上的 CPU、CUDA 12.8 / 13.0、ROCm 7.2、XPU 及 Windows x64 上的 CPU、CUDA 12.8 / 13.0、XPU。Windows 使用普通 TorchAO wheel。未实测独显硬件 |
 | 可选引擎安装、进度、取消、修复、更新、回退、移除 | 模型库 → 推理引擎、internal/engines、managed.go | TestEngineLifecycle、TestEnginePublishedArchives、TestManagedEngineBoundary、TestStrataLifecycle。核对和解包 8 组上游文件，在 Mac 临时工作区两次安装 Strata 控制程序、确认版本、回退并移除。没有安装模型引擎包、修改 WSL 或在其他系统执行二进制文件 |
 | 指定设备、并行方式、精度、上下文、KV、种子、草稿层 | ModelLauncher、managed_args.go、managed_launch.go | TestManagedEngineSession 在测试进程验证请求、令牌、取消和资源租用。用 uv 解析 Linux [vLLM](https://docs.vllm.ai/en/latest/cli/serve/) 0.35 CUDA、0.30 ROCm 7.2、0.34 ROCm 10、[SGLang](https://github.com/sgl-project/sglang/tree/v1.0.0/python/sglang/srt/arg_groups/fields) 1.0.0 和 [TabbyAPI](https://github.com/theroyallab/tabbyAPI/tree/263a74089a418e02405573278d215287511dbe5d) 的 GPU 依赖。SGLang 独立使用 Python 3.12，不支持加载时 INT8 转换。Windows vLLM 和 SGLang 需要专用 WSL2。各引擎的实际 GPU 加载待验证 |
 | NPU 目录、ONNX Hybrid、Q4NX 本地路径、功耗和图像分块 | NPUModels、npu.go | TestManagedEngineOfficialNPU 检查 [FastFlowLM 1.0.17](https://github.com/ROCm/FastFlowLM/releases/tag/v1.0.17) 的 61 项和 [Lemonade 2026.52.0](https://github.com/lemonade-sdk/lemonade/releases/tag/v2026.52.0) 的 42 项聊天配置。仅检查公开发布包所列条目，未在 XDNA 2 上测试。FastFlowLM 的本机回环端口不具备其他引擎的启动密钥隔离 |
@@ -207,7 +207,7 @@ TestDiffusionFamilies、TestDiffusionPlanDevices 检查模型选择、部署基�
 
 | 用户动作 | 实现位置 | 验收 |
 | --- | --- | --- |
-| 选择本机来源或离线副本、扫描项目与最近对话、查看指令和 MCP 配置 | 设置 → 导入与导出、internal/transfer、history_transfer.go | TestLocalTextSources、TestLocalSQLiteSources、TestInertImports 覆盖 Claude Code、Codex、Cursor、DeepSeek Harness、Gemini CLI、Hermes、Jan、LM Studio、Ollama、OpenCode、Pi 和旧工作区备份。用临时 JSONL、Zstandard、SQLite 和活动 WAL 数据验证，未扫描用户安装数据 |
+| 选择本机来源或离线副本、扫描项目与最近对话、查看指令和 MCP 配置 | 设置 → 导入与导出、internal/transfer、history_transfer.go | TestLocalTextSources、TestLocalSQLiteSources、TestInertImports 覆盖 Claude Code、Codex、Cursor、DeepSeek Harness、Gemini CLI、Hermes、Jan、LM Studio、Ollama、OpenCode、Pi 和 BQTrain 工作区备份。用临时 JSONL、Zstandard、SQLite 和活动 WAL 数据验证，未扫描用户安装数据 |
 | 选定会话和项目、追加全局记忆、导入停用的连接器、启动和定期同步、暂停和移除来源 | history_sync.go、ImportSettings | TestHistoryImportSync、TestHistoryImportGuards、TestHistoryTransferBrowser 验证重复同步、改写分支、保留本地编辑与删除、单独确认恢复、回滚、凭据脱敏及目录更换。仅本机所有者可配置，项目使用独立目录，关联外部文件夹仍需从项目页授权 |
 | 批量读取文件或文件夹、检查解析异常、设置过滤项、合并下载或分文件 ZIP、重新导入 | ImportHistory、ArchiveSelection、chat_archive.go、documents.go | TestTransferDocs、TestHistoryFilesRoundTrip、TestHistoryFilesBatchAtomic 和临时 Chrome 的 TestHistoryTransferBrowser。覆盖 JSON / JSONL / NDJSON、CSV、Markdown、ZIP，识别部分损坏文件和无效父消息。JSON 备份用于恢复分支和项目，Markdown 只用于阅读，单个文件解压后最多 64 MiB |
 
@@ -225,8 +225,8 @@ TestDiffusionFamilies、TestDiffusionPlanDevices 检查模型选择、部署基�
 
 | 操作 | 实现位置 | 验收与边界 |
 | --- | --- | --- |
-| 独立启动与工作区兼容 | cmd/bqtraind、service.go、check_independence.py | `make check-independence` 检查 Go 依赖、Python 导入、外部启动和前端依赖。TestFreshOwnerWorkspace、TestLegacyOwnerContent、TestLockedWorkspaceUnchanged 覆盖新建、旧数据和锁冲突 |
-| 验证工作区路径、明确选择旧数据备份 | hostenv/config.go、transfer/source.go | TestDedicatedWorkspacePath、TestLegacyBackupNeedsSelection、TestDesktopWorkspaceChoice 包括父目录链接和未创建的目录 |
+| 独立启动与工作区存储 | cmd/bqtraind、service.go、check_independence.py | `make check-independence` 检查 Go 和前端依赖、Python 训练库导入范围。TestFreshOwnerWorkspace 验证新建工作区与凭据重读 |
+| 验证工作区路径、明确选择 BQTrain 备份 | hostenv/config.go、transfer/source.go | TestDedicatedWorkspacePath、TestBackupNeedsSelection、TestDesktopWorkspaceChoice 包括父目录链接和未创建的目录 |
 | 安装、修复和切换训练环境 | TrainingInstall、hostenv/install.go | TestTrainingFlavors、TestTrainingCandidateCommit 使用安装器替身，验证隔离目录、配置写入失败与旧解释器保留 |
 | 搜索模型或数据集、显示访问限制、读取推荐配置、选择本地基座 | TrainingHub、TrainingMemory、train_catalog.go | TestTrainingCatalog、TestTrainingLocalChoices、TestMemberTrainingCatalog、TestTrainingHubShorthand 核对模型与数据集短名称、完整 ID、服务地址与凭据 |
 | 在线来源权限、脚本检测、固定远程数据集版本、训练目标边界 | SourceSummary、train_access.go、train_validation.go、worker/samples.py | TestTrainingAccessChecks、TestTrainingAccessBeforeWorker、TestTrainingObjectiveBounds、WorkerOptions.test_verified_dataset_revision。使用模拟 Hub 和工作进程 |
@@ -267,7 +267,7 @@ TestDiffusionFamilies、TestDiffusionPlanDevices 检查模型选择、部署基�
 | 客户端来源、按需加载、空闲释放和 KV 保留 | ClientAccess、api_policy.go、slot_cache.go | TestLocalAPIOrigin、TestAPILocalRegistration、TestSlotCacheLifecycle、TestSlotCacheBudget，使用本机协议替身 |
 | 图像生成、编辑、异步视频、结果回收和释放空闲模型 | api_visual.go、api_visual_models.go、api_video.go | TestVisualClientPolicy、TestVisualPayloadRestrictions、TestVisualVideoScope、TestVisualReleaseOnlyIdle。媒体进程由替身提供 |
 | 编程助手状态、CPU 视频选项与本地开发设置 | developer.go、Developer.vue | TestDeveloperOptions、TestDeveloperClaude。系统命令使用临时可执行文件，不操作已有账号 |
-| 任务归属、时区、恢复与并发认领 | tasks.go、task_tools.go、scheduler.go | TestTaskLegacyAndConcurrency、TestTaskCalendar、TestTaskTimerRestart。仅恢复当前工作区已确认归属的任务 |
+| 任务归属、时区、恢复与并发认领 | tasks.go、task_tools.go、scheduler.go | TestTaskOwnershipAndConcurrency、TestTaskCalendar、TestTaskTimerRestart。仅恢复当前工作区已确认归属的任务 |
 
 ## 桌面、网页与设置补充验收
 
@@ -286,6 +286,6 @@ TestDiffusionFamilies、TestDiffusionPlanDevices 检查模型选择、部署基�
 
 ## 覆盖范围说明
 
-- 对照基线是文首所列参考版本的可见操作。界面采用 BQTrain 的导航和权限模型。功能入口及测试名称用于定位行为，不能据此推断所有驱动、模型和第三方服务均已实测。
+- 界面采用 BQTrain 的导航和权限模型。功能入口及测试名称用于定位行为，不能据此推断所有驱动、模型和第三方服务均已实测。
 - 本机服务处理身份、目录和进程。网页端访问的是服务主机的文件系统。原生窗口、系统托盘、登录启动、剪贴板、系统权限请求等能力取决于使用的平台和访问方式。
 - 数值计算由独立库完成。可用的训练方法、硬件布局和导出格式见[训练说明](training.md)。外部模型、授权服务、操作系统集成及大模型性能需在相应环境验证。

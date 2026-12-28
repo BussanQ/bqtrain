@@ -174,20 +174,6 @@ func (u *usageRollup) entry(at time.Time, model string, v usageTotals) {
 }
 func (u *usageRollup) chatMetrics(v M) (usageTotals, string) {
 	stats := obj(v["bq"])
-	if len(stats) == 0 {
-		old := obj(v["contextUsage"])
-		timing := obj(v["serverTimings"])
-		var legacy chatStats
-		legacy.observe(
-			M{
-				"usage":   M{"prompt_tokens": old["promptTokens"], "completion_tokens": old["completionTokens"]},
-				"timings": timing,
-			},
-			"",
-		)
-		stats = M{"model": v["modelId"], "elapsed": obj(v["timing"])["totalStreamTime"]}
-		legacy.save(stats)
-	}
 	vIn := max(tokenCount(stats, "input"), tokenCount(stats, "promptTokens"))
 	vOut := tokenCount(stats, "tokens")
 	elapsed := positiveMetric(stats["elapsed"])

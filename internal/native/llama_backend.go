@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"runtime"
 	"strings"
 
 	"bqtrain/internal/hostenv"
@@ -48,9 +47,7 @@ func llamaDevice(backend, device string) string {
 	}
 }
 
-// Backend discovery is passive by default, even while a release lookup is
-// pending. A manual catalog request can inspect a different release source
-// without changing the active source or the update-check preference.
+// Backend discovery reads the locally cached release catalog.
 func (s *Service) llamaBackends(r *http.Request, m M) (any, error) {
 	if s.member != nil || !s.owner() {
 		return nil, noAccess
@@ -58,12 +55,8 @@ func (s *Service) llamaBackends(r *http.Request, m M) (any, error) {
 	dir, src := s.engineDir()
 	requested, fixed := s.llamaRequest()
 	installed := hostenv.LlamaBackend(dir)
-	channel := hostenv.LlamaChannel(dir)
-	if dir == "" && runtime.GOOS == "darwin" && runtime.GOARCH == "amd64" {
-		channel = hostenv.LlamaOptimized
-	}
 	s.engineMu.Lock()
-	release, alternative := s.latest, s.llamaPreview
+	release := s.latest
 	s.engineMu.Unlock()
 	builds := release.Builds()
 	if src == "selected" {
@@ -71,21 +64,6 @@ func (s *Service) llamaBackends(r *http.Request, m M) (any, error) {
 	}
 	switch r.Method {
 	case "GET":
-		source := r.URL.Query().Get("catalog")
-		if source != "" && source != channel {
-			if src == "selected" || r.URL.Query().Get("force_refresh") != "true" || fixed != "" {
-				return nil, noAccess
-			}
-			var err error
-			release, err = hostenv.LatestFor(r.Context(), source)
-			if err != nil {
-				return nil, err
-			}
-			s.engineMu.Lock()
-			s.llamaPreview = release
-			s.engineMu.Unlock()
-			builds = release.Builds()
-		}
 		display := installed
 		if display == "" && src == "private" {
 			display = "cpu"
@@ -114,46 +92,34 @@ func (s *Service) llamaBackends(r *http.Request, m M) (any, error) {
 				},
 			)
 		}
-		if release.Tag == "" || release.Channel() == channel {
-			add("auto", actual, 0, nil)
-			add("cpu", "", 0, nil)
-		}
+		add("auto", actual, 0, nil)
+		add("cpu", "", 0, nil)
 		if len(builds) == 0 && installed != "" && installed != "cpu" {
 			add(installed, "", 0, nil)
 		}
 		for _, b := range builds {
-			if release.Channel() == channel && b.ID == "cpu" {
+			if b.ID == "cpu" {
 				continue
 			}
 			add(b.ID, "", b.Size, b.Names)
 		}
-		catalog := channel
-		if release.Tag != "" {
-			catalog = release.Channel()
-		}
 		return M{
-			"backend":         display,
-			"supported":       true,
-			"custom":          src == "selected",
-			"backend_request": requested,
-			"env_backend":     fixed,
-			"options":         options,
-			"selection_applied": catalog == channel &&
-				(requested == "auto" || requested == "cpu" || requested == installed),
-			"channel": channel,
-			"catalog": catalog,
-			"version": release.Tag,
+			"backend":           display,
+			"supported":         true,
+			"custom":            src == "selected",
+			"backend_request":   requested,
+			"env_backend":       fixed,
+			"options":           options,
+			"selection_applied": (requested == "auto" || requested == "cpu" || requested == installed),
+			"channel":           hostenv.LlamaOfficial,
+			"version":           release.Tag,
 		}, nil
 	case "POST":
 		if fixed != "" {
 			return nil, noAccess
 		}
 		choice := str(m, "backend")
-		source := str(m, "catalog")
-		if source == "" {
-			source = channel
-		}
-		if source == channel && (choice == "cpu" || choice == "auto" || choice == installed && installed != "") {
+		if choice == "cpu" || choice == "auto" || choice == installed && installed != "" {
 			if choice == "" {
 				return nil, noAccess
 			}
@@ -176,10 +142,7 @@ func (s *Service) llamaBackends(r *http.Request, m M) (any, error) {
 		if src == "selected" || m["confirmed"] != true {
 			return nil, noAccess
 		}
-		if source != channel {
-			release = alternative
-		}
-		if release.Tag == "" || source != release.Channel() || str(m, "version") != release.Tag {
+		if release.Tag == "" || str(m, "version") != release.Tag {
 			return nil, errors.New("引擎版本已改变，请刷新后确认")
 		}
 		build, ok := hostenv.ChooseLlamaBuild(release.Builds(), choice, s.training.device)
@@ -207,7 +170,7 @@ func (s *Service) runLlamaUpdate(
 	if !s.owner() || s.member != nil {
 		return nil, noAccess
 	}
-	if _, src := hostenv.LlamaDir(s.root, s.llamaConfig()); src == "selected" {
+	if _, src := hostenv.LlamaDir(s.root, s.cfg); src == "selected" {
 		return nil, errors.New("请先切换为自动查找，再安装独立版本。指定目录不会被覆盖")
 	}
 	s.mu.Lock()
@@ -251,7 +214,6 @@ func (s *Service) runLlamaUpdate(
 			} else {
 				s.latest = hostenv.Release{}
 			}
-			s.llamaPreview = hostenv.Release{}
 			s.engineMu.Unlock()
 		}
 		s.mu.Lock()

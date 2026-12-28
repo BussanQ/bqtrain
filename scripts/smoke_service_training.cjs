@@ -148,7 +148,6 @@ async function verify(page, home) {
   const dest = exported.outputs[0].output_path
   assert.ok(path.relative(home, dest).startsWith('service' + path.sep))
   assert.equal(fs.readFileSync(path.join(dest, 'adapter_model.safetensors'), 'utf8'), 'fixture-weights')
-  assert.ok(!fs.existsSync(path.join(home, 'service', 'studio')))
   assert.ok(fs.existsSync(path.join(home, 'service', 'workspace', 'bqtrain.db')))
   console.log(
     'bqtraind browser: upload, Go dispatch, reload, save checkpoint, resume under a new run ID and export passed (synthetic worker)'

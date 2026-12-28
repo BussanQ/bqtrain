@@ -25,7 +25,7 @@ func TestLlamaBuildCatalog(t *testing.T) {
 					Name:   n,
 					Size:   19,
 					Digest: "sha256:" + strings.Repeat("a", 64),
-					URL:    releaseBase(v.Channel()) + "/download/" + tag + "/" + n,
+					URL:    releaseBase(LlamaOfficial) + "/download/" + tag + "/" + n,
 				},
 			)
 		}
@@ -65,15 +65,7 @@ func TestLlamaBuildCatalog(t *testing.T) {
 			t.Fatal("published an unverified dependency")
 		}
 	}
-	opt := makeRelease(
-		"b13683-mix-c46bd51",
-		"app-b13683-mix-c46bd51-linux-x64-rocm-gfx110X.tar.gz",
-		"app-b13683-mix-c46bd51-linux-x64-cuda13-portable.tar.gz",
-		"app-b13683-mix-c46bd51-linux-x64-unknown.tar.gz",
-	)
-	if a := opt.builds("linux", "amd64"); len(a) != 2 || a[0].ID != "cuda13-portable" || a[1].ID != "rocm-gfx110X" {
-		t.Fatal(a)
-	}
+
 }
 
 // Both archives and the version command are fixtures. No GPU runtime,

@@ -15,17 +15,7 @@ import (
 func (s *Service) engineDir() (string, string) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	return hostenv.LlamaDir(s.root, s.llamaConfig())
-}
-
-// Called with settingsMu held. Older installations can have an engine path
-// in SQLite, with an explicit desktop selection taking precedence.
-func (s *Service) llamaConfig() hostenv.Config {
-	cfg := s.cfg
-	if p, _ := s.get("custom_llama_cpp_path", "").(string); p != "" && cfg.LlamaDir == "" {
-		cfg.LlamaDir = p
-	}
-	return cfg
+	return hostenv.LlamaDir(s.root, s.cfg)
 }
 
 func (s *Service) llamaPath(r *http.Request, m M) (any, error) {
@@ -53,20 +43,13 @@ func (s *Service) llamaPath(r *http.Request, m M) (any, error) {
 			}
 		}
 		s.cfg.LlamaDir = path
-		// The desktop file is authoritative. Retire the legacy fallback when
-		// cleared, so a later restart cannot resurrect an old custom directory.
-		if path == "" || s.SaveLlamaDir == nil {
-			if err := s.set("custom_llama_cpp_path", path); err != nil {
-				return nil, err
-			}
-		}
 		s.engineMu.Lock()
 		s.version = ""
 		s.engineMu.Unlock()
 	} else if r.Method != "GET" {
 		return nil, noAccess
 	}
-	cfg := s.llamaConfig()
+	cfg := s.cfg
 	dir, src := hostenv.LlamaDir(s.root, cfg)
 	return M{"path": cfg.LlamaDir, "directory": dir, "source": src}, nil
 }
@@ -257,11 +240,10 @@ func hasNewerLlama(installed, latest string) bool {
 		return false
 	}
 	number := func(tag string) int {
-		v, _, _ := strings.Cut(strings.TrimPrefix(tag, "b"), "-")
+		v := strings.TrimPrefix(tag, "b")
 		n, _ := strconv.Atoi(v)
 		return n
 	}
 	now, next := number(installed), number(latest)
-	return next > now ||
-		next > 0 && next == now && strings.Contains(latest, "-mix-") && strings.Contains(installed, "-mix-")
+	return next > now
 }

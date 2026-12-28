@@ -311,7 +311,7 @@ func TestNativeProviderLifecycle(t *testing.T) {
 		t.Fatal(e)
 	}
 	a = localApp(t, root, hostenv.Config{})
-	if a.State().OwnerLocked || a.State().Python != "" {
+	if a.State().Python != "" {
 		t.Fatal("unexpected login or Python")
 	}
 	probe := data{"provider_id": id}

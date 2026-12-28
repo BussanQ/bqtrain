@@ -1,4 +1,3 @@
-import { legacyMetrics } from './metrics.ts'
 import {
   defaults,
   newID,
@@ -145,7 +144,7 @@ function parseMessage(v: unknown, threadId: string, created: number): Message | 
   if (!content.length && !files.length) return
   const meta = row(m.metadata)
   const character = row(meta.roleplay)
-  const usage = meta.bq ? row(meta.bq) : { ...legacyMetrics(meta), model: undefined }
+  const usage = row(meta.bq)
   const metadata: NonNullable<Message['metadata']> = {}
   if (text(character.speakerName) || ['opening', 'turn'].includes(text(character.kind)))
     metadata.roleplay = {

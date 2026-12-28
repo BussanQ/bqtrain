@@ -54,7 +54,7 @@ curl "$BQTRAIN_API_URL/chat/completions" \
 - 在「设置 → 账户与权限」创建推理成员，然后到「API 密钥」为成员创建密钥。成员授权和密钥授权同时生效，停用成员后其全部密钥不再接受新请求。删除成员会撤销所属的密钥。客户端只能使用已开放的推理接口。
 - 在「推理与资源」可为已加载的模型设置别名。授权绑定原模型 ID，改名不改变客户端权限。
 - 在「嵌入与语音」验证并加载本地 Sentence Transformers 模型或训练产物。已加载模型会出现在 `GET /v1/models` 中。向 `POST /v1/embeddings` 发送 `model` 和 `input`，可传一条文本或最多 32 条文本，支持 float 与 base64。卸载后停止接受该模型的 API 调用。
-- 「网络与工具」可以为本次 API 会话打开 [Streamable HTTP MCP](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports)。地址为当前端口下的 `/mcp`，使用相同的 Bearer 密钥。推理权限可发现已发布的模型列表、文本生成、向量和决策工具。管理模型、执行配方、训练、导出或取消任务，需要独立的完整权限密钥及属主发布对应工具。详见 [MCP 工具清单](studio-parity.md#mcp-工具清单)。关闭 API 时同步关闭 MCP。
+- 「网络与工具」可以为本次 API 会话打开 [Streamable HTTP MCP](https://modelcontextprotocol.io/specification/2025-03-26/basic/transports)。地址为当前端口下的 `/mcp`，使用相同的 Bearer 密钥。推理权限可发现已发布的模型列表、文本生成、向量和决策工具。管理模型、执行配方、训练、导出或取消任务，需要独立的完整权限密钥及属主发布对应工具。详见 [MCP 工具清单](features.md#mcp-工具清单)。关闭 API 时同步关闭 MCP。
 
 ## 定向检查
 

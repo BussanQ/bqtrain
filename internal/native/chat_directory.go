@@ -31,7 +31,7 @@ func (s *Service) chatDirectory(w http.ResponseWriter, r *http.Request, id, acti
 	if !scopeExists(s.db, "threads/"+id) {
 		return nil, noAccess
 	}
-	root, e := s.openDataFolder(join(s.dataDir, "sandbox", id), true)
+	root, e := s.openDataFolder(join(workspaceDir, "sandbox", id), true)
 	if e != nil {
 		return nil, e
 	}

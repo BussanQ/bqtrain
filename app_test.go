@@ -1,9 +1,6 @@
 package main
 
 import (
-	"errors"
-	"os"
-	"path/filepath"
 	"testing"
 
 	"bqtrain/internal/hostenv"
@@ -44,26 +41,5 @@ func TestConfigPreflight(t *testing.T) {
 	}
 	if after := a.State(); before.Config != after.Config || before.Phase != after.Phase {
 		t.Fatal("validation changed the active environment")
-	}
-}
-
-func TestLockedWorkspaceUnchanged(t *testing.T) {
-	root := t.TempDir()
-	auth := filepath.Join(root, "studio", "auth")
-	if e := os.MkdirAll(auth, 0700); e != nil {
-		t.Fatal(e)
-	}
-	if e := os.WriteFile(filepath.Join(auth, "auth.db"), []byte("unknown authentication database"), 0600); e != nil {
-		t.Fatal(e)
-	}
-	a := newApp(root)
-	if l, e := a.startLocal(t.Context(), root, hostenv.Config{}); l != nil || !errors.Is(e, errWorkspaceOwner) {
-		t.Fatal(l, e)
-	}
-	if _, e := os.Stat(filepath.Join(root, "studio", "studio.db")); !os.IsNotExist(e) {
-		t.Fatal("locked database was opened")
-	}
-	if a.gate != nil || a.local != nil {
-		t.Fatal("locked workspace activated")
 	}
 }

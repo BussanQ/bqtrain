@@ -199,9 +199,12 @@ func (i *Index) sqlite(ctx context.Context, root *os.Root, name string) error {
 		return fs.ErrInvalid
 	}
 	s := snapshot{ctx, db, map[string]map[string]bool{}}
-	tables := map[string][]string{"ollama": {"chats"}, "opencode": {"session", "session_v2"}, "legacy": {"chat_threads"}, "hermes": {"sessions"}}[i.Source.Key]
+	tables := map[string][]string{"ollama": {"chats"}, "opencode": {"session", "session_v2"}, "bqtrain": {"chat_threads"}, "hermes": {"sessions"}}[i.Source.Key]
 	var groups = map[string]Object{}
-	if i.Source.Key == "legacy" {
+	if i.Source.Key == "bqtrain" {
+		if !s.columns("bq_train_runs")["id"] || !s.columns("bq_project_roots")["project_id"] {
+			return fs.ErrInvalid
+		}
 		projects, _ := s.selectRows("chat_projects", "id name instructions", "", nil)
 		for _, p := range projects {
 			groups[serial(p["id"])] = p
@@ -254,7 +257,7 @@ func (i *Index) sqlite(ctx context.Context, root *os.Root, name string) error {
 			switch i.Source.Key {
 			case "opencode":
 				e = s.openCode(&b, table == "session_v2", row["id"])
-			case "legacy":
+			case "bqtrain":
 				group = serial(row["project_id"])
 				if p := groups[group]; p != nil {
 					label, instructions = text(p, "name"), text(p, "instructions")

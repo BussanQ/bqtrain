@@ -226,7 +226,7 @@ function use(record: MediaRecord, reuse = false) {
 <template>
   <section class="gallery">
     <div class="between head">
-      <h3>{{ nativeOwner() ? translateUI(mediumLabel[props.kind] + '记录') : '生成记录' }}</h3>
+      <h3>{{ translateUI(mediumLabel[props.kind] + '记录') }}</h3>
       <div class="row">
         <button
           :class="{ enabled: !archived }"

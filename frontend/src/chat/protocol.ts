@@ -1,4 +1,4 @@
-import type { ChatMetrics, LegacyMetrics } from './metrics.ts'
+import type { ChatMetrics } from './metrics.ts'
 import { separateSources, type Reference } from './retrieval.ts'
 
 /** Wire formats shared by the conversation, generation and history panels. */
@@ -247,31 +247,29 @@ export interface Message {
   createdAt: number
   content: Part[]
   attachments?: Attachment[] | null
-  metadata?:
-    | (LegacyMetrics & {
-        revisedFrom?: string
-        continued?: boolean
-        editedAt?: number
-        bookmark?: number
-        remembered?: string
-        compaction?: Compaction
-        generationRunId?: string
-        generationSeq?: number
-        generationStatus?: string
-        generationSettled?: boolean
-        serverManaged?: boolean
-        modelId?: string
-        bq?: ChatMetrics & {
-          citations?: Reference[]
-          error?: string
-          model?: string
-        }
-        incomplete?: { reason?: string }
-        researchRunId?: string
-        researchStatus?: string
-        roleplay?: { kind?: string; speakerName?: string; speakerId?: string; greeting?: number }
-      })
-    | null
+  metadata?: {
+    revisedFrom?: string
+    continued?: boolean
+    editedAt?: number
+    bookmark?: number
+    remembered?: string
+    compaction?: Compaction
+    generationRunId?: string
+    generationSeq?: number
+    generationStatus?: string
+    generationSettled?: boolean
+    serverManaged?: boolean
+    modelId?: string
+    bq?: ChatMetrics & {
+      citations?: Reference[]
+      error?: string
+      model?: string
+    }
+    incomplete?: { reason?: string }
+    researchRunId?: string
+    researchStatus?: string
+    roleplay?: { kind?: string; speakerName?: string; speakerId?: string; greeting?: number }
+  } | null
 }
 
 export interface ResearchRun {

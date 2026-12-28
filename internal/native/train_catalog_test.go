@@ -84,7 +84,7 @@ func TestTrainingLocalChoices(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("OLLAMA_MODELS", t.TempDir())
 	s := testService(t)
-	root := join(s.root, s.dataDir, "outputs", "complete")
+	root := join(s.root, workspaceDir, "outputs", "complete")
 	if e := os.MkdirAll(root, 0700); e != nil {
 		t.Fatal(e)
 	}

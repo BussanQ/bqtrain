@@ -23,7 +23,7 @@ const delimiter = ref(','),
   total = ref(0),
   filename = ref('')
 const failures = ref<{ name: string; reason: string }[]>([])
-const extensions = datasetExtensions(true)
+const extensions = datasetExtensions
 let request: AbortController | undefined
 function cancel() {
   request?.abort()

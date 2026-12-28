@@ -98,9 +98,10 @@ func TestTaskRequirements(t *testing.T) {
 	q := &taskScheduler{service: s, wake: make(chan struct{}, 1)}
 	s.scheduler = q
 	if _, err := s.db.Exec(`INSERT INTO chat_projects(id,name,root_path,created_at,updated_at)
- VALUES('folder','test','synthetic',1,1),('plain','plain',NULL,1,1)`); err != nil {
+ VALUES('folder','test','synthetic',1,1)`); err != nil {
 		t.Fatal(err)
 	}
+	workspaceRequest(t, s, "POST", testProjects, M{"id": "plain", "name": "plain"}, 200)
 	if err := putThread(s.db, M{"id": "thread", "title": "test", "modelType": "base", "projectId": "folder", "createdAt": 1}); err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +113,7 @@ func TestTaskRequirements(t *testing.T) {
 		}
 		return info
 	}
-	for _, draft := range []M{{}, {"model": "tiny.gguf"}, {"model": "repo/model:Q4_K_M"}, {"projectId": "plain"}, {"legacyContext": true}} {
+	for _, draft := range []M{{}, {"model": "tiny.gguf"}, {"model": "repo/model:Q4_K_M"}, {"projectId": "plain"}, {"unmanagedProject": true}} {
 		check(draft, false, false)
 	}
 	for _, draft := range []M{{"model": "external::test"}, {"model": "repo/adapter"}, {"projectId": "folder"}, {"threadId": "thread"},
@@ -123,13 +124,6 @@ func TestTaskRequirements(t *testing.T) {
 	s.models = []*server{{id: "resident"}}
 	check(M{}, false, false)
 	check(M{"model": "resident"}, false, false)
-	if err := s.set("learned_memory_enabled", true); err != nil {
-		t.Fatal(err)
-	}
-	check(M{"model": "tiny.gguf"}, true, false)
-	if err := s.set("learned_memory_enabled", false); err != nil {
-		t.Fatal(err)
-	}
 	s.cfg.Tools = false
 	check(M{"skills": "*"}, true, true)
 	check(M{"mcpServerIds": []string{"test"}}, true, true)
@@ -241,7 +235,7 @@ func TestTaskLifecycle(t *testing.T) {
 	}
 }
 
-func TestTaskLegacyAndConcurrency(t *testing.T) {
+func TestTaskOwnershipAndConcurrency(t *testing.T) {
 	root := t.TempDir()
 	newService := func() *Service {
 		s, e := New(t.Context(), root, hostenv.Config{}, func(line string) { t.Log(line) })
@@ -251,12 +245,14 @@ func TestTaskLegacyAndConcurrency(t *testing.T) {
 		return s
 	}
 	a := newService()
-	_, e := a.db.Exec(
-		`CREATE TABLE scheduled_tasks(id TEXT PRIMARY KEY,owner_subject TEXT NOT NULL,title TEXT NOT NULL,prompt TEXT NOT NULL,schedule_json TEXT NOT NULL,timezone TEXT NOT NULL,enabled INTEGER NOT NULL,next_run_at INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,web_search INTEGER DEFAULT 0);
- INSERT INTO scheduled_tasks VALUES('legacy','unsloth','synthetic','test','{"kind":"hourly","hours":1}','UTC',1,3600000,1,1,0),('tools','unsloth','safe','test','{"kind":"hourly","hours":1}','UTC',0,NULL,1,1,1),('outside','bqtrain','external','test','{"kind":"hourly","hours":1}','UTC',1,1000,1,1,0);
- CREATE TABLE scheduled_task_runs(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,source TEXT NOT NULL,status TEXT NOT NULL,scheduled_for INTEGER,created_at INTEGER NOT NULL,started_at INTEGER,finished_at INTEGER,heartbeat_at INTEGER,worker_id TEXT,thread_id TEXT,model TEXT,error_code TEXT,error TEXT);
- INSERT INTO scheduled_task_runs(id,task_id,source,status,created_at,finished_at) VALUES('prev','legacy','manual','succeeded',2,4)`,
-	)
+	if err := taskSchema(a.db); err != nil {
+		t.Fatal(err)
+	}
+	_, e := a.db.Exec(`INSERT INTO scheduled_tasks(id,owner_subject,bq_owned,title,prompt,schedule_json,timezone,enabled,next_run_at,created_at,updated_at) VALUES
+ ('own','bqtrain',1,'synthetic','test','{"kind":"hourly","hours":1}','UTC',1,3600000,1,1),
+ ('outside','bqtrain',0,'external','test','{"kind":"hourly","hours":1}','UTC',1,1000,1,1),
+ ('unrelated','another',1,'not owned','test','{"kind":"hourly","hours":1}','UTC',1,1000,1,1);
+ INSERT INTO scheduled_task_runs(id,task_id,source,status,created_at,finished_at) VALUES('prev','own','manual','succeeded',2,4)`)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -279,7 +275,7 @@ func TestTaskLegacyAndConcurrency(t *testing.T) {
 			}
 			if run != nil {
 				n.Add(1)
-				if task["id"] != "legacy" {
+				if task["id"] != "own" {
 					t.Error(task)
 				}
 			}
@@ -289,10 +285,10 @@ func TestTaskLegacyAndConcurrency(t *testing.T) {
 	if n.Load() != 1 {
 		t.Fatal(n.Load())
 	}
-	var migrated, protected int
-	if e = a.db.QueryRow("SELECT count(*) FROM scheduled_tasks WHERE owner_subject='bqtrain' AND bq_owned=1").Scan(&migrated); e != nil ||
-		migrated != 2 {
-		t.Fatal(e, migrated)
+	var owned, protected int
+	if e = a.db.QueryRow("SELECT count(*) FROM scheduled_tasks WHERE owner_subject='bqtrain' AND bq_owned=1").Scan(&owned); e != nil ||
+		owned != 1 {
+		t.Fatal(e, owned)
 	}
 	if e = a.db.QueryRow("SELECT count(*) FROM scheduled_task_runs WHERE id='other' AND status='running'").Scan(&protected); e != nil ||
 		protected != 1 {
@@ -313,14 +309,11 @@ func TestTaskLegacyAndConcurrency(t *testing.T) {
 		protected != 1 {
 		t.Fatal(e, protected)
 	}
-	h, e := rows(c.db, "SELECT * FROM scheduled_task_runs WHERE task_id='legacy' ORDER BY created_at")
+	h, e := rows(c.db, "SELECT * FROM scheduled_task_runs WHERE task_id='own' ORDER BY created_at")
 	if e != nil || len(h) != 2 || h[0]["id"] != "prev" || h[1]["error_code"] != "interrupted" {
 		t.Fatal(h, e)
 	}
-	v, e := one(c.db, "SELECT tools_json, max_run_minutes FROM scheduled_tasks WHERE id='tools'")
-	if e != nil || encode(v["tools"]) != `["web_search"]` || num(v, "max_run_minutes") != 360 {
-		t.Fatal(v, e)
-	}
+
 }
 
 func TestTaskTimerRestart(t *testing.T) {
@@ -331,7 +324,7 @@ func TestTaskTimerRestart(t *testing.T) {
 		fmt.Fprint(w, `{"choices":[{"message":{"content":"scheduled"}}]}`)
 	}))
 	defer mock.Close()
-	// Seed an overdue, enabled task in the legacy table. Do not manually enqueue it.
+	// Seed an overdue, enabled task in the workspace. Do not manually enqueue it.
 	start := func() *Service {
 		s, e := New(t.Context(), root, hostenv.Config{}, func(line string) { t.Log(line) })
 		if e != nil {

@@ -395,25 +395,17 @@ export async function runTurn(
     }
     if (thread.ephemeral) return await liveTurn(job, answer, request, model, false)
     if (!isMediaTurn(user)) {
-      let run: Generation | undefined
-      try {
-        run = await api<Generation>(base, {
-          runId: job.id,
-          threadId: thread.id,
-          userMessageId: user.id,
-          assistantMessageId: answer.id,
-          requestPayload: request,
-          turnPermit: permit?.token,
-          context_window: model.context,
-          assistantRoleplay: role,
-        })
-      } catch (err) {
-        // Only a known pre-admission refusal is safe to resubmit. Other errors may follow admission.
-        if (grant || permit || !/legacy streaming path/i.test(humanError(err))) throw err
-      }
-      if (run) return await followGeneration(job, answer, run, model, thread.projectId)
-      if (permit) throw new Error('本轮工具授权无效。')
-      if (grant) throw new Error('本机模型未接受本次项目授权。')
+      const run = await api<Generation>(base, {
+        runId: job.id,
+        threadId: thread.id,
+        userMessageId: user.id,
+        assistantMessageId: answer.id,
+        requestPayload: request,
+        turnPermit: permit?.token,
+        context_window: model.context,
+        assistantRoleplay: role,
+      })
+      return await followGeneration(job, answer, run, model, thread.projectId)
     }
     await liveTurn(job, answer, request, model)
   } catch (err) {

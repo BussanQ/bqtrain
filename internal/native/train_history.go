@@ -18,7 +18,7 @@ const trainingMarker = ".bqtrain-run"
 // and replaced since the last checkpoint event.
 func ownsTrainingOutput(run M) bool {
 	out, id := str(run, "output_dir"), str(run, "id")
-	if run["legacy"] == true || !filepath.IsAbs(out) || id == "" {
+	if !filepath.IsAbs(out) || id == "" {
 		return false
 	}
 	if info, err := os.Lstat(out); err != nil || !info.IsDir() {
@@ -279,7 +279,7 @@ func checkTrainingFiles(run M) {
 		if dir == "" || dir != out && filepath.Dir(dir) != out {
 			continue
 		}
-		if dir == out && run["model_saved"] != true && run["legacy"] != true && run["status"] != "completed" &&
+		if dir == out && run["model_saved"] != true && run["status"] != "completed" &&
 			run["status"] != "stopped" {
 			continue
 		}
@@ -382,9 +382,6 @@ func (s *Service) trainingHistory(r *http.Request, kind int, id string, m M) (an
 	case "DELETE":
 		deleted := false
 		if q.Get("delete_artifacts") == "true" {
-			if run["legacy"] == true {
-				return nil, errors.New("旧记录仅可删除历史，产物请在原位置管理")
-			}
 			if t.busy() {
 				return nil, errors.New("训练或导出期间不能删除产物")
 			}

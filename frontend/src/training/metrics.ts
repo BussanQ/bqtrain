@@ -133,7 +133,6 @@ export interface MediaLive extends Progress {
 export interface Run extends Peaks {
   family?: string
   drafter?: Drafter
-  legacy?: boolean
   id: string
   status: string
   model_name: string

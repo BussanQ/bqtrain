@@ -204,7 +204,7 @@ func TestHistoryImportGuards(t *testing.T) {
 	if _, e := s.historyImportsHTTP(r, "/preview", req); !errors.Is(e, noAccess) {
 		t.Fatal(e)
 	}
-	call("/preview", M{"source": "legacy", "directory": s.root, "confirmed": true}, 400)
+	call("/preview", M{"source": "bqtrain", "directory": s.root, "confirmed": true}, 400)
 	req["revision"] = call("/preview", req, 200)["revision"]
 	write("sessions/rollout-first.jsonl", firstHistory+moreHistory)
 	call("/apply", req, 400)

@@ -268,7 +268,7 @@ func TestCrashRecovery(t *testing.T) {
 	if err := putThread(s.db, M{"id": "t", "title": "test", "modelType": "base", "createdAt": 1}); err != nil {
 		t.Fatal(err)
 	}
-	for _, id := range []string{"local", "studio"} {
+	for _, id := range []string{"local", "external"} {
 		if err := putMessage(s.db, M{
 			"threadId":  "t",
 			"id":        id,
@@ -283,13 +283,13 @@ func TestCrashRecovery(t *testing.T) {
 	s.Close()
 	s = open()
 	defer s.Close()
-	for _, id := range []string{"local", "studio"} {
+	for _, id := range []string{"local", "external"} {
 		msg, err := one(s.db, messages+" AND id=?", "t", id)
 		if err != nil {
 			t.Fatal(err)
 		}
 		card := obj(list(msg["content"])[1])
-		if card["pending"] != (id == "studio") || obj(card["args"])["pending"] != true {
+		if card["pending"] != (id == "external") || obj(card["args"])["pending"] != true {
 			t.Fatal(msg)
 		}
 		if obj(msg["metadata"])["generationSettled"] != (id == "local") || !strings.Contains(encode(msg), "partial") {

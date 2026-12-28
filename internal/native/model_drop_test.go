@@ -79,7 +79,7 @@ func TestDroppedGGUFUpload(t *testing.T) {
 		t.Fatal(e)
 	}
 	workspaceUpload(t, s, upload, "files", map[string]string{"big.gguf": file + strings.Repeat("X", 1<<20)}, nil, 400)
-	root := join(s.root, s.dataDir, "models")
+	root := join(s.root, workspaceDir, "models")
 	if names, e := os.ReadDir(root); e != nil || len(names) != 0 {
 		t.Fatal("partial files", names, e)
 	}

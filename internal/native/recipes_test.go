@@ -2,7 +2,6 @@ package native
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -49,9 +48,9 @@ func TestRecipeStorage(t *testing.T) {
 	s := testService(t)
 	item := M{"id": "r", "name": "示例", "createdAt": 11, "updatedAt": 23, "payload": M{"recipe": M{"columns": []M{{"column_type": "expression", "expr": "a", "name": "text"}}}, "ui": M{"custom": true}}}
 	run := M{"id": "j", "recipeId": "r", "createdAt": 12, "status": "completed", "lastEventId": 3, "analysis": M{"num_records": 5}}
-	legacy := M{"recipes": []M{item}, "executions": []M{run}}
+	backup := M{"recipes": []M{item}, "executions": []M{run}}
 	for _, expected := range []int{1, 0} {
-		result := recipeRequest(t, s, "POST", "recipes/import", legacy, 200)
+		result := recipeRequest(t, s, "POST", "recipes/import", backup, 200)
 		if num(result, "recipes") != expected || num(result, "executions") != expected {
 			t.Fatal(result)
 		}
@@ -74,14 +73,14 @@ func TestRecipeStorage(t *testing.T) {
 	recipeRequest(t, s, "PUT", "recipes/r", current, 409)
 	run["status"] = "active"
 	run["lastEventId"] = 6
-	recipeRequest(t, s, "PUT", "recipes/r/executions/j", run, 200)
+	recipeRequest(t, s, "PUT", "recipes/r/executions/j", run, 404)
 	history := recipeRequest(t, s, "GET", "recipes/r/executions", nil, 200)
 	if obj(list(history["executions"])[0])["status"] != "completed" {
 		t.Fatal(history)
 	}
 	recipeRequest(t, s, "DELETE", "recipes/r", nil, 200)
 	recipeRequest(t, s, "PUT", "recipes/r", item, 410)
-	if result := recipeRequest(t, s, "POST", "recipes/import", legacy, 200); num(result, "recipes") != 0 || num(result, "executions") != 0 {
+	if result := recipeRequest(t, s, "POST", "recipes/import", backup, 200); num(result, "recipes") != 0 || num(result, "executions") != 0 {
 		t.Fatal(result)
 	}
 	if result := recipeRequest(t, s, "GET", "recipes/r/executions", nil, 200); len(list(result["executions"])) != 0 {
@@ -110,7 +109,7 @@ func TestRecipeInterrupted(t *testing.T) {
 	}
 	s := open()
 	recipeRequest(t, s, "PUT", "recipes/r", M{"id": "r", "name": "示例", "createdAt": 1, "updatedAt": 2, "payload": M{}}, 200)
-	for _, name := range []string{"native", "old"} {
+	for _, name := range []string{"native", "imported"} {
 		if err := s.saveJob(M{"id": name, "recipeId": "r", "createdAt": 2, "status": "active", "bqNative": name == "native"}); err != nil {
 			t.Fatal(err)
 		}
@@ -119,7 +118,12 @@ func TestRecipeInterrupted(t *testing.T) {
 	s = open()
 	defer s.Close()
 	records := list(recipeRequest(t, s, "GET", "recipes/r/executions", nil, 200)["executions"])
-	if len(records) != 2 || obj(records[0])["status"] != "error" || obj(records[1])["status"] != "active" {
+	statusByID := map[string]string{}
+	for _, raw := range records {
+		item := obj(raw)
+		statusByID[str(item, "id")] = str(item, "status")
+	}
+	if len(records) != 2 || statusByID["native"] != "error" || statusByID["imported"] != "active" {
 		t.Fatal(records)
 	}
 }
@@ -156,10 +160,7 @@ func TestRecipeSeedDocuments(t *testing.T) {
 	if _, _, e := s.documentSeeds(t.Context(), M{"path": join(s.root, "workspace", "bqtrain.db")}, 10); e == nil {
 		t.Fatal("non-document read")
 	}
-	legacy := recipeRequest(t, s, "POST", "seed/inspect-upload", M{"filename": "old.csv", "content_base64": base64.StdEncoding.EncodeToString([]byte("input,output\nq,a\n"))}, 200)
-	if obj(list(legacy["preview_rows"])[0])["output"] != "a" {
-		t.Fatal(legacy)
-	}
+
 }
 
 func recipeProvider(endpoint string, cols ...M) M {

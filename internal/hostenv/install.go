@@ -111,21 +111,10 @@ func InstallAndSelect(
 			return fmt.Errorf("安装 Unsloth 计算库失败（%w）", err)
 		}
 	}
-	// The core wheel also ships its own desktop application and a separate
-	// web backend. Exclude them in this *new private* venv, before validation.
-	// A user-provided interpreter is never changed.
-	venv, err := os.OpenRoot(dir)
-	if err != nil {
-		return err
-	}
-	packages := filepath.Join("lib", "python3.13", "site-packages")
-	if runtime.GOOS == "windows" {
-		packages = filepath.Join("Lib", "site-packages")
-	}
-	err = venv.RemoveAll(filepath.Join(packages, "studio"))
-	venv.Close()
-	if err != nil {
-		return fmt.Errorf("清理训练库的附带应用失败: %w", err)
+	if backend != "cpu" {
+		if err = retainTrainingLibrary(dir, runtime.GOOS); err != nil {
+			return fmt.Errorf("准备 Unsloth 训练库失败: %w", err)
+		}
 	}
 	probe := exec.CommandContext(ctx, py, "-IB", "-c", check)
 	probe.Dir = dir

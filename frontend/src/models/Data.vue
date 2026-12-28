@@ -16,7 +16,7 @@ import {
   Upload,
   WandSparkles,
 } from 'lucide-vue-next'
-import { api, nativeOwner, navigate, notify, route } from '../api'
+import { api, navigate, notify, route } from '../api'
 import {
   datasetTrainParams,
   datasetTypeLabel,
@@ -231,9 +231,7 @@ onActivated(() => {
         <div class="empty upload">
           <div class="empty-mark"><Upload :size="22" /></div>
           <h3>将数据文件拖到这里</h3>
-          <p>
-            支持 {{ translateUI(datasetTypeLabel(nativeOwner())) }}。上传后可以查看样本和字段，再选择训练格式。
-          </p>
+          <p>支持 {{ translateUI(datasetTypeLabel) }}。上传后可以查看样本和字段，再选择训练格式。</p>
           <button class="primary" @click="choose()">选择文件</button>
         </div>
         <div class="options">

@@ -17,8 +17,7 @@ import (
 	"unicode/utf8"
 )
 
-// Use the existing account database in place. The field list drives both
-// additive migrations and the wire mapping, never a destructive table copy.
+// The same definitions drive table creation and the wire mapping.
 type taskField struct {
 	key, col, decl string
 	initial        any
@@ -54,7 +53,7 @@ func taskSchema(db *sql.DB) error {
 		return e
 	}
 	defer tx.Rollback()
-	schema := `CREATE TABLE IF NOT EXISTS scheduled_tasks(id TEXT NOT NULL PRIMARY KEY,owner_subject TEXT NOT NULL,next_run_at INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,web_search INTEGER NOT NULL DEFAULT 0`
+	schema := `CREATE TABLE IF NOT EXISTS scheduled_tasks(id TEXT NOT NULL PRIMARY KEY,owner_subject TEXT NOT NULL,next_run_at INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,bq_owned INTEGER NOT NULL DEFAULT 0`
 	for _, f := range taskFields {
 		schema += "," + f.col + " " + f.decl
 	}
@@ -68,49 +67,15 @@ func taskSchema(db *sql.DB) error {
 	if e != nil {
 		return e
 	}
-	for table, fields := range map[string][]taskField{
-		"scheduled_tasks":     append([]taskField{{"", "bq_owned", "INTEGER NOT NULL DEFAULT 0", nil}, {"", "web_search", "INTEGER NOT NULL DEFAULT 0", nil}}, taskFields...),
-		"scheduled_task_runs": {{"", "allow_model_load", "INTEGER NOT NULL DEFAULT 0", nil}},
-		"chat_threads":        {{"", "scheduled_task_id", "TEXT", nil}},
-	} {
-		cols, e := rows(tx, "PRAGMA table_info("+table+")")
-		if e != nil {
-			return e
-		}
-		for _, f := range fields {
-			if slices.ContainsFunc(cols, func(c M) bool { return c["name"] == f.col }) {
-				continue
-			}
-			if _, e = tx.Exec("ALTER TABLE " + table + " ADD COLUMN " + f.col + " " + f.decl); e != nil {
-				return e
-			}
-			switch f.col {
-			case "bq_owned":
-				// Claim exactly the records managed by earlier versions, once. A
-				// foreign profile with the same display name must not become runnable.
-				_, e = tx.Exec(
-					"UPDATE scheduled_tasks SET owner_subject='bqtrain', bq_owned=1 WHERE owner_subject='unsloth'",
-				)
-			case "tools_json":
-				_, e = tx.Exec(`UPDATE scheduled_tasks SET tools_json='["web_search"]' WHERE bq_owned=1 AND web_search=1`)
-			case "max_run_minutes":
-				_, e = tx.Exec("UPDATE scheduled_tasks SET max_run_minutes=360 WHERE bq_owned=1")
-			}
-			if e != nil {
-				return e
-			}
-		}
-	}
 	return tx.Commit()
 }
 
-const taskLegacyContext = `EXISTS(SELECT 1 FROM app_settings WHERE key='learned_memory_enabled' AND value_json='true') OR
- EXISTS(SELECT 1 FROM chat_projects p WHERE p.id IN (scheduled_tasks.project_id,
+const taskProjectGuard = ` EXISTS(SELECT 1 FROM chat_projects p WHERE p.id IN (scheduled_tasks.project_id,
  (SELECT project_id FROM chat_threads WHERE id=scheduled_tasks.thread_id AND pair_id IS NULL))
- AND coalesce(p.root_path,'')<>'' AND NOT (` + managedProjectCondition + `))`
+ AND NOT (` + managedProjectCondition + `))`
 
 func taskRows(tx *sql.Tx, where string, args ...any) ([]M, error) {
-	sel := `SELECT id,next_run_at nextRunAt,created_at createdAt,updated_at updatedAt, ` + taskLegacyContext + ` AS legacyContext`
+	sel := `SELECT id,next_run_at nextRunAt,created_at createdAt,updated_at updatedAt, ` + taskProjectGuard + ` AS unmanagedProject`
 	for _, f := range taskFields {
 		key := f.key
 		if strings.HasSuffix(f.col, "_json") {
@@ -129,7 +94,7 @@ func taskRows(tx *sql.Tx, where string, args ...any) ([]M, error) {
 		} else if t["nextRunAt"] == nil {
 			t["status"] = "completed"
 		}
-		t["legacyContext"] = num(t, "legacyContext") == 1
+		t["unmanagedProject"] = num(t, "unmanagedProject") == 1
 		if t["threadId"] != nil {
 			var found bool
 			if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM chat_threads WHERE id=? AND pair_id IS NULL)", t["threadId"]).Scan(&found); e != nil {
@@ -354,14 +319,14 @@ func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string)
 		// Read-only draft preview. Never grant permissions, persist the
 		// draft or wake the scheduler.
 		var required bool
-		err := s.db.QueryRowContext(r.Context(), "SELECT "+taskLegacyContext+
+		err := s.db.QueryRowContext(r.Context(), "SELECT "+taskProjectGuard+
 			" FROM (SELECT ? AS project_id, ? AS thread_id) scheduled_tasks",
 			str(payload, "projectId"), str(payload, "threadId")).Scan(&required)
 		if err != nil {
 			fail(w, 500, err)
 			return true
 		}
-		payload["legacyContext"] = required
+		payload["unmanagedProject"] = required
 		respond(w, 200, s.taskRequirements(s.db, payload))
 		return true
 	}

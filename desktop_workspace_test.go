@@ -21,7 +21,7 @@ func TestDesktopWorkspaceChoice(t *testing.T) {
 	if v := app.WorkspaceLocation(); v.Next != base || v.Managed || v.Warning != "" {
 		t.Fatal(v)
 	}
-	for _, dir := range []string{home, filepath.Dir(home), filepath.Join(home, ".unsloth", "studio"), filepath.Join(home, "private")} {
+	for _, dir := range []string{home, filepath.Dir(home), filepath.Join(home, "private")} {
 		if e = os.MkdirAll(dir, 0700); e != nil {
 			t.Fatal(e)
 		}

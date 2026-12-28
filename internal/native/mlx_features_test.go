@@ -26,11 +26,6 @@ func TestMLXDraftAndKV(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer s.Close()
-	check := agentAPI(t, s, "POST", "inference/mlx-features", M{"model_path": model}, 200)
-	if len(obj(check["mlx_int8_prefill"])) == 0 {
-		t.Fatal(check)
-	}
-	t.Log(encode(check))
 	opts := M{
 		"model_path":       model,
 		"engine":           "mlx-lm",
@@ -74,7 +69,4 @@ func TestMLXDraftAndKV(t *testing.T) {
 		}
 	}
 	agentAPI(t, s, "POST", "inference/unload", M{"model_path": model}, 200)
-	opts["mlx_ane_prefill"] = true
-	opts["mlx_int8_prefill"] = true
-	agentAPI(t, s, "POST", "inference/load", opts, 400)
 }

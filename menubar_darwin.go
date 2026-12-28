@@ -70,7 +70,7 @@ func BQMenuAction(tag C.int) {
 			s, l := a.state, a.local
 			a.mu.Unlock()
 			title := menuPhase(s)
-			if s.Phase == "running" && l != nil && !l.ownerLocked {
+			if s.Phase == "running" && l != nil {
 				if status := l.native.TrainingSummary(); status != "" {
 					title = status
 				}

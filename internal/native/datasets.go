@@ -74,7 +74,7 @@ func (s *Service) AllowDatasetFile(path string) {
 }
 
 func (s *Service) recipeDatasetsDir() string {
-	return join(s.root, s.dataDir, "assets", "datasets", "recipes")
+	return join(s.root, workspaceDir, "assets", "datasets", "recipes")
 }
 
 func (s *Service) datasetSeedPath(repo, subset, split string) string {

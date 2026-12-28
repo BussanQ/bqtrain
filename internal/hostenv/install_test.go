@@ -26,7 +26,7 @@ func TestTrainingEnvironment(t *testing.T) {
 		py,
 		"-IB",
 		"-c",
-		"import sys,importlib.util,gguf,einops,torch,peft,diffusers,datasets,transformers;assert importlib.util.find_spec('studio') is None;assert not any(k=='studio' or k.startswith('studio.') for k in sys.modules);print(torch.__version__,transformers.__version__)",
+		"import gguf,einops,torch,peft,diffusers,datasets,transformers;print(torch.__version__,transformers.__version__)",
 	)
 	if out, e := cmd.CombinedOutput(); e != nil {
 		t.Fatal(e, string(out))
@@ -55,8 +55,8 @@ func TestTrainingFlavors(t *testing.T) {
 		for _, k := range actual[1:] {
 			pkgs, only, verify := trainingPackages(k, item.os)
 			values := strings.Join(append(pkgs, only...), " ")
-			if strings.Contains(values, "studio") || !strings.Contains(values, "torch==") ||
-				!strings.Contains(verify, "find_spec('studio')") {
+			if !strings.Contains(values, "torch==") || !strings.Contains(verify, baseCheck) ||
+				strings.Contains(verify, "from unsloth import ") != (k != "cpu") {
 				t.Fatal(k, pkgs, verify)
 			}
 			if k != "cpu" && !strings.Contains(values, "unsloth==") {
@@ -146,6 +146,53 @@ func TestTrainingWheelResolution(t *testing.T) {
 			for _, line := range strings.Split(string(raw), "\n") {
 				if strings.HasPrefix(line, "torch==") || strings.HasPrefix(line, "torchvision==") {
 					t.Log(line)
+				}
+			}
+		})
+	}
+}
+
+func TestRetainTrainingLibrary(t *testing.T) {
+	for _, system := range []string{"linux", "windows"} {
+		t.Run(system, func(t *testing.T) {
+			dir := t.TempDir()
+			site, cli := "lib/python3.13/site-packages", "../../../bin/unsloth"
+			if system == "windows" {
+				site, cli = "Lib/site-packages", "../../Scripts/unsloth.exe"
+			}
+			info := "unsloth-" + strings.TrimPrefix(core, "unsloth==") + ".dist-info/"
+			path := func(n string) string { return filepath.Join(dir, site, n) }
+			var manifest strings.Builder
+			files := []string{"unsloth/__init__.py", info + "METADATA", info + "RECORD", cli, info + "entry_points.txt", "extras/app/main.py", "extras/cli.py"}
+			for _, file := range append(files, "extras/other.py") {
+				if err := os.MkdirAll(filepath.Dir(path(file)), 0700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path(file), nil, 0600); err != nil {
+					t.Fatal(err)
+				}
+				if file != "extras/other.py" {
+					manifest.WriteString(file + ",,\n")
+				}
+			}
+			if err := os.WriteFile(path(info+"RECORD"), []byte(manifest.String()), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := retainTrainingLibrary(dir, system); err != nil {
+				t.Fatal(err)
+			}
+			got, err := os.ReadFile(path(info + "RECORD"))
+			if err != nil || strings.Count(string(got), "\n") != 3 {
+				t.Fatal(string(got), err)
+			}
+			for i, file := range append(files, "extras/other.py") {
+				_, err := os.Stat(path(file))
+				if i < 3 || i == len(files) {
+					if err != nil {
+						t.Fatal(file, err)
+					}
+				} else if !os.IsNotExist(err) {
+					t.Fatal(file, err)
 				}
 			}
 		})

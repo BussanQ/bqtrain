@@ -1,8 +1,8 @@
 # BQTrain
 
-BQTrain 提供 Wails 桌面应用和独立 Go 服务 `bqtraind`。两者使用同一套 Vue 3 界面和 Go 后端。Go 负责工作区、账号、任务调度、训练生命周期、模型管理、对话和 API。应用不启动、不连接 Unsloth Studio，也不要求安装其代码或服务。训练时可直接调用 [Unsloth](https://github.com/unslothai/unsloth) 核心库。
+BQTrain 提供 Wails 桌面应用和独立 Go 服务 `bqtraind`。两者使用同一套 Vue 3 界面和 Go 后端。Go 负责工作区、账号、任务调度、训练生命周期、模型管理、对话和 API。训练时可直接调用 [Unsloth](https://github.com/unslothai/unsloth) 核心库。
 
-界面支持简体中文和 English，可在登录页或设置中切换。「跟随系统」也只会选用这两种语言。输入数据、用户自定义文本和模型输出保留原文。逐项验收记录见[功能对照](docs/studio-parity.md)。
+界面支持简体中文和 English，可在登录页或设置中切换。「跟随系统」也只会选用这两种语言。输入数据、用户自定义文本和模型输出保留原文。逐项验收记录见[功能清单](docs/features.md)。
 
 ## 快速开始
 
@@ -49,7 +49,7 @@ Python 和模型权重不随应用打包。Apple Silicon 默认使用 MLX 微调
 ## 工作区与迁移
 
 - 启动前可设置 `BQTRAIN_HOME` 为独立绝对目录。新数据库为 `workspace/bqtrain.db`，模型产物在 `workspace/outputs` 和 `workspace/exports`。不要将数据目录指向其他产品的工作区。
-- 升级已有 BQTrain 工作区会沿用已有数据库、文件和凭据格式。受保护的旧目录若缺少原有 `local.key`，应用会停止打开该工作区。请恢复完整备份，或选用新目录。不会自动导入其他应用的账号或模型。
+- BQTrain 只打开所选目录内的 `workspace/bqtrain.db`。凭据使用当前工作区的加密密钥。首次启动不会搜索、迁移或接管其他应用的数据库、凭据与任务。
 - 解释器按界面保存的路径、`BQTRAIN_PYTHON`、本机安装器最后一次成功的环境依次选择。安装器需要 uv、网络和足够的磁盘空间。指定的路径、下载镜像、模型和工具命令均须可信。
 - 备份前请完全退出应用。数据目录包含私人对话、模型路径、凭据和密钥。已关联的外部项目、共享缓存和模型可能仍在原位置。
 
@@ -70,11 +70,11 @@ make package
 
 | 命令 | 验证内容 |
 | --- | --- |
-| `make check-independence` | 静态检查 Go 依赖、前端依赖、Python 工作进程导入与启动命令，无需模型或加速设备 |
+| `make check-independence` | 静态检查 Go 依赖、前端依赖、Python 工作进程的训练库导入范围，无需模型或加速设备 |
 | `node --test frontend/tests/locales.mjs` | 检查两个语言选项、英文词条覆盖、诊断参数和用户输入保留 |
 | `make check-shell` | 配置、启动、属主权限、网关和任务表单 |
 | `make check-training` | Go 调度竞态、停止与恢复、导出和前端训练参数 |
-| `make check-engine` | 在临时目录联网安装训练环境，确认核心库可用且找不到 Studio 模块 |
+| `make check-engine` | 在临时目录联网安装训练环境，确认训练库可用 |
 | `make check-mlx` | MLX 与 Transformers 推理、训练、适配器、权重合并、GGUF 和恢复 |
 | `make check-unsloth` | Clef 训练、恢复、评分、导出，EAGLE-3、DSpark 和 MTP 草稿训练，REAP 专家裁剪 |
 | `make check-compression` | 批量合并、量化并重新加载九种压缩格式，依赖见[合并后压缩](docs/training.md#合并后压缩) |

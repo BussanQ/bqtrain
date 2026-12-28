@@ -242,9 +242,6 @@ func (s *Service) copyToProject(projectID, folder, name string, src io.Reader) (
 	if p["archived"] == true {
 		return nil, errors.New("请先恢复该项目")
 	}
-	if e = s.ensureProjectDir(p); e != nil {
-		return nil, e
-	}
 	root, e := s.projectDir(p)
 	if e != nil {
 		return nil, e
@@ -270,7 +267,7 @@ func (s *Service) copyToProject(projectID, folder, name string, src io.Reader) (
 }
 
 func projectVisible(name string, showHidden bool) bool {
-	if !workspaceBaseName(name) || name == ".unsloth_sandbox" || strings.HasPrefix(name, ".bqtrain-") {
+	if !workspaceBaseName(name) || strings.HasPrefix(name, ".bqtrain-") {
 		return false
 	}
 	return showHidden || !strings.HasPrefix(name, ".")

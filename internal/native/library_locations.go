@@ -41,7 +41,7 @@ func (s *Service) libraryDefaultDir(key string, create bool) (*os.Root, error) {
 	if name == "" {
 		return nil, os.ErrPermission
 	}
-	return s.openDataFolder(join(s.dataDir, name), create)
+	return s.openDataFolder(join(workspaceDir, name), create)
 }
 
 func (s *Service) openDataFolder(name string, create bool) (*os.Root, error) {
@@ -73,7 +73,7 @@ func (s *Service) workspaceLocation(key string) string {
 	if path := customLibraryPath(settings, key); path != "" && librarySubdir[key] != "" {
 		return path
 	}
-	return join(s.root, s.dataDir, libraryDefault[key])
+	return join(s.root, workspaceDir, libraryDefault[key])
 }
 
 // A missing custom volume must not silently redirect writes to the default
@@ -208,11 +208,7 @@ func (s *Service) libraryMoveFiles(key string, root *os.Root) ([]string, error) 
 			if kind != "image" {
 				files = append(files, join(a.subdir, id+".json"))
 			}
-			if kind == "audio" {
-				if _, e = sub.Lstat(id + ".source.wav"); e == nil {
-					files = append(files, id+".source.wav")
-				}
-			}
+
 		}
 	}
 	return files, nil

@@ -18,7 +18,7 @@ import (
 
 type M = native.M
 
-var ErrOwner = errors.New("无法确认旧工作区归属，请恢复原有 local.key 或使用新的 BQTRAIN_HOME")
+var ErrOwner = errors.New("工作区属主会话不可用，请重新连接")
 
 type Workbench struct {
 	// Set only by the standalone command before opening its listener.
@@ -52,9 +52,6 @@ type Workbench struct {
 }
 
 func Open(ctx context.Context, root string, cfg hostenv.Config, assets fs.FS, log func(string)) (*Workbench, error) {
-	if hostenv.WorkspaceLocked(root) {
-		return nil, ErrOwner
-	}
 	lock, err := hostenv.LockWorkspace(root)
 	if err != nil {
 		return nil, err

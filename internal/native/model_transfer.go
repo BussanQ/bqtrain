@@ -42,18 +42,11 @@ func portableOption(key string, value any) bool {
 	switch key {
 	case "disable_vision",
 		"load_in_4bit",
-		"mlx_preserve_dtype",
-		"mlx_int8_prefill",
-		"mlx_ane_prefill",
-		"mlx_fast_verify",
 		"tensor_parallel":
 		_, ok := value.(bool)
 		return ok
 	case "gpu_ids", "tensor_split":
 		return len(list(value)) > 0 && len(list(value)) <= 64
-	case "mlx_ple_offload", "mlx_expert_offload":
-		n, ok := value.(float64)
-		return value == "off" || value == "auto" || ok && n >= 0 && n <= 1
 	case "engine_gpu_memory_utilization",
 		"splash_memory_gib",
 		"engine_parallel_requests",

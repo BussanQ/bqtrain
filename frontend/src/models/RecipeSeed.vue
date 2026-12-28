@@ -346,11 +346,7 @@ onMounted(() => {
             :disabled="!!busy"
             v-model="source.path"
             @input="reset()"
-            :placeholder="
-              nativeOwner()
-                ? '已授权的 JSONL、CSV、JSON、TSV、TXT、Parquet 或 Arrow'
-                : 'JSONL、CSV、JSON 或 Parquet'
-            "
+            placeholder="已授权的 JSONL、CSV、JSON、TSV、TXT、Parquet 或 Arrow"
           />
         </label>
       </div>
@@ -460,13 +456,7 @@ onMounted(() => {
             hidden
             type="file"
             :multiple="docType"
-            :accept="
-              docType
-                ? undefined
-                : nativeOwner()
-                  ? '.json,.csv,.jsonl,.parquet,.tsv,.txt,.arrow'
-                  : '.json,.csv,.jsonl,.parquet'
-            "
+            :accept="docType ? undefined : '.json,.csv,.jsonl,.parquet,.tsv,.txt,.arrow'"
             ref="chooser"
             @change="addFiles($event.target as HTMLInputElement)"
           />

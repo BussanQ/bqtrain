@@ -84,7 +84,7 @@ func TestEnginePreferenceRouting(t *testing.T) {
 func TestEnginePreferenceAccess(t *testing.T) {
 	s := testService(t)
 	req := httptest.NewRequest("PUT", "/", nil)
-	for _, bad := range []any{"studio", "", nil, "llama", true, []any{"splash"}} {
+	for _, bad := range []any{"unsupported", "", nil, "llama", true, []any{"splash"}} {
 		if _, err := s.defaultEngineSettings(req, M{"engine": bad}); err == nil {
 			t.Fatal(bad)
 		}

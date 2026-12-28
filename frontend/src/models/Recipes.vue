@@ -37,7 +37,7 @@ import {
   Upload,
   Workflow,
 } from 'lucide-vue-next'
-import { ApiError, api, confirmAction, nativeOwner, notify, route, saveText } from '../api'
+import { ApiError, api, confirmAction, notify, route, saveText } from '../api'
 import { errorText, when } from './catalog'
 import {
   clone,
@@ -513,10 +513,7 @@ async function validate(input: RecipePayload, starting = false) {
   if (msg) throw Error(msg)
   if (hasLiteralSecret(input)) throw Error('请移除明文密钥后继续。')
   const notice = networkNotice(input.recipe)
-  if (
-    notice &&
-    (nativeOwner() ? starting : !starting || input.recipe.mcp_providers.some((p) => p.provider_type === 'stdio'))
-  ) {
+  if (notice && starting) {
     if (
       !(await confirmAction(
         '配方包含以下连接。只在确认来源可信后继续。\n\n' + notice,

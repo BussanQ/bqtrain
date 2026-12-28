@@ -144,7 +144,7 @@ func (s *Service) invokeFiles(ctx context.Context, t toolSpec, args M, budget in
 		if !scopeExists(s.db, "threads/"+t.remote) {
 			return "", nil, noAccess
 		}
-		dir, e = s.openDataFolder(join(s.dataDir, "sandbox", t.remote), true)
+		dir, e = s.openDataFolder(join(workspaceDir, "sandbox", t.remote), true)
 	}
 	if e != nil {
 		return "", nil, errors.New("无法打开已授权目录")

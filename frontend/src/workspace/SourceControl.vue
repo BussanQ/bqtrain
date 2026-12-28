@@ -504,7 +504,7 @@ function move(b: any) {
             新建分支
           </button>
           <button
-            v-if="!nativeOwner() || !state.worktree"
+            v-if="!state.worktree"
             :disabled="!canChange"
             @click="change('worktrees', { branch }, '在新项目中打开工作树 ' + branch)"
           >

@@ -62,6 +62,9 @@ func fail(w http.ResponseWriter, status int, err error) { respond(w, status, M{"
 var pass = errors.New("unknown route")
 var sent = errors.New("stream handled")
 
+const workspaceDir = "workspace"
+const workspaceDB = "bqtrain.db"
+
 type Service struct {
 	power         powerControl
 	desktopClient desktopClientState
@@ -84,13 +87,13 @@ type Service struct {
 		sync.Mutex
 		slots chan struct{}
 	}
-	member                       *memberPolicy
-	accountsOnline               sync.Map
-	publishedTools               map[string]bool
-	embedding                    embeddingState
-	research                     researchState
-	requests                     requestMonitor
-	dataDir                      string
+	member         *memberPolicy
+	accountsOnline sync.Map
+	publishedTools map[string]bool
+	embedding      embeddingState
+	research       researchState
+	requests       requestMonitor
+
 	training                     trainingState
 	workspace                    workspaceState
 	media                        mediaState
@@ -124,7 +127,6 @@ type Service struct {
 	settingsMu, scanMu, engineMu sync.Mutex
 	historyMu                    sync.Mutex
 	latest                       hostenv.Release
-	llamaPreview                 hostenv.Release
 	cancelLlama                  context.CancelFunc
 	releaseCheck                 *releaseCheck
 	fetchLatest                  func(context.Context) (hostenv.Release, error)
@@ -177,24 +179,14 @@ func openService(
 	log func(string),
 	member *memberPolicy,
 ) (*Service, error) {
-	// Keep existing file identities, paths and credentials intact on upgrade.
-	dir, name := "workspace", "bqtrain.db"
-	if _, err := os.Lstat(filepath.Join(root, dir, name)); os.IsNotExist(err) {
-		if info, oldErr := os.Lstat(filepath.Join(root, "studio", "studio.db")); oldErr == nil {
-			if !info.Mode().IsRegular() {
-				return nil, errors.New("旧工作区数据库必须为普通文件")
-			}
-			dir, name = "studio", "studio.db"
-		} else if !os.IsNotExist(oldErr) {
-			return nil, oldErr
-		}
-	}
-	for _, path := range []string{filepath.Join(root, dir), filepath.Join(root, dir, name)} {
+	dir := filepath.Join(root, workspaceDir)
+	file := filepath.Join(dir, workspaceDB)
+	for _, path := range []string{dir, file} {
 		if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 			return nil, errors.New("工作区和数据库不能是符号链接")
 		}
 	}
-	db, e := openDB(filepath.Join(root, dir, name))
+	db, e := openDB(file)
 	if e != nil {
 		return nil, e
 	}
@@ -227,13 +219,7 @@ func openService(
 		compute:   &computePool{},
 		startup:   startupState{helper: make(chan struct{}, 1)},
 		transfers: make(chan struct{}, transferWorkers),
-		root:      root, dataDir: dir, fetchLatest: func(ctx context.Context) (hostenv.Release, error) {
-			dir, src := hostenv.LlamaDir(root, hostenv.Config{})
-			if src == "private" && hostenv.LlamaChannel(dir) == hostenv.LlamaOptimized {
-				return hostenv.LatestFor(ctx, hostenv.LlamaOptimized)
-			}
-			return hostenv.Latest(ctx)
-		},
+		root:      root, fetchLatest: hostenv.Latest,
 		cfg:        cfg,
 		ctx:        ctx,
 		cancel:     cancel,
@@ -259,7 +245,7 @@ func openService(
 	for i := range s.fileLocks {
 		s.fileLocks[i] = make(chan struct{}, 1)
 	}
-	for _, init := range []func() error{s.initDesktop, s.initBrowsing, s.initEmbedding, s.initResearch, s.initTraining, s.importLegacy, s.initWorkspace, s.initDatasets, s.initRecipes, s.initMedia, s.initHistoryImport} {
+	for _, init := range []func() error{s.initDesktop, s.initBrowsing, s.initEmbedding, s.initResearch, s.initTraining, s.initWorkspace, s.initDatasets, s.initRecipes, s.initMedia, s.initHistoryImport} {
 		if err := init(); err != nil {
 			s.Close()
 			return nil, err

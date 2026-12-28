@@ -66,11 +66,7 @@ func TestDedicatedWorkspacePath(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
-	old := filepath.Join(home, ".unsloth", "studio")
-	if e := os.MkdirAll(old, 0700); e != nil {
-		t.Fatal(e)
-	}
-	for _, p := range []string{"relative", home, filepath.Dir(home), old, filepath.Join(old, "nested", "new"), filepath.Join(home, "new\ninvalid")} {
+	for _, p := range []string{"relative", home, filepath.Dir(home), filepath.Join(home, "new\ninvalid")} {
 		t.Setenv("BQTRAIN_HOME", p)
 		if dir, err := Root(); err == nil {
 			t.Errorf("accepted %q as %q", p, dir)
@@ -85,18 +81,18 @@ func TestDedicatedWorkspacePath(t *testing.T) {
 		t.Fatal("path validation created a directory")
 	}
 	alias := filepath.Join(home, "alias")
-	if err := os.Symlink(old, alias); err != nil {
+	if err := os.Symlink(home, alias); err != nil {
 		t.Skip("cannot create test symlinks")
 	}
-	t.Setenv("BQTRAIN_HOME", filepath.Join(alias, "future", "workspace"))
+	t.Setenv("BQTRAIN_HOME", alias)
 	if _, err := Root(); err == nil {
-		t.Fatal("followed a parent symlink into a different app")
+		t.Fatal("followed a parent symlink into the home directory")
 	}
 	t.Setenv("BQTRAIN_HOME", "")
-	if err := os.Symlink(old, filepath.Join(home, ".bqtrain")); err != nil {
+	if err := os.Symlink(home, filepath.Join(home, ".bqtrain")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Root(); err == nil {
-		t.Fatal("default workspace must not point to another app")
+		t.Fatal("default workspace must not point to the home directory")
 	}
 }

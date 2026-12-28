@@ -53,10 +53,10 @@ test('graph persists user geometry and model-provider relationships without over
 
 test('older local aliases stay intact and saved connections are disclosed before use', () => {
   const p = templatePayload('dialog')
-  p.recipe.model_configs[0].provider = 'studio'
-  p.recipe.model_providers[0].name = 'studio'
+  p.recipe.model_configs[0].provider = 'sample'
+  p.recipe.model_providers[0].name = 'sample'
   const wire = serializeGraph(normalizePayload(p))
-  assert.ok(wire.ui.edges.some((e) => e.from === 'studio' && e.to === 'generator'))
+  assert.ok(wire.ui.edges.some((e) => e.from === 'sample' && e.to === 'generator'))
   assert.equal(networkNotice(wire.recipe), '')
   wire.recipe.model_providers[0] = {
     name: 'remote',
@@ -113,7 +113,7 @@ test('draft checks missing model, empty output, invalid row budget and literal c
     c.drop = true
   })
   assert.match(configProblem(q), /保留/)
-  assert.equal(hasLiteralSecret({ api_key_env: 'STUDIO_TOKEN' }), false)
+  assert.equal(hasLiteralSecret({ api_key_env: 'SAMPLE_TOKEN' }), false)
   assert.equal(hasLiteralSecret({ extra_headers: { Authorization: 'synthetic' } }), true)
   assert.equal(hasLiteralSecret([{ api_key: 'synthetic' }]), true)
   q.recipe.mcp_providers = [{ provider_type: 'stdio', command: 'example', args: ['arg'] }]

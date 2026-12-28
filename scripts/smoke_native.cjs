@@ -412,7 +412,7 @@ async function verify() {
       await require('./smoke_voice.cjs')(page)
       assert.deepEqual(errors, [])
       console.log(
-        'Legacy provider discovery, media dropdowns, image request, saved selections and Responses passed'
+        'Provider discovery, media dropdowns, image request, saved selections and Responses passed'
       )
       return
     }
@@ -891,7 +891,7 @@ async function verify() {
       assert.doesNotMatch(await failed.innerText(), /fixture-secret|无法连接/)
       await search.fill('offline')
       await failed.filter({ hasText: '无法连接 ModelScope' }).waitFor()
-      // Replay the stopped legacy gateway and an untrusted remote response.
+      // Replay the stopped gateway and an untrusted remote response.
       await page.route('**/api/hub/modelscope/api/models?*', async (route) => {
         const query = new URL(route.request().url()).searchParams.get('search')
         if (query === 'stopped') return route.fulfill({ status: 503, body: '运行环境不可用\n' })

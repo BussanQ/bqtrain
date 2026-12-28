@@ -43,7 +43,7 @@ var slotFile = regexp.MustCompile(`^([0-9a-f]{64}-[0-9]{1,2})-([0-9a-f]{64})\.kv
 var slotStaging = regexp.MustCompile(`^stage-[0-9a-f]{48}\.part$`)
 
 func (s *Service) slotDir(create bool) (*os.Root, error) {
-	return s.openDataFolder(filepath.Join(s.dataDir, "llama-slots"), create)
+	return s.openDataFolder(filepath.Join(workspaceDir, "llama-slots"), create)
 }
 
 // Use the engine build, weight stamps and all effective loading arguments.

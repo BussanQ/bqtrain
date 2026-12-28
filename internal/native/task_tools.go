@@ -44,8 +44,8 @@ func needsTaskTools(t M) bool {
 
 func (s *Service) taskFingerprint(db reader, t M, instructions *string) (string, error) {
 	if t["nativeTools"] != true || t["access"] != "sandboxed" || t["sandboxLevel"] != "high" ||
-		t["legacyContext"] == true {
-		return "", errors.New("本机工具任务仅允许严格沙盒，不支持旧版上下文")
+		t["unmanagedProject"] == true {
+		return "", errors.New("本机工具任务需要严格沙盒和已确认归属的工作区")
 	}
 	if str(t, "model") == "" {
 		return "", errors.New("后台工具需要指定模型")
@@ -130,14 +130,13 @@ func (s *Service) applyGrant(db reader, t, changes M) error {
 	_, changingSkills := changes["skills"]
 	if t["nativeTools"] == true && !ok &&
 		(changingSkills || changes["tools"] != nil || changes["mcpServerIds"] != nil || changes["knowledgeId"] != nil) {
-		// Older editors omitted the mode and consent fields on a full save.
+		// Changing resources without explicit consent revokes access.
 		changes["toolGrant"] = ""
 	}
 	draft := maps.Clone(t)
 	maps.Copy(draft, changes)
 	if draft["nativeTools"] == true {
-		// A prior editor could mix foreign IDs into a native task. Refuse
-		// to grant such a selection, but never block revocation on it.
+		// Reject foreign resource IDs on grant, while still allowing revocation.
 		if id := str(draft, "knowledgeId"); id != "" && !strings.HasPrefix(id, "bqk-") {
 			if flag == true {
 				return noAccess

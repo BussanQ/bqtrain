@@ -182,7 +182,7 @@ func (s *Service) libraryAttachment(v M) (io.ReadSeeker, error) {
 			continue
 		}
 		if digest := str(obj(a["original"]), "sha256"); originalDigest.MatchString(digest) {
-			if root, e := s.openDataFolder(join(s.dataDir, "chat-originals"), false); e == nil {
+			if root, e := s.openDataFolder(join(workspaceDir, "chat-originals"), false); e == nil {
 				f, e := openWorkspaceFile(root, digest)
 				root.Close()
 				if e == nil {
@@ -258,7 +258,7 @@ func (s *Service) librarySandbox(session string) (*os.Root, error) {
 	if !workspaceBaseName(session) || !scopeExists(s.db, "threads/"+session) {
 		return nil, os.ErrNotExist
 	}
-	return s.openDataFolder(join(s.dataDir, "sandbox", session), false)
+	return s.openDataFolder(join(workspaceDir, "sandbox", session), false)
 }
 
 func modelFile(name string) bool {
@@ -396,7 +396,7 @@ func (s *Service) libraryDiskFiles(ctx context.Context, kind, want string) ([]M,
 				}
 			}
 		}
-		if dir, e := s.openDataFolder(join(s.dataDir, "sandbox"), false); e == nil {
+		if dir, e := s.openDataFolder(join(workspaceDir, "sandbox"), false); e == nil {
 			defer dir.Close()
 			entries, _ := fs.ReadDir(dir.FS(), ".")
 			for _, d := range entries {

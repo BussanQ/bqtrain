@@ -128,15 +128,6 @@ func (s *Service) recipeLibrary(method, p string, m M) (any, error) {
 			_, err = tx.Exec("INSERT OR IGNORE INTO data_recipe_tombstones(id,deleted_at) VALUES(?,?)", id, now())
 		}
 		result = M{"deleted": true}
-	case len(fields) == 4 && fields[2] == "executions" && method == "PUT":
-		if m["bqNative"] == true {
-			return nil, errors.New("本机任务由生成服务保存")
-		}
-		if id != str(m, "recipeId") || fields[3] != str(m, "id") {
-			return nil, errors.New("运行记录标识不一致")
-		}
-		_, err = writeExecution(tx, m, false)
-		result = M{"saved": true}
 	default:
 		return nil, errRecipeMissing
 	}
@@ -275,9 +266,6 @@ func writeExecution(tx *sql.Tx, m M, importing bool) (bool, error) {
 			return false, errRecipeMissing
 		}
 		old := obj(prev[0]["record"])
-		if old["bqNative"] == true && m["bqNative"] != true {
-			return false, nil
-		}
 		before, after := num(old, "lastEventId"), num(m, "lastEventId")
 		if before > after || recipeTerminal(str(old, "status")) && !recipeTerminal(str(m, "status")) || before == after && old["analysis"] != nil && m["analysis"] == nil {
 			return false, nil

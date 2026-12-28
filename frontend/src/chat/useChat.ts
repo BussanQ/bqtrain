@@ -1310,11 +1310,7 @@ export function useChat() {
     const asResearch = !temporary.value && research.value && !retry
     const previousKey = draftKey()
     const copy = JSON.parse(JSON.stringify(settings.value)) as ChatSettings
-    const config = grant
-      ? localProjectTurn(copy)
-      : nativeOwner()
-        ? restrictProjectMCP(copy, project.value?.mcpServerIds)
-        : copy
+    const config = grant ? localProjectTurn(copy) : restrictProjectMCP(copy, project.value?.mcpServerIds)
     if (access) {
       turnAccess.next.value = ''
       config.backgroundTools = false
@@ -1634,7 +1630,7 @@ export function useChat() {
         content: input ? [{ type: 'text', text: input }] : [],
         attachments: files,
       })
-    const config = nativeOwner() ? restrictProjectMCP(settings.value, project.value?.mcpServerIds) : settings.value
+    const config = restrictProjectMCP(settings.value, project.value?.mcpServerIds)
     const request = completionRequest(thread, messages, model, config, newID(), project.value?.instructions || '')
     const result = await api<{
       tokens: number

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { AlertCircle, ArrowDownToLine, ArrowUpRight, Cpu, Info, MemoryStick, RefreshCw } from 'lucide-vue-next'
+import { AlertCircle, ArrowDownToLine, ArrowUpRight, Info, MemoryStick, RefreshCw } from 'lucide-vue-next'
 import { api, confirmAction, engine, external, notify, navigate, pick, refreshState, route } from '../api'
 import { errorText, size } from './catalog'
 import { label, diagnostic } from '../words'
@@ -89,7 +89,6 @@ interface Llama {
 }
 interface Backend {
   channel?: string
-  catalog?: string
   version?: string
   custom?: boolean
   backend?: string
@@ -141,16 +140,6 @@ const llamaError = ref('')
 const changeLog = ref<{ changes: { summary: string }[]; release_url?: string; error?: string }>()
 const options = computed(() => backend.value?.options.filter((v) => v.applies_to_host) || [])
 const selected = computed(() => options.value.find((v) => v.backend === choice.value))
-const differentSource = computed(() => backend.value?.catalog !== backend.value?.channel)
-async function switchCatalog() {
-  const source = backend.value?.channel === 'unslothai' ? 'ggml-org' : 'unslothai'
-  llamaError.value = ''
-  try {
-    await readBackend(differentSource.value ? '?local_only=true' : '?catalog=' + source + '&force_refresh=true')
-  } catch (e) {
-    llamaError.value = errorText(e)
-  }
-}
 async function manageRelease(rollback: boolean) {
   const previous = llama.value?.previous
   const job = llama.value?.job
@@ -236,15 +225,9 @@ async function readBackend(suffix = '') {
   try {
     const value = await api<Backend>('/api/llama/backend' + suffix)
     const previous = backend.value?.backend_request
-    const switched = value.catalog !== backend.value?.catalog
     backend.value = value
-    if (switched && value.catalog !== value.channel) {
-      choice.value = value.options[0]?.backend || ''
-      return
-    }
     if (
       !previous ||
-      switched ||
       choice.value === previous ||
       !value.options.some((o) => o.backend === choice.value && o.available)
     )
@@ -259,7 +242,7 @@ async function check(force = true) {
   llamaError.value = ''
   checkingRelease.value = true
   try {
-    const suffix = force ? '?force_refresh=true' : localOwner() ? '?local_only=true' : ''
+    const suffix = force ? '?force_refresh=true' : '?local_only=true'
     const report = await api<Llama>('/api/llama/update-status' + suffix)
     if (stopped) return
     await readBackend('?local_only=true')
@@ -320,7 +303,6 @@ async function applyLlama(switching = false) {
         switching
           ? {
               backend: choice.value,
-              catalog: backend.value?.catalog,
               version: backend.value?.version,
               confirmed: true,
             }
@@ -385,17 +367,11 @@ onBeforeUnmount(() => {
         @changed="$emit('changed')"
       >
         <article
-          v-if="!localOwner() || expanded || llamaError || llama?.job.state === 'running' || llama?.job.error"
+          v-if="expanded || llamaError || llama?.job.state === 'running' || llama?.job.error"
           class="panel stack"
         >
           <div class="wrap-row">
-            <span v-if="!localOwner()" class="mark"><Cpu :size="18" /></span>
-            <div class="push">
-              <h2>{{ localOwner() ? '目录与后端' : 'llama.cpp' }}</h2>
-              <p v-if="!localOwner()" class="hint">
-                GGUF 推理 · {{ backend?.backend || '默认后端' }} {{ llama?.installed_tag }}
-              </p>
-            </div>
+            <div class="push"><h2>目录与后端</h2></div>
             <button class="secondary" :disabled="changing || checkingRelease" @click="check()">
               <RefreshCw :size="14" :class="{ spin: llamaBusy || checkingRelease }" />
               检查后端与更新
@@ -462,10 +438,7 @@ onBeforeUnmount(() => {
               <button class="link" @click="releaseNotes">查看变更</button>
               <button
                 class="primary"
-                v-if="
-                  (llama.installed_tag || !localOwner()) &&
-                  (llama.update_available || llama.backend_migration_available)
-                "
+                v-if="llama.installed_tag && (llama.update_available || llama.backend_migration_available)"
                 :disabled="changing || checkingRelease"
                 @click="applyLlama()"
               >
@@ -523,11 +496,7 @@ onBeforeUnmount(() => {
             <p class="hint" v-if="llama.job.reload_required">需重新加载模型。</p>
           </template>
           <div class="wrap-row" v-if="backend?.channel && !backend.custom && !backend.env_backend">
-            <span class="hint">发布来源 {{ backend.catalog }}/llama.cpp {{ backend.version }}</span>
-            <button class="link" :disabled="checkingBackend || changing || checkingRelease" @click="switchCatalog">
-              {{ differentSource ? '返回当前来源' : '查看其他来源' }} ·
-              {{ differentSource ? backend.channel : backend.channel === 'unslothai' ? 'ggml-org' : 'unslothai' }}
-            </button>
+            <span class="hint">发布来源 {{ backend.channel }}/llama.cpp {{ backend.version }}</span>
           </div>
           <p class="hint" v-if="backend?.version && !backend.custom">
             以下构建适用于当前系统和架构。请按本机驱动与显卡型号选择。下载后会先验证，再切换。
@@ -558,7 +527,7 @@ onBeforeUnmount(() => {
                 changing ||
                 checkingRelease ||
                 !selected?.available ||
-                (choice === backend.backend_request && backend.selection_applied && !differentSource)
+                (choice === backend.backend_request && backend.selection_applied)
               "
               @click="applyLlama(true)"
             >

@@ -6,8 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -114,7 +112,6 @@ func recipeDataPath(processor, name string) string {
 
 // Treat a client-supplied artifact path only as a consistency check. A native
 // job always resolves under the fixed dataset root and must own its metadata.
-// Legacy outputs additionally require a saved execution with the exact path.
 func (s *Service) recipeArtifact(id, path, processor string) (string, M, error) {
 	if !workspaceBaseName(id) || processor != "" && !workspaceBaseName(processor) {
 		return "", nil, badSeed
@@ -124,29 +121,7 @@ func (s *Service) recipeArtifact(id, path, processor string) (string, M, error) 
 		path = native
 	}
 	if path != native {
-		if strings.HasPrefix(filepath.Base(path), "recipe_bq_") || processor != "" {
-			return "", nil, badSeed
-		}
-		rs, e := rows(
-			s.db,
-			"SELECT record_json FROM data_recipe_executions WHERE id=? OR (json_valid(record_json) AND json_extract(record_json,'$.jobId')=?)",
-			id,
-			id,
-		)
-		if e != nil {
-			return "", nil, e
-		}
-		matched := false
-		for _, rec := range rs {
-			m := obj(rec["record"])
-			if (str(m, "artifactPath") == path || str(m, "artifact_path") == path) && m["status"] == "completed" {
-				matched = true
-				break
-			}
-		}
-		if !matched {
-			return "", nil, badSeed
-		}
+		return "", nil, badSeed
 	}
 	dir, e := s.recipeDirectory(path)
 	if e != nil {
@@ -159,10 +134,7 @@ func (s *Service) recipeArtifact(id, path, processor string) (string, M, error) 
 		e = json.NewDecoder(io.LimitReader(f, 2<<20)).Decode(&meta)
 		f.Close()
 	}
-	if e != nil && !(path != native && errors.Is(e, os.ErrNotExist)) {
-		return "", nil, badSeed
-	}
-	if path == native && str(meta, "job_id") != id {
+	if e != nil || str(meta, "job_id") != id {
 		return "", nil, badSeed
 	}
 	if processor != "" && !slices.Contains(list(meta["processors"]), any(processor)) {
@@ -215,15 +187,6 @@ func (s *Service) recipeData(r *http.Request, id string, j *recipeJob) (M, error
 		return nil, e
 	}
 	defer dir.Close()
-	// Older recipe exports may have just the Parquet shards. Read the
-	// authoritative row count from their footers, not imported JSON.
-	if filepath.Base(path) != "recipe_bq_"+id {
-		rows := newDatasetRows(limit, false)
-		if e := recipeParquetRows(r.Context(), dir, rows, offset, rows.keep); e != nil {
-			return nil, e
-		}
-		return M{"dataset": rows.rows, "total": rows.total, "limit": limit, "offset": offset}, nil
-	}
 	data, e := recipePage(r.Context(), dir, processor, offset, limit)
 	if e != nil {
 		return nil, e

@@ -83,13 +83,6 @@ type Asset struct {
 	URL          string `json:"browser_download_url"`
 }
 
-func Latest(ctx context.Context) (Release, error) {
-	if runtime.GOOS == "darwin" && runtime.GOARCH == "amd64" {
-		return LatestFor(ctx, LlamaOptimized)
-	}
-	return LatestFor(ctx, LlamaOfficial)
-}
-
 func InstallLlama(ctx context.Context, root string, cfg Config, log func(string)) error {
 	if !CanInstallLlama(root) {
 		return errors.New("独立 llama.cpp 目录已存在或本平台不受支持")

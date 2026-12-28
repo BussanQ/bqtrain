@@ -165,12 +165,8 @@ export interface LocalDataset {
   partial_resumable?: boolean
   processed_cache?: boolean
 }
-export function datasetExtensions(native: boolean) {
-  const standard = ['.csv', '.json', '.jsonl', '.parquet']
-  return native ? [...standard, '.tsv', '.txt', '.arrow'] : standard
-}
-export const datasetTypeLabel = (native: boolean) =>
-  native ? 'JSON、JSONL、CSV、TSV、TXT、Parquet 和 Arrow' : 'JSON、JSONL、CSV 和 Parquet'
+export const datasetExtensions = ['.csv', '.json', '.jsonl', '.parquet', '.tsv', '.txt', '.arrow']
+export const datasetTypeLabel = 'JSON、JSONL、CSV、TSV、TXT、Parquet 和 Arrow'
 export interface DatasetInfo {
   name: string
   id: string

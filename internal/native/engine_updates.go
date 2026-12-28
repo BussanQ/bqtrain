@@ -138,7 +138,7 @@ func (s *Service) installReported(ctx context.Context, name, tag string, detail 
 	s.engineMu.Lock()
 	release := s.latest
 	s.engineMu.Unlock()
-	if release.Tag != tag || release.Channel() != detail["source"] {
+	if release.Tag != tag || hostenv.LlamaOfficial != detail["source"] {
 		return staleRelease
 	}
 	if id := str(detail, "backend"); id != "" {

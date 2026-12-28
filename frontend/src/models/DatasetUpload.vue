@@ -2,7 +2,7 @@
 import { label as translateUI } from '../words'
 import { ref, computed } from 'vue'
 import { Check, CircleAlert, FileText, LoaderCircle, UploadCloud, X } from 'lucide-vue-next'
-import { nativeOwner, upload } from '../api'
+import { upload } from '../api'
 import { datasetExtensions, datasetTypeLabel, errorText, size } from './catalog'
 import CatalogDialog from './CatalogDialog.vue'
 import { datasetBody } from './datasetUpload'
@@ -11,7 +11,7 @@ type Entry = { file: File; status: 'ready' | 'sending' | 'done' | 'failed'; reas
 const props = defineProps<{ initial?: File[] }>()
 const emit = defineEmits<{ close: []; done: [path?: string] }>()
 const input = ref<HTMLInputElement>()
-const extensions = computed(() => datasetExtensions(nativeOwner()))
+const extensions = computed(() => datasetExtensions)
 const files = ref<Entry[]>([])
 const invalid = ref<string[]>([])
 const hovering = ref(false)
@@ -94,7 +94,7 @@ add(props.initial || [])
       >
         <UploadCloud :size="25" class="ok" />
         <b>选择文件或拖放到这里</b>
-        <span class="hint">支持 {{ datasetTypeLabel(nativeOwner()) }}，可多选</span>
+        <span class="hint">支持 {{ datasetTypeLabel }}，可多选</span>
       </button>
       <div v-if="invalid.length" class="error-box">跳过空文件或不支持的格式。{{ invalid.join('、') }}</div>
       <div v-if="hasJSON || hasCSV" class="wrap-row">

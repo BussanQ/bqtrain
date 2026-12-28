@@ -75,7 +75,7 @@ export function mergeStats(state: ChatMetrics, chunk: StatsChunk, engine?: strin
   }
   const completion = count(usage?.completion_tokens)
   const predicted = count(t?.predicted_n)
-  // Legacy external tool summaries may contain just the last pass's timings.
+  // Multi-pass tool summaries may contain just the last pass's timings.
   if (completion && (predicted || chunk.id === 'chatcmpl-external-tools') && completion !== predicted) {
     state.tokens = completion
     state.decodeMs = state.decodeTps = state.estimated = undefined
@@ -92,7 +92,7 @@ export function mergeStats(state: ChatMetrics, chunk: StatsChunk, engine?: strin
   const rate = positive(t.predicted_per_second) ?? (per && positive(1000 / per))
   if (rate) {
     state.decodeTps = rate
-    state.estimated = t.source === 'studio' || t.estimated === true || undefined
+    state.estimated = t.estimated === true || undefined
   } else if (
     !state.decodeTps &&
     predicted &&
@@ -105,27 +105,6 @@ export function mergeStats(state: ChatMetrics, chunk: StatsChunk, engine?: strin
     state.decodeTps = positive((1000 * steps) / t.predicted_ms!)
     state.estimated = !!state.decodeTps || undefined
   }
-}
-
-// Existing legacy threads may have no bq object. Only use reported counts:
-// timing.tokenCount can be a character estimate and firstTokenTime can be
-// prefill time. Neither is sufficient evidence for a new measurement.
-export interface LegacyMetrics {
-  serverTimings?: StatsChunk['timings']
-  timing?: { totalStreamTime?: number }
-  contextUsage?: { completionTokens?: number; promptTokens?: number }
-}
-
-export function legacyMetrics(meta: LegacyMetrics): ChatMetrics {
-  const state: ChatMetrics = { elapsed: positive(meta.timing?.totalStreamTime) }
-  mergeStats(state, {
-    timings: meta.serverTimings,
-    usage: {
-      completion_tokens: meta.contextUsage?.completionTokens,
-      prompt_tokens: meta.contextUsage?.promptTokens,
-    },
-  })
-  return state
 }
 
 export function metricsText(stats?: ChatMetrics, details = false, tr = (s: string) => s) {

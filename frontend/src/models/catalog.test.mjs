@@ -112,9 +112,8 @@ test('selected GGUF favors installed variants and skips cleanup-only placeholder
   assert.equal(selectedVariant({ variants: [] }), '')
 })
 
-test('native dataset uploads include text, tabular and Arrow formats while remote accepts the legacy set', () => {
-  assert.deepEqual(datasetExtensions(false), ['.csv', '.json', '.jsonl', '.parquet'])
-  assert.deepEqual(datasetExtensions(true), [...datasetExtensions(false), '.tsv', '.txt', '.arrow'])
+test('dataset uploads include text, tabular and Arrow formats', () => {
+  assert.deepEqual(datasetExtensions, ['.csv', '.json', '.jsonl', '.parquet', '.tsv', '.txt', '.arrow'])
 })
 
 test('dataset forwarding preserves the exact cached source, split and suggested mapping', () => {
@@ -141,7 +140,6 @@ test('launch settings round trip across preference, load and memory quote format
     gpu_ids: [0, 2],
     tensor_split: [3, 2],
     llama_extra_args: ['--top-k', '20'],
-    mlx_ple_offload: 0.5,
   })
   prefs.max_seq_length = 8192
   const body = launchBody(prefs)
@@ -164,7 +162,6 @@ test('invalid GPU placement and batch settings fail before being submitted', () 
     { gpu_ids: '0,1', tensor_split: '0,0' },
     { gpu_ids: '2,3', tensor_split: '1' },
     { n_batch: 32, n_ubatch: 64 },
-    { mlx_expert_offload: '1.5' },
   ]) {
     assert.throws(() => launchBody({ ...readLaunch(), ...patch }))
   }

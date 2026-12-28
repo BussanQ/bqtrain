@@ -54,7 +54,7 @@ func (s *Service) mediaRoot(kind string, write bool) (*os.Root, error) {
 		return nil, errMediaMissing
 	}
 	if kind == "transcript" {
-		return s.openDataFolder(filepath.Join(s.dataDir, a.location), write)
+		return s.openDataFolder(filepath.Join(workspaceDir, a.location), write)
 	}
 	dir, err := s.libraryDir(a.location, write)
 	if err != nil || a.subdir == "" {
@@ -153,8 +153,7 @@ func writeMediaJSON(root *os.Root, name string, m M) error {
 }
 
 // Keep the recipe in a standard PNG text chunk so that moving or downloading
-// the image preserves its generation parameters. Older files use Latin-1
-// tEXt with ASCII-escaped JSON. We write uncompressed UTF-8 iTXt.
+// the image preserves its generation parameters in a UTF-8 iTXt chunk.
 func pngMediaSource(src io.Reader, meta M) (io.Reader, error) {
 	var header [33]byte
 	if _, err := io.ReadFull(src, header[:]); err != nil || string(header[:8]) != "\x89PNG\r\n\x1a\n" ||
@@ -189,7 +188,7 @@ func readPNGMedia(src io.Reader) (M, error) {
 		if n > 1<<20 || kind == "IDAT" || kind == "IEND" {
 			return nil, errMediaMissing
 		}
-		if kind != "iTXt" && kind != "tEXt" {
+		if kind != "iTXt" {
 			if _, err := io.CopyN(io.Discard, r, int64(n)+4); err != nil {
 				return nil, errMediaMissing
 			}
@@ -199,13 +198,7 @@ func readPNGMedia(src io.Reader) (M, error) {
 		if _, err := io.ReadFull(r, buf); err != nil {
 			return nil, errMediaMissing
 		}
-		prefix := "bqtrain\x00"
-		if bytes.HasPrefix(buf[:n], []byte("unsloth\x00")) {
-			prefix = "unsloth\x00"
-		}
-		if kind == "iTXt" {
-			prefix += "\x00\x00\x00\x00"
-		}
+		const prefix = "bqtrain\x00\x00\x00\x00\x00"
 		if !bytes.HasPrefix(buf[:n], []byte(prefix)) {
 			continue
 		}
@@ -433,17 +426,6 @@ func (s *Service) deleteMediaLocked(kind, id string) error {
 	if err != nil {
 		return err
 	}
-	// Older converted uploads kept a private source alongside the rendered
-	// clip. Never follow source_clip_id, which can refer to another asset.
-	var source string
-	if kind == "audio" {
-		name := id + ".source.wav"
-		if st, e := dir.Lstat(name); e == nil && st.Mode().IsRegular() {
-			source = name
-		} else if e != nil && !errors.Is(e, fs.ErrNotExist) {
-			return e
-		}
-	}
 	if _, ok := flags[id]; ok {
 		delete(flags, id)
 		if err = writeMediaFlags(dir, flags); err != nil {
@@ -452,9 +434,6 @@ func (s *Service) deleteMediaLocked(kind, id string) error {
 	}
 	if err = dir.Remove(id + mediaAreas[kind].ext); err != nil {
 		return err
-	}
-	if source != "" {
-		return errors.Join(dir.Remove(source), dir.Remove(id+".json"))
 	}
 	if kind != "image" && kind != "transcript" {
 		return dir.Remove(id + ".json")

@@ -215,8 +215,8 @@ export function useModels() {
     const job = loading.value
     const page = route.key
     const base = engine.value?.base
-    const native = nativeInference()
-    const sameSession = () => route.key === page && engine.value?.base === base && (!native || localOwner())
+    if (!nativeInference()) return false
+    const sameSession = () => route.key === page && engine.value?.base === base && localOwner()
     const samePage = () => sameSession() && !job.stopping && loading.value?.id === id
     let timer: ReturnType<typeof setTimeout> | undefined
     async function progress() {
@@ -258,7 +258,7 @@ export function useModels() {
       ).finally(() => clearTimeout(timer))
     }
     try {
-      if (native) {
+      {
         job.waiting = true
         job.phase = '检查引擎偏好'
         loadRequest = new AbortController()

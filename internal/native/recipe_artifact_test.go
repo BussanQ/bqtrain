@@ -10,7 +10,7 @@ import (
 	"testing"
 )
 
-func TestRecipeIndexedAndLegacyPages(t *testing.T) {
+func TestRecipeIndexedPages(t *testing.T) {
 	s := datasetService(t)
 	var input strings.Builder
 	input.WriteString("id\n")
@@ -57,31 +57,8 @@ func TestRecipeIndexedAndLegacyPages(t *testing.T) {
 	}
 	testPage(endpoint, 512, 17)
 
-	// Simulate a pre-Go output: only Parquet shards survive. It must be
-	// explicitly associated with a completed execution before it is readable.
-	legacy := join(s.recipeDatasetsDir(), "recipe_legacy")
-	if err := os.Mkdir(legacy, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(join(path, "parquet-files"), join(legacy, "parquet-files")); err != nil {
-		t.Fatal(err)
-	}
-	const old = "jobs/old-job"
-	query := "artifact_path=" + url.QueryEscape(legacy) + "&"
-	endpoint = old + "/dataset?" + query
-	recipeRequest(t, s, "GET", endpoint, nil, 400)
-	recipeRequest(t, s, "POST", "recipes/import", M{
-		"recipes":    []M{{"id": "old", "name": "旧配方", "payload": M{}, "createdAt": 1, "updatedAt": 2}},
-		"executions": []M{{"id": "old-run", "recipeId": "old", "jobId": "old-job", "status": "completed", "createdAt": 1, "artifactPath": legacy}},
-	}, 200)
-	testPage(endpoint, 197, 17)
-	testPage(endpoint, 402, 17)
-	testPage(endpoint, 580, 1)
-	testPage(endpoint, 600, 0)
-	recipeRequest(t, s, "GET", endpoint+"processor=view", nil, 400)
-	recipeRequest(t, s, "GET", "jobs/another/dataset?"+query, nil, 400)
-	recipeRequest(t, s, "GET", old+"/dataset?artifact_path="+url.QueryEscape(path), nil, 400)
-	link := recipeRequest(t, s, "GET", old+"/download-url?"+query, nil, 200)
+	recipeRequest(t, s, "GET", "jobs/another/dataset?artifact_path="+url.QueryEscape(path), nil, 400)
+	link := recipeRequest(t, s, "GET", j+"/download-url", nil, 200)
 	response := workspaceCall(t, s, httptest.NewRequest("GET", "/api/data-recipe"+str(link, "path"), nil), 200)
 	rows := strings.Split(strings.TrimSpace(response.Body.String()), "\n")
 	if len(rows) != 581 {
@@ -109,8 +86,8 @@ func TestRecipeSeedRequestBoundary(t *testing.T) {
 		t.Fatal("credentialed request to an alternate origin")
 	}
 	for _, m := range []M{
-		{"filename": "demo.csv", "content_base64": "aWQKMQo=", "file_ids": []string{}},
-		{"filename": "demo.csv", "content_base64": "aWQKMQo=", "unstructured_chunk_size": 0},
+		{"file_ids": []string{}},
+		{"unstructured_chunk_size": 0},
 		{"block_id": strings.Repeat("b", 32), "file_ids": []string{"file"}, "file_names": []string{}},
 	} {
 		recipeRequest(t, s, "POST", "seed/inspect-upload", m, 400)

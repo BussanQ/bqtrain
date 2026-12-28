@@ -143,7 +143,6 @@ func trainingPackages(flavor, system string) ([]string, []string, string) {
 			check += "; assert torch.xpu.is_available(), 'Intel XPU unavailable'"
 		}
 	}
-	check += "; import importlib.util; assert importlib.util.find_spec('studio') is None"
 	return packages, only, check
 }
 func InstalledTrainingFlavor(python string) string {
