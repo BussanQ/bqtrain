@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, ref, watch } from 'vue'
 import { BookOpen, Braces, Download, FolderOpen, Pencil, Plus, RefreshCw, Trash2, Upload } from 'lucide-vue-next'
 import { api, confirmAction, download, engine, notify } from '../api'
@@ -12,6 +13,9 @@ interface Skill {
   markdown?: string
   source: string
   valid: boolean
+  overridden?: boolean
+  user_invocable?: boolean
+  agent_invocable?: boolean
   enabled: boolean
   shadowed: boolean
   linked: boolean
@@ -29,8 +33,16 @@ type Preview = {
   exists: boolean
   error?: string
 }
-const origins: Record<string, string> = { agents: '个人', claude: 'Claude', bundled: '内置', project: '项目' }
+const origins: Record<string, string> = {
+  workspace: '工作区',
+  agents: 'Agents',
+  claude: 'Claude',
+  bundled: '内置',
+  project: '项目',
+}
 const root = '/api/skills'
+const sources = ref<Record<string, boolean>>({})
+const folders = ['agents', 'claude']
 const list = ref<Skill[]>([]),
   search = ref(''),
   kind = ref(''),
@@ -48,7 +60,12 @@ const shown = computed(() =>
 const query = computed(() => (project.value ? '?project_id=' + esc(project.value) : ''))
 const { busy, perform } = useAction()
 const { error, reload, loading } = useLoad(async () => {
-  const [s, p] = await Promise.all([api(root + query.value), api('/api/chat/projects')])
+  const [s, p, locations] = await Promise.all([
+    api(root + query.value),
+    api('/api/chat/projects'),
+    api(root + '/config/locations'),
+  ])
+  sources.value = locations
   list.value = s
   projects.value = p.projects
 })
@@ -60,7 +77,7 @@ const selected = ref<Skill>(),
   instructions = ref(''),
   raw = ref('')
 const path = (s: Skill) => root + '/' + esc(s.name)
-const editable = (s: Skill) => s.source === 'agents' && !s.linked && !s.shadowed
+const editable = (s: Skill) => s.source === 'workspace' && !s.linked && !s.shadowed
 function display(s: Skill, editor = false) {
   perform(async () => {
     if (!s.valid || (!editor && s.shadowed)) {
@@ -82,7 +99,7 @@ function create() {
 }
 function source(s: Skill) {
   perform(async () => {
-    const r = await api(path(s) + '/source')
+    const r = await api(path(s) + '/source?workspace=true')
     selected.value = s
     raw.value = r.content
     mode.value = 'source'
@@ -99,9 +116,23 @@ function save() {
     await reload()
   })
 }
-function setEnabled(s: Skill) {
+function setEnabled(s: Skill, reset = false) {
   perform(async () => {
-    await api(path(s) + '/enabled' + query.value, { enabled: !s.enabled }, 'PUT')
+    await api(path(s) + '/enabled' + query.value, { enabled: reset ? null : !s.enabled }, 'PUT')
+    await reload()
+  })
+}
+function toggleSource(name: string) {
+  perform(async () => {
+    const value = !sources.value[name]
+    if (
+      value &&
+      !(await confirmAction(
+        '仅在本机读取 ~/.' + name + '/skills 下的 SKILL.md 并加入技能目录？引用时会要求确认，附带的脚本不会运行。'
+      ))
+    )
+      return
+    sources.value = await api(root + '/config/locations', { ...sources.value, [name]: value }, 'PUT')
     await reload()
   })
 }
@@ -113,13 +144,13 @@ function setAll(enabled: boolean | null) {
       ))
     )
       return
-    await api(root, { enabled }, 'PUT')
+    await api(root + query.value, { enabled }, 'PUT')
     await reload()
   })
 }
 function remove(s: Skill) {
   perform(async () => {
-    if (!(await confirmAction('删除 ' + s.name + ' 的整个技能目录及其中的文件？此操作无法恢复。'))) return
+    if (!(await confirmAction('删除 ' + s.name + ' 的 SKILL.md 文件？此操作无法恢复。'))) return
     await api(path(s) + (s.valid ? '' : '?broken=true'), undefined, 'DELETE')
     mode.value = ''
     notify('技能已删除')
@@ -159,7 +190,7 @@ function inspect(dry: boolean) {
         '安装选中的 ' +
           names.value.length +
           ' 个技能？' +
-          (replace.value ? '已选的同名技能目录将被替换。' : '') +
+          (replace.value ? '只替换工作区中的同名 SKILL.md。' : '') +
           '只安装来源可信的技能。'
       ))
     )
@@ -217,7 +248,7 @@ function inspect(dry: boolean) {
       <input type="search" v-model.trim="search" placeholder="搜索名称或描述" />
       <select v-model="kind" aria-label="筛选来源">
         <option value="">全部来源</option>
-        <option v-for="(n, k) in origins" :value="k">{{ n }}</option>
+        <option v-for="(n, k) in origins" :value="k">{{ translateUI(n) }}</option>
       </select>
       <select v-model="status" aria-label="筛选状态">
         <option value="">全部状态</option>
@@ -232,17 +263,28 @@ function inspect(dry: boolean) {
         <RefreshCw :size="15" :class="{ spin: loading }" />
       </button>
     </div>
+    <div class="tools spaced">
+      <span class="hint">可选的只读技能目录</span>
+      <label v-for="name of folders" :key="name" class="check">
+        <input type="checkbox" :checked="sources[name]" :disabled="busy" @click.prevent="toggleSource(name)" />
+        ~/.{{ name }}/skills
+      </label>
+    </div>
     <div class="failure spaced" v-if="error">{{ error }}</div>
     <div class="panel list" v-else-if="shown.length">
-      <div class="between" v-for="s in shown" :key="s.source + s.name">
+      <div class="between" v-for="s in shown" :key="s.path || s.source + s.name">
         <button class="skill fill" @click="display(s)">
           <span class="row">
             <b class="truncate">{{ s.name }}</b>
-            <span class="badge">{{ origins[s.source] }}</span>
+            <span class="badge">{{ translateUI(origins[s.source]) }}</span>
             <span v-if="s.linked" class="hint">链接</span>
+            <span v-if="s.overridden" class="hint">项目已设置</span>
+            <span v-if="s.user_invocable === false" class="hint">仅自动调用</span>
             <span v-if="s.shadowed" class="hint">已被覆盖</span>
           </span>
-          <span :class="s.error ? 'danger' : 'hint'">{{ s.error || s.description }}</span>
+          <span :class="s.error ? 'danger' : 'hint'">
+            {{ s.error || (s.source === 'bundled' ? translateUI(s.description) : s.description) }}
+          </span>
         </button>
         <div class="row">
           <button class="icon" v-if="editable(s)" @click="s.valid ? display(s, true) : source(s)" title="编辑">
@@ -255,6 +297,9 @@ function inspect(dry: boolean) {
             @click="download(path(s) + '/export', s.name + '.zip')"
           >
             <Download :size="15" />
+          </button>
+          <button v-if="project && s.overridden && !s.shadowed" :disabled="busy" @click="setEnabled(s, true)">
+            跟随全局
           </button>
           <label class="check">
             <input
@@ -271,9 +316,9 @@ function inspect(dry: boolean) {
     <Blank v-else :icon="BookOpen" title="暂无匹配技能" :loading="loading" />
     <div class="between spaced">
       <span class="hint">
-        {{ '在对话开头输入 /技能名 调用。个人技能目录 ' + engine?.home + '/skills' }}
+        {{ '在对话开头输入 /技能名 或在正文输入 @技能名 调用。工作区目录 ' + engine?.home + '/skills' }}
       </span>
-      <div class="tools" v-if="!project">
+      <div class="tools">
         <button :disabled="busy" @click="setAll(null)">恢复默认</button>
         <button :disabled="busy" @click="setAll(false)">全部停用</button>
         <button :disabled="busy" @click="setAll(true)">全部启用</button>
@@ -289,7 +334,7 @@ function inspect(dry: boolean) {
             <Download :size="14" />
             导出 ZIP
           </button>
-          <button  @click="api(path(selected) + '/reveal', {}, 'POST')">
+          <button v-if="editable(selected)" @click="api(path(selected) + '/reveal', {}, 'POST')">
             <FolderOpen :size="14" />
             在文件夹中显示
           </button>
@@ -373,7 +418,7 @@ function inspect(dry: boolean) {
             链接
           </label>
         </div>
-        <input type="file" v-if="method === 'file'" accept=".zip,.skill" @change="choose" />
+        <input type="file" v-if="method === 'file'" accept=".zip,.skill,.md" @change="choose" />
         <input type="url" v-else v-model.trim="link" placeholder="GitHub 上的 SKILL.md 链接" />
         <p class="callout">导入仅保留 SKILL.md 指令，不安装脚本。请先核对来源。</p>
         <div v-if="preview.length" class="list">

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, nextTick, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
   ArrowRight,
@@ -239,7 +240,7 @@ onBeforeUnmount(() => observer?.disconnect())
           >
             <span class="node-type">
               <component :is="icon(b)" :size="14" />
-              {{ b.title }}
+              {{ translateUI(b.title) }}
               <EyeOff v-if="b.drop" :size="13" />
               <span class="push" />
               <GripVertical :size="14" />

@@ -54,7 +54,15 @@ func visibleGPUs(csv, mask string, restricted bool) ([]M, []string) {
 		}
 		total, _ := strconv.ParseFloat(cells[3], 64)
 		free, _ := strconv.ParseFloat(cells[4], 64)
+		if total < 0 || free < 0 || free > total || math.IsInf(total, 0) || math.IsInf(free, 0) || math.IsNaN(total) ||
+			math.IsNaN(free) {
+			total, free = 0, 0
+		}
 		stats := M{}
+		if total > 0 {
+			stats["memory_total_gb"] = total / 1024
+			stats["vram_utilization_pct"] = (total - free) * 100 / total
+		}
 		if len(cells) == 8 {
 			for i, k := range []string{"gpu_utilization_pct", "temperature_c", "power_draw_w"} {
 				if v, err := strconv.ParseFloat(cells[5+i], 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) {
@@ -110,6 +118,9 @@ func visibleGPUs(csv, mask string, restricted bool) ([]M, []string) {
 // Hardware monitoring refreshes memory and utilization, never the launch
 // mapping. A changed or inaccessible system inventory cannot reorder a job.
 func (t *trainingState) liveCards(parent context.Context) []M {
+	if t.device != "cuda" {
+		return t.cards
+	}
 	ctx, cancel := context.WithTimeout(parent, 2*time.Second)
 	defer cancel()
 	query := "--query-gpu=index,uuid,name,memory.total,memory.free,utilization.gpu,temperature.gpu,power.draw"
@@ -124,6 +135,9 @@ func (t *trainingState) liveCards(parent context.Context) []M {
 }
 
 func (t *trainingState) backend(m M) string {
+	if str(m, "training_backend") == "cpu" {
+		return "cpu"
+	}
 	if m["is_decision"] == true && str(m, "decision_head") != "" {
 		return t.device
 	}
@@ -136,11 +150,44 @@ func (t *trainingState) backend(m M) string {
 
 func (t *trainingState) plan(m M) (M, error) {
 	if requested := str(m, "training_backend"); requested != "" && requested != "auto" &&
-		!(requested == "cpu" && t.device != "cuda") {
+		requested != "cpu" && requested != t.device {
 		return nil, errors.New("当前设备无法使用选择的训练后端")
 	}
 	mode := str(m, "parallel_mode")
-	ddp := mode == "ddp"
+	if m["num_gpus"] != nil && str(m, "base_model") != "" {
+		if err := validateRange(m, "num_gpus", 1, 64, true); err != nil {
+			return nil, err
+		}
+		n := num(m, "num_gpus")
+		if n > 1 {
+			if !isAccelerator(t.backend(m)) || n > len(t.cards) {
+				return nil, errors.New("可用加速卡数不足")
+			}
+			if mode != "" && mode != "auto" && mode != "ddp" {
+				return nil, errors.New("多卡扩散训练需要 DDP")
+			}
+			mode = "ddp"
+			if m["gpu_ids"] == nil {
+				copy := M{}
+				for k, v := range m {
+					copy[k] = v
+				}
+				ids := make([]any, n)
+				for i := range ids {
+					ids[i] = float64(i)
+				}
+				copy["gpu_ids"] = ids
+				m = copy
+			} else if len(list(m["gpu_ids"])) != n {
+				return nil, errors.New("加速卡数与选择的 GPU 编号不符")
+			}
+		}
+	}
+	ddp := distributedMode(mode)
+	advanced := ddp && mode != "ddp"
+	if advanced && !isAccelerator(t.backend(m)) {
+		return nil, errors.New("所选策略需要支持 Unsloth 的多显卡环境")
+	}
 	if !ddp && mode != "" && mode != "auto" && mode != "single" && mode != "layer_split" && mode != "device_map" {
 		return nil, errors.New("当前运行环境不支持该并行模式")
 	}
@@ -157,7 +204,10 @@ func (t *trainingState) plan(m M) (M, error) {
 		}
 		used[int(n)] = true
 	}
-	if len(ids) == 0 && len(t.cards) > 0 {
+	if t.backend(m) == "cpu" && len(ids) > 0 {
+		return nil, errors.New("CPU 模式不能选择加速卡")
+	}
+	if len(ids) == 0 && len(t.cards) > 0 && isAccelerator(t.backend(m)) {
 		ids = []any{float64(0)}
 		if split || ddp {
 			for i := 1; i < len(t.cards); i++ {
@@ -169,7 +219,7 @@ func (t *trainingState) plan(m M) (M, error) {
 		return nil, errors.New("分层切分至少需要两张可见的 GPU")
 	}
 	if (ddp || len(ids) > 1) &&
-		(mode == "single" || str(m, "rl_method") != "" || str(m, "model_family") != "" || m["is_embedding"] == true || m["is_decision"] == true || m["is_dataset_audio"] == true) {
+		(mode == "single" || str(m, "rl_method") != "" || str(m, "model_family") != "" && mode != "ddp" || m["is_embedding"] == true || m["is_decision"] == true || m["is_dataset_audio"] == true) {
 		return nil, errors.New("所选训练方式只能使用一张 GPU")
 	}
 	backend := t.backend(m)
@@ -178,7 +228,8 @@ func (t *trainingState) plan(m M) (M, error) {
 	dist := ""
 	switch {
 	case ddp:
-		if str(m, "qat_scheme") != "" || str(m, "lora_base_precision") != "" && str(m, "lora_base_precision") != "default" ||
+		if str(m, "qat_scheme") != "" ||
+			str(m, "lora_base_precision") != "" && str(m, "lora_base_precision") != "default" ||
 			str(m, "full_finetuning_precision") != "" && str(m, "full_finetuning_precision") != "default" ||
 			m["offload_layers"] != nil && m["offload_layers"] != float64(0) ||
 			gguf(str(m, "model_name")) ||
@@ -186,11 +237,11 @@ func (t *trainingState) plan(m M) (M, error) {
 			str(m, "gguf_variant") != "" {
 			return nil, errors.New("DDP 不支持 GGUF、额外低精度设置或层卸载")
 		}
-		if backend == "cuda" {
+		if isAccelerator(backend) {
 			world = len(ids)
-			dist = "NCCL"
+			dist = collective(backend)
 			if world < 2 {
-				return nil, errors.New("DDP 至少需要两张可见的 GPU")
+				return nil, errors.New("多进程训练至少需要两张可见的 GPU")
 			}
 		} else {
 			dist = "Gloo"
@@ -206,7 +257,9 @@ func (t *trainingState) plan(m M) (M, error) {
 				return nil, errors.New("无效的 CPU DDP 进程数")
 			}
 		}
-		warnings = append(warnings, "DDP 的每个进程都加载完整基座，需为每个进程预留模型内存。")
+		if !advanced {
+			warnings = append(warnings, "DDP 的每个进程都加载完整基座，需为每个进程预留模型内存。")
+		}
 	case len(ids) > 1:
 		mode = "layer_split"
 	default:
@@ -215,24 +268,57 @@ func (t *trainingState) plan(m M) (M, error) {
 	if backend == "cpu" && m["load_in_4bit"] == true {
 		warnings = append(warnings, "CPU 将使用未量化的基础模型，可能需要更多内存。")
 	}
+	l, e := parseLayout(mode, str(m, "parallel_spec"), world)
+	if e != nil {
+		return nil, e
+	}
+	info := localTrainingInfo(m)
+	if e = l.validate(info, m); e != nil {
+		return nil, e
+	}
+	notes := []string{"Go 将启动独立计算进程，使用 " + strings.ToUpper(backend)}
+	estimate := parallelEstimate(info, m, max(world, len(ids)))
+	if estimate != nil {
+		notes = append(notes, "按模型结构粗估权重和全量优化状态，不含激活值、缓存和运行库开销。")
+	}
+	modes := t.capabilities()["modes"].([]M)
+	for _, candidate := range modes {
+		if candidate["mode"] == "ep" && info != nil && expertCount(info) == 0 {
+			candidate["available"] = false
+			candidate["reason"] = "未检测到 MoE 专家"
+		}
+	}
 	return M{
+		"spec": l.Spec, "data_parallel_size": l.Data, "is_moe": expertCount(info) > 0, "estimate": estimate, "modes": modes,
 		"mode": mode, "launcher": "go", "backend": backend, "world_size": world, "distributed_backend": dist,
-		"gpu_ids": ids, "warnings": warnings, "notes": []string{"Go 将启动独立计算进程，使用 " + strings.ToUpper(backend)},
+		"gpu_ids": ids, "warnings": warnings, "notes": notes,
 	}, nil
 }
 
 func (t *trainingState) capabilities() M {
 	multi := len(t.cards) > 1
-	ddp := multi || t.device != "cuda" && cpuRankLimit() >= 2
+	ddp := multi || !isAccelerator(t.device) && cpuRankLimit() >= 2
+	modes := []M{
+		{"mode": "auto", "available": true},
+		{"mode": "single", "available": true},
+		{"mode": "layer_split", "available": multi, "min_gpus": 2},
+		{"mode": "ddp", "available": ddp, "min_gpus": 2},
+	}
+	for _, mode := range advancedParallel {
+		item := M{"mode": mode, "available": multi && isAccelerator(t.device), "min_gpus": 2}
+		if item["available"] == false {
+			item["reason"] = "需要支持 Unsloth 并行训练的多显卡环境"
+		}
+		modes = append(modes, item)
+	}
 	return M{
-		"platform": runtime.GOOS, "device": t.device, "gpus": t.cards,
-		"modes": []M{
-			{"mode": "auto", "available": true},
-			{"mode": "single", "available": true},
-			{"mode": "layer_split", "available": multi, "min_gpus": 2},
-			{"mode": "ddp", "available": ddp, "min_gpus": 2},
-		},
-		"multi_process": ddp, "max_cpu_processes": cpuRankLimit(),
+		"platform":            runtime.GOOS,
+		"device":              t.device,
+		"gpus":                t.cards,
+		"modes":               modes,
+		"distributed_backend": collective(t.device),
+		"multi_process":       ddp,
+		"max_cpu_processes":   cpuRankLimit(),
 	}
 }
 

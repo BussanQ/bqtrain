@@ -57,6 +57,8 @@ async function preview() {
       '/api/train/token-preview',
       {
         model_name: p.model_name.trim(),
+        trust_remote_code: !!f.trustFingerprint,
+        approved_remote_code_fingerprint: f.trustFingerprint,
         model_type: f.mode,
         model_local_path: p.model_local_path || undefined,
         model_known_cached: !!p.model_local_path,

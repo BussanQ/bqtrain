@@ -9,7 +9,15 @@ import (
 )
 
 func taskToolRequest(t M) M {
-	return M{"thread_id": t["threadId"], "project_id": t["projectId"], "enabled_tools": t["tools"], "mcp_enabled": len(list(t["mcpServerIds"])) > 0, "mcp_server_ids": t["mcpServerIds"], "max_tool_calls_per_message": t["maxToolCalls"], "rag_scope": M{"kb_id": t["knowledgeId"]}}
+	return M{
+		"thread_id":                  t["threadId"],
+		"project_id":                 t["projectId"],
+		"enabled_tools":              t["tools"],
+		"mcp_enabled":                len(list(t["mcpServerIds"])) > 0,
+		"mcp_server_ids":             t["mcpServerIds"],
+		"max_tool_calls_per_message": t["maxToolCalls"],
+		"rag_scope":                  M{"kb_id": t["knowledgeId"]},
+	}
 }
 func usesAgent(t M) bool {
 	if t["nativeTools"] == true || str(t, "knowledgeId") != "" {
@@ -30,24 +38,45 @@ func usesAgent(t M) bool {
 
 var grantNeeded = errors.New("后台工具尚未授权或配置已变化，请编辑任务并明确授权")
 
-func taskFingerprint(db reader, t M) (string, error) {
-	if t["nativeTools"] != true || t["access"] != "sandboxed" || t["sandboxLevel"] != "high" || t["skills"] != nil || t["legacyContext"] == true {
-		return "", errors.New("本机工具任务仅允许严格沙盒，不支持技能或 旧版上下文")
+func needsTaskTools(t M) bool {
+	return len(list(t["tools"])) > 0 || len(list(t["mcpServerIds"])) > 0 || str(t, "knowledgeId") != ""
+}
+
+func (s *Service) taskFingerprint(db reader, t M, instructions *string) (string, error) {
+	if t["nativeTools"] != true || t["access"] != "sandboxed" || t["sandboxLevel"] != "high" ||
+		t["legacyContext"] == true {
+		return "", errors.New("本机工具任务仅允许严格沙盒，不支持旧版上下文")
 	}
 	if str(t, "model") == "" {
 		return "", errors.New("后台工具需要指定模型")
 	}
-	tools, e := desktopTools(db, taskToolRequest(t), true)
-	if e != nil {
-		return "", e
-	}
 	data := M{}
+	if t["skills"] != nil {
+		body, digest, e := s.taskSkills(db, t)
+		if e != nil {
+			return "", e
+		}
+		data["skills"], data["skillHash"] = t["skills"], digest
+		if instructions != nil {
+			*instructions = body
+		}
+	}
+	var tools map[string]toolSpec
+	if needsTaskTools(t) || t["skills"] == nil {
+		var e error
+		tools, e = desktopTools(db, taskToolRequest(t), true)
+		if e != nil {
+			return "", e
+		}
+	}
 	for _, key := range strings.Fields("id prompt model threadId projectId knowledgeId tools mcpServerIds maxToolCalls maxRunMinutes schedule timezone") {
 		data[key] = t[key]
 	}
 	if id, _ := externalTarget(str(t, "model")); id != "" {
 		p, e := providerByID(db, id)
-		if e != nil || p["native"] != true || p["is_enabled"] != true || p["api_type"] != "chat_completions" && p["api_type"] != "responses" || p["remote_tools_only"] == true {
+		if e != nil || p["native"] != true || p["is_enabled"] != true ||
+			needsTaskTools(t) &&
+				(p["api_type"] != "chat_completions" && p["api_type"] != "responses" || p["remote_tools_only"] == true) {
 			return "", unsupportedTools
 		}
 		data["provider"] = []any{p["base_url"], p["updated_at"]}
@@ -57,8 +86,8 @@ func taskFingerprint(db reader, t M) (string, error) {
 	}
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(encode(data)))), nil
 }
-func taskPermission(db reader, t M) error {
-	stamp, e := taskFingerprint(db, t)
+func (s *Service) taskPermission(db reader, t M) error {
+	stamp, e := s.taskFingerprint(db, t, nil)
 	if e != nil {
 		return e
 	}
@@ -78,13 +107,13 @@ func (s *Service) validTaskGrant(t M) error {
 			return grantNeeded
 		}
 	}
-	current, e := taskRows(tx, "WHERE owner_subject='unsloth' AND id=?", t["id"])
+	current, e := taskRows(tx, "WHERE owner_subject='bqtrain' AND bq_owned=1 AND id=?", t["id"])
 	if e != nil || len(current) != 1 || current[0]["toolGrant"] != t["toolGrant"] {
 		return grantNeeded
 	}
-	return taskPermission(tx, current[0])
+	return s.taskPermission(tx, current[0])
 }
-func applyGrant(db reader, t, changes M) error {
+func (s *Service) applyGrant(db reader, t, changes M) error {
 	if _, ok := changes["toolGrant"]; ok {
 		return noAccess
 	}
@@ -98,7 +127,9 @@ func applyGrant(db reader, t, changes M) error {
 		changes["skills"], changes["access"], changes["sandboxLevel"] = nil, "sandboxed", "high"
 		return nil
 	}
-	if t["nativeTools"] == true && !ok && (changes["tools"] != nil || changes["mcpServerIds"] != nil || changes["knowledgeId"] != nil) {
+	_, changingSkills := changes["skills"]
+	if t["nativeTools"] == true && !ok &&
+		(changingSkills || changes["tools"] != nil || changes["mcpServerIds"] != nil || changes["knowledgeId"] != nil) {
 		// Older editors omitted the mode and consent fields on a full save.
 		changes["toolGrant"] = ""
 	}
@@ -134,7 +165,7 @@ func applyGrant(db reader, t, changes M) error {
 	if ok {
 		changes["toolGrant"] = ""
 		if flag == true {
-			stamp, e := taskFingerprint(db, draft)
+			stamp, e := s.taskFingerprint(db, draft, nil)
 			if e != nil {
 				return e
 			}

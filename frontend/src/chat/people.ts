@@ -1,3 +1,4 @@
+import { personOptions } from './personOptions'
 import { api } from '../api'
 import { pathID } from './generation'
 import type { ChatSettings } from './protocol'
@@ -46,12 +47,34 @@ export interface CharacterVoice {
   rate?: number
   pitch?: number
 }
+export type LoreEntry = {
+  keys?: string[]
+  secondary_keys?: string[]
+  selective?: boolean
+  case_sensitive?: boolean
+  content?: string
+  constant?: boolean
+  enabled?: boolean
+  position?: 'before_char' | 'after_char' | 'depth'
+  depth?: number
+  insertion_order?: number
+  name?: string
+  comment?: string
+  extensions?: Record<string, unknown>
+}
 export interface Person {
+  createdAt?: number
   id: string
   name: string
   voice?: CharacterVoice
   depthPrompt?: { prompt: string; depth: number; role: 'system' | 'user' | 'assistant' }
-  characterBook?: { entries?: { keys?: string[]; content?: string; constant?: boolean; enabled?: boolean }[] }
+  characterBook?: {
+    entries?: LoreEntry[]
+    scan_depth?: number
+    token_budget?: number
+    recursive_scanning?: boolean
+    extensions?: Record<string, unknown>
+  }
   talkativeness?: number
   updatedAt?: number
   lastChatAt?: number
@@ -86,6 +109,7 @@ export interface Scene {
   threadId: string
   cast: { characterId: string; position: number; muted: boolean }[]
   personaId?: string
+  userName?: string
   settings?: {
     scenario?: string
     authorsNote?: { text: string; depth: number }
@@ -140,11 +164,14 @@ function fill(text: string, speaker: Person, who: string) {
     .replace(/\{\{\s*user\s*\}\}|<USER>/gi, () => who)
 }
 
-export function sceneInsertions(cast?: Cast) {
+export function sceneInsertions(cast?: Cast, lore: LoreEntry[] = []) {
   const insertions: NonNullable<ChatSettings['insertions']> = []
   if (!cast?.speaker) return insertions
   const speaker = cast.speaker
-  const who = cast.persona?.name || 'User'
+  const who = cast.persona?.name || cast.scene.userName || 'User'
+  for (const entry of lore)
+    if (entry.position === 'depth' && entry.content)
+      insertions.push({ role: 'system', content: fill(entry.content, speaker, who), depth: entry.depth || 0 })
   const note = cast.scene.settings?.authorsNote
   const prompt = speaker.depthPrompt
   if (note?.text) insertions.push({ role: 'system', content: fill(note.text, speaker, who), depth: note.depth })
@@ -155,26 +182,20 @@ export function sceneInsertions(cast?: Cast) {
   return insertions.sort((a, b) => b.depth - a.depth)
 }
 
-export function sceneInstructions(cast?: Cast, history = '') {
+export function sceneInstructions(cast?: Cast, entries: LoreEntry[] = []) {
   const speaker = cast?.speaker
   if (!cast || !speaker) return ''
-  const who = cast.persona?.name || 'User'
-  const context = history.toLowerCase()
-  const entries = (speaker.characterBook?.entries || []).filter(
-    (e) =>
-      e.enabled !== false &&
-      e.content &&
-      (e.constant || e.keys?.some((k) => k && context.includes(k.toLowerCase())))
-  )
+  const who = cast.persona?.name || cast.scene.userName || 'User'
   const parts = [
     speaker.assistant
       ? '你是助手「' + speaker.name + '」。'
       : '扮演「' + speaker.name + '」，以这一角色的身份继续对话。',
+    ...entries.filter((e) => e.position === 'before_char').map((e) => e.content),
     speaker.systemPrompt,
     speaker.description,
     speaker.personality,
     cast.scene.settings?.scenario || speaker.scenario,
-    speaker.mesExample,
+    personOptions.examples && speaker.mesExample,
     cast.persona?.description && who + ' 的设定\n' + cast.persona.description,
     cast.members.length > 1 &&
       '场景中还有 ' +
@@ -183,7 +204,41 @@ export function sceneInstructions(cast?: Cast, history = '') {
           .map((p) => p.name)
           .join('、'),
     speaker.assistant?.replyLanguage && '回复语言 ' + speaker.assistant.replyLanguage,
-    ...entries.map((e) => e.content),
+    ...entries.filter((e) => e.position !== 'before_char' && e.position !== 'depth').map((e) => e.content),
   ]
   return fill(parts.filter(Boolean).join('\n\n'), speaker, who)
+}
+
+export function activeLore(person: Person | undefined, history: string[]) {
+  const book = person?.characterBook
+  if (!book?.entries?.length) return []
+  const depth = Math.min(200, Math.max(0, book.scan_depth ?? personOptions.scanDepth))
+  let remaining = Math.min(32768, Math.max(0, book.token_budget ?? personOptions.budget))
+  let text = depth ? history.slice(-depth).join('\n').slice(-200000) : ''
+  const ordered = book.entries
+    .filter((x) => x.enabled !== false && x.content)
+    .sort((a, b) => (a.insertion_order ?? 100) - (b.insertion_order ?? 100))
+  const chosen = new Set<LoreEntry>()
+  for (let pass = 0; pass < (book.recursive_scanning ? 4 : 1); pass++) {
+    const start = chosen.size
+    const lower = text.toLowerCase()
+    for (const row of ordered) {
+      if (!row.content || chosen.has(row)) continue
+      const has = (keys?: string[]) =>
+        !!keys?.some((key) => key && (row.case_sensitive ? text.includes(key) : lower.includes(key.toLowerCase())))
+      if (!row.constant && (!has(row.keys) || (row.selective && !has(row.secondary_keys)))) continue
+      const cost = Math.ceil([...row.content].reduce((n, c) => n + (c.charCodeAt(0) > 255 ? 1 : 0.3), 0))
+      if (cost > remaining) continue
+      remaining -= cost
+      chosen.add(row)
+    }
+    if (start === chosen.size || !remaining) break
+    text +=
+      '\n' +
+      [...chosen]
+        .slice(start)
+        .map((x) => x.content)
+        .join('\n')
+  }
+  return ordered.filter((e) => chosen.has(e))
 }

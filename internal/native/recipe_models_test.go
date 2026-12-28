@@ -82,17 +82,62 @@ func TestRecipeModelColumns(t *testing.T) {
 		}
 	}))
 	defer mock.Close()
-	cfg := recipeProvider(mock.URL+"/v1",
-		M{"name": "copy", "column_type": "expression", "expr": "{{ text__reasoning_content }} / {{ text__trace | length }}"},
-		M{"name": "text", "column_type": "llm-text", "prompt": "测试", "with_trace": "last_message", "extract_reasoning_content": true},
+	cfg := recipeProvider(
+		mock.URL+"/v1",
+		M{
+			"name":        "copy",
+			"column_type": "expression",
+			"expr":        "{{ text__reasoning_content }} / {{ text__trace | length }}",
+		},
+		M{
+			"name":                      "text",
+			"column_type":               "llm-text",
+			"prompt":                    "测试",
+			"with_trace":                "last_message",
+			"extract_reasoning_content": true,
+		},
 		M{"name": "snippet", "column_type": "llm-code", "prompt": "写代码 {{ text }}", "code_lang": "python"},
-		M{"name": "syntax", "column_type": "validation", "target_columns": []string{"snippet"}, "validator_type": "code", "validator_params": M{"code_lang": "python"}},
-		M{"name": "summary", "column_type": "llm-structured", "prompt": "{{ text }}", "output_format": M{"type": "object", "properties": M{"summary": M{"type": "string"}}, "required": []string{"summary"}}},
-		M{"name": "grade", "column_type": "llm-judge", "prompt": "{{ summary }}", "scores": []M{{"name": "quality", "options": M{"1": "低", "3": "高"}}}},
+		M{
+			"name":             "syntax",
+			"column_type":      "validation",
+			"target_columns":   []string{"snippet"},
+			"validator_type":   "code",
+			"validator_params": M{"code_lang": "python"},
+		},
+		M{
+			"name":        "summary",
+			"column_type": "llm-structured",
+			"prompt":      "{{ text }}",
+			"output_format": M{
+				"type":       "object",
+				"properties": M{"summary": M{"type": "string"}},
+				"required":   []string{"summary"},
+			},
+		},
+		M{
+			"name":        "grade",
+			"column_type": "llm-judge",
+			"prompt":      "{{ summary }}",
+			"scores":      []M{{"name": "quality", "options": M{"1": "低", "3": "高"}}},
+		},
 		M{"name": "vector", "column_type": "embedding", "target_column": "text"},
 		M{"name": "image", "column_type": "image", "prompt": "图像"},
-		M{"name": "caption", "column_type": "llm-text", "prompt": "识别图像", "multi_modal_context": []M{{"modality": "image", "column_name": "image"}}},
-		M{"name": "tested", "column_type": "validation", "target_columns": []string{"text"}, "validator_type": "remote", "validator_params": M{"endpoint_url": mock.URL + "/check", "output_schema": M{"type": "object", "required": []string{"data"}}}},
+		M{
+			"name":                "caption",
+			"column_type":         "llm-text",
+			"prompt":              "识别图像",
+			"multi_modal_context": []M{{"modality": "image", "column_name": "image"}},
+		},
+		M{
+			"name":           "tested",
+			"column_type":    "validation",
+			"target_columns": []string{"text"},
+			"validator_type": "remote",
+			"validator_params": M{
+				"endpoint_url":  mock.URL + "/check",
+				"output_schema": M{"type": "object", "required": []string{"data"}},
+			},
+		},
 	)
 	provider := cfg["model_providers"].([]M)[0]
 	provider["api_key_env"] = "BQ_TEST_MODEL_TOKEN"
@@ -104,8 +149,26 @@ func TestRecipeModelColumns(t *testing.T) {
 	snap := recipeWait(t, s, job, "completed")
 	rows := recipeRequest(t, s, "GET", job+"/dataset", nil, 200)
 	row := obj(list(rows["dataset"])[0])
-	if row["copy"] != "公开测试字段 / 1" || row["caption"] != "图像" || row["text"] != "问候" || row["text__reasoning_content"] != "公开测试字段" || len(list(row["text__trace"])) != 1 || obj(row["summary"])["summary"] != "正确" || obj(obj(row["grade"])["quality"])["score"] != "3" || obj(row["syntax"])["is_valid"] != true || obj(row["tested"])["is_valid"] != true || len(list(row["vector"])) != 3 {
+	if row["copy"] != "公开测试字段 / 1" || row["caption"] != "图像" || row["text"] != "问候" ||
+		row["text__reasoning_content"] != "公开测试字段" ||
+		len(list(row["text__trace"])) != 1 ||
+		obj(row["summary"])["summary"] != "正确" ||
+		obj(obj(row["grade"])["quality"])["score"] != "3" ||
+		obj(row["syntax"])["is_valid"] != true ||
+		obj(row["tested"])["is_valid"] != true ||
+		len(list(row["vector"])) != 3 {
 		t.Fatalf("%.1000s", encode(row))
+	}
+	stats := obj(snap["analysis"])
+	seenColumns := map[string]M{}
+	for _, v := range list(stats["column_statistics"]) {
+		seenColumns[str(obj(v), "column_name")] = obj(v)
+	}
+	if num(seenColumns["text"], "avg_input_tokens") != 3 || num(seenColumns["summary"], "avg_input_tokens") != 6 ||
+		num(seenColumns["summary"], "avg_output_tokens") != 10 ||
+		seenColumns["copy"]["avg_input_tokens"] != nil ||
+		len(list(stats["validation"])) != 2 {
+		t.Fatal(stats)
 	}
 	usage := obj(obj(snap["model_usage"])["model"])
 	if calls.Load() != 8 || num(obj(usage["requests"]), "success") != 8 || num(obj(usage["tokens"]), "input") != 18 {
@@ -137,7 +200,15 @@ func TestRecipeToolApproval(t *testing.T) {
 			}
 			msg := M{"content": "收到"}
 			if len(list(req["messages"])) == 1 {
-				msg = M{"tool_calls": []M{{"id": "tool-1", "type": "function", "function": M{"name": "allowed", "arguments": encode(M{"q": "example"})}}}}
+				msg = M{
+					"tool_calls": []M{
+						{
+							"id":       "tool-1",
+							"type":     "function",
+							"function": M{"name": "allowed", "arguments": encode(M{"q": "example"})},
+						},
+					},
+				}
 			} else if !strings.Contains(encode(req["messages"]), "tool-result") {
 				t.Error("missing tool output")
 			}
@@ -153,7 +224,14 @@ func TestRecipeToolApproval(t *testing.T) {
 				return
 			case "tools/list":
 				reply = M{"tools": []M{
-					{"name": "allowed", "inputSchema": M{"type": "object", "required": []string{"q"}, "properties": M{"q": M{"type": "string"}}}},
+					{
+						"name": "allowed",
+						"inputSchema": M{
+							"type":       "object",
+							"required":   []string{"q"},
+							"properties": M{"q": M{"type": "string"}},
+						},
+					},
 					{"name": "excluded", "inputSchema": M{"type": "object"}},
 				}}
 			case "tools/call":
@@ -174,7 +252,10 @@ func TestRecipeToolApproval(t *testing.T) {
 		}
 	}))
 	defer mock.Close()
-	cfg := recipeProvider(mock.URL, M{"name": "answer", "column_type": "llm-text", "prompt": "hello", "tool_alias": "tools"})
+	cfg := recipeProvider(
+		mock.URL,
+		M{"name": "answer", "column_type": "llm-text", "prompt": "hello", "tool_alias": "tools"},
+	)
 	providers := []M{{"provider_type": "streamable_http", "name": "mock", "endpoint": mock.URL + "/mcp"}}
 	cfg["mcp_providers"] = providers
 	cfg["tool_configs"] = []M{{"tool_alias": "tools", "providers": []string{"mock"}, "allow_tools": []string{"allowed"}}}
@@ -212,7 +293,10 @@ func TestRecipeEarlyStop(t *testing.T) {
 		respond(w, 200, M{"choices": []M{{"message": M{"content": "not-json"}}}})
 	}))
 	defer mock.Close()
-	cfg := recipeProvider(mock.URL, M{"name": "text", "column_type": "llm-structured", "prompt": "hello", "output_format": M{"type": "object"}})
+	cfg := recipeProvider(
+		mock.URL,
+		M{"name": "text", "column_type": "llm-structured", "prompt": "hello", "output_format": M{"type": "object"}},
+	)
 	job := recipeStart(t, s, cfg, M{"rows": 12, "run_config": M{"shutdown_error_rate": 0.5, "shutdown_error_window": 4}})
 	snap := recipeWait(t, s, job, "error")
 	if num(obj(snap["progress"]), "failed") != 4 || !strings.Contains(str(snap, "error"), "停止阈值") {
@@ -223,7 +307,10 @@ func TestRecipeEarlyStop(t *testing.T) {
 func TestRecipeBinaryImages(t *testing.T) {
 	photo := mediaFixture(t)
 	enc := base64.StdEncoding.EncodeToString(photo)
-	call := recipe.Call{Column: &recipe.Column{Config: M{"multi_modal_context": []any{M{"column_name": "ref"}}}}, Row: M{}}
+	call := recipe.Call{
+		Column: &recipe.Column{Config: M{"multi_modal_context": []any{M{"column_name": "ref"}}}},
+		Row:    M{},
+	}
 	for _, input := range []any{photo, M{"bytes": photo, "path": "ignored"}, M{"bytes": enc}, M{"type": "image", "mime": "image/png", "data": enc}, "data:image/png;base64," + enc} {
 		call.Row["ref"] = input
 		refs, err := recipeImages(call)
@@ -270,7 +357,8 @@ func TestRecipeSavedConnection(t *testing.T) {
 		t.Fatal(err)
 	}
 	options := recipeRequest(t, s, "GET", "providers", nil, 200)
-	if len(list(options["providers"])) != 1 || strings.Contains(encode(options), "saved-only") || strings.Contains(encode(options), key) {
+	if len(list(options["providers"])) != 1 || strings.Contains(encode(options), "saved-only") ||
+		strings.Contains(encode(options), key) {
 		t.Fatal(options)
 	}
 	cfg := recipeProvider(base, M{"name": "text", "column_type": "llm-text", "prompt": "hello"})

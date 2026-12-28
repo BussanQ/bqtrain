@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"regexp"
@@ -30,6 +31,16 @@ func (s *Service) scheduledAnswer(ctx context.Context, t, r M) (M, error) {
 		if e != nil {
 			return nil, e
 		}
+		return s.taskCompletion(ctx, t, srv)
+	}
+	if s.member != nil {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		srv, release, e := s.member.borrow(str(t, "model"), cancel)
+		if e != nil {
+			return nil, e
+		}
+		defer release()
 		return s.taskCompletion(ctx, t, srv)
 	}
 	id, quant := taskModel(t)
@@ -89,7 +100,7 @@ func (s *Service) taskCompletion(ctx context.Context, t M, srv *server) (M, erro
 	}
 	var message, body M
 	var cards []M
-	if usesAgent(t) {
+	if usesAgent(t) && needsTaskTools(t) {
 		for k, v := range taskToolRequest(t) {
 			req[k] = v
 		}
@@ -106,7 +117,7 @@ func (s *Service) taskCompletion(ctx context.Context, t M, srv *server) (M, erro
 		}
 		defer res.Body.Close()
 		if res.StatusCode != 200 {
-			return nil, errors.New("本地推理失败 " + res.Status)
+			return nil, fmt.Errorf("本地推理失败 %s", res.Status)
 		}
 
 		if e = json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&body); e != nil {
@@ -127,7 +138,16 @@ func (s *Service) taskCompletion(ctx context.Context, t M, srv *server) (M, erro
 		model = str(t, "model")
 		kind = str(srv.external.config, "provider_type")
 	}
-	return M{"cards": cards, "model": model, "providerType": kind, "quant": srv.q, "parent": parent, "text": message["content"], "reasoning": message["reasoning_content"], "usage": body["usage"]}, nil
+	return M{
+		"cards":        cards,
+		"model":        model,
+		"providerType": kind,
+		"quant":        srv.q,
+		"parent":       parent,
+		"text":         message["content"],
+		"reasoning":    message["reasoning_content"],
+		"usage":        body["usage"],
+	}, nil
 }
 
 var taskVariable = regexp.MustCompile(`{{\s*([a-zA-Z_$][a-zA-Z0-9_$.-]*)\s*}}`)
@@ -240,6 +260,14 @@ func (s *Service) taskPrompt(t M, srv *server) (M, any, error) {
 	local := time.Now().In(zone)
 	global := obj(obj(s.get("client_preferences", nil))["globalSystemPrompt"])
 	system := []string{taskSystemPrompt(global, local)}
+	if t["skills"] != nil {
+		var instructions string
+		stamp, e := s.taskFingerprint(s.db, t, &instructions)
+		if e != nil || stamp != str(t, "toolGrant") || !s.cfg.Tools {
+			return nil, nil, grantNeeded
+		}
+		system = append(system, instructions)
+	}
 	if t["threadId"] != nil {
 		thread, e := one(s.db, threads+" WHERE id=? AND pair_id IS NULL", t["threadId"])
 		if e != nil {
@@ -248,29 +276,24 @@ func (s *Service) taskPrompt(t M, srv *server) (M, any, error) {
 		if t["projectId"] == nil {
 			t["projectId"] = thread["projectId"]
 		}
-		msgs, e := rows(s.db, messages+" ORDER BY created_at, CASE role WHEN 'system' THEN 0 WHEN 'user' THEN 1 ELSE 2 END,id", t["threadId"])
+		msgs, e := rows(
+			s.db,
+			messages+" ORDER BY created_at, CASE role WHEN 'system' THEN 0 WHEN 'user' THEN 1 ELSE 2 END,id",
+			t["threadId"],
+		)
 		if e != nil {
 			return nil, nil, e
 		}
 		history, parent = taskHistory(msgs)
-		settings, e := rows(s.db, "SELECT key,value_json FROM chat_settings")
+		saved, e := savedChatSettings(s.db)
 		if e != nil {
 			return nil, nil, e
 		}
-		saved := M{}
-		for _, v := range settings {
-			saved[str(v, "key")] = v["value"]
+		key, quant := srv.id, srv.q
+		if srv.external != nil {
+			key, quant = str(t, "model"), ""
 		}
-		params := obj(saved["inferenceParams"])
-		if saved["rememberParamsPerModel"] != false {
-			prompt, vars := params["systemPrompt"], params["systemVariables"]
-			key := srv.id
-			if srv.external != nil {
-				key = str(t, "model")
-			}
-			params = obj(obj(saved["inferenceParamsByModel"])[key])
-			params["systemPrompt"], params["systemVariables"] = prompt, vars
-		}
+		params := chatDefaultsForModel(saved, key, quant)
 		for k, v := range obj(thread["settings"]) {
 			params[k] = v
 		}
@@ -292,7 +315,15 @@ func (s *Service) taskPrompt(t M, srv *server) (M, any, error) {
 			system = append([]string{instructions.String}, system...)
 		}
 	}
-	system = append(system, "Scheduled task at "+local.Format("2006-01-02 15:04")+" ("+str(t, "timezone")+"). Complete the request directly without follow-up questions.")
+	system = append(
+		system,
+		"Scheduled task at "+local.Format(
+			"2006-01-02 15:04",
+		)+" ("+str(
+			t,
+			"timezone",
+		)+"). Complete the request directly without follow-up questions.",
+	)
 	system = slices.DeleteFunc(system, func(s string) bool { return strings.TrimSpace(s) == "" })
 	if len(system) > 0 {
 		history = append([]any{M{"role": "system", "content": strings.Join(system, "\n\n")}}, history...)
@@ -337,6 +368,29 @@ func saveScheduledChat(tx *sql.Tx, t, r, a M) (string, error) {
 		parts = append(parts, M{"type": "reasoning", "text": a["reasoning"]})
 	}
 	parts = append(parts, M{"type": "text", "text": a["text"]})
-	meta := M{"scheduledTask": source, "usage": a["usage"], "responseDetails": M{"modelId": a["model"], "modelLabel": a["model"], "responseModelId": a["model"], "providerType": a["providerType"], "startedAt": start, "finishedAt": end, "durationMs": end - start}}
-	return tid, putMessage(tx, M{"id": randomID(), "parentId": uid, "threadId": tid, "role": "assistant", "content": parts, "metadata": meta, "createdAt": end})
+	meta := M{
+		"scheduledTask": source,
+		"usage":         a["usage"],
+		"responseDetails": M{
+			"modelId":         a["model"],
+			"modelLabel":      a["model"],
+			"responseModelId": a["model"],
+			"providerType":    a["providerType"],
+			"startedAt":       start,
+			"finishedAt":      end,
+			"durationMs":      end - start,
+		},
+	}
+	return tid, putMessage(
+		tx,
+		M{
+			"id":        randomID(),
+			"parentId":  uid,
+			"threadId":  tid,
+			"role":      "assistant",
+			"content":   parts,
+			"metadata":  meta,
+			"createdAt": end,
+		},
+	)
 }

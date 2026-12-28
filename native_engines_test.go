@@ -37,6 +37,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body=json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         self.send_response(200)
+        if body.get("tools"):
+            self.send_header("Content-Type","application/json")
+            self.end_headers()
+            last=body["messages"][-1]
+            if last["role"]=="tool":
+                message={"role":"assistant","content":"confirmed-fixture" if "拒绝" not in last.get("content","") else "declined-fixture"}
+            else:
+                message={"role":"assistant","tool_calls":[{"id":"files","type":"function","function":{"name":"list_files","arguments":json.dumps({"path":"."})}}]}
+            self.wfile.write(json.dumps({"choices":[{"message":message,"finish_reason":"tool_calls" if "tool_calls" in message else "stop"}]}).encode())
+            return
         if body.get("stream"):
             self.send_header("Content-Type","text/event-stream")
             self.end_headers()
@@ -48,6 +58,10 @@ HTTPServer(("127.0.0.1", int(args[-1])), Handler).serve_forever()
 `
 
 func engineFixture(t *testing.T) (*App, string, string, string) {
+	t.Helper()
+	return isolatedEngines(t, false)
+}
+func isolatedEngines(t *testing.T, toolsEnabled bool) (*App, string, string, string) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("HF_HUB_CACHE", t.TempDir())
@@ -85,9 +99,42 @@ func engineFixture(t *testing.T) (*App, string, string, string) {
 			t.Fatal(err)
 		}
 	}
-	a := localApp(t, root, hostenv.Config{})
+	cfg := hostenv.Config{Tools: toolsEnabled}
+	if toolsEnabled {
+		cfg.LlamaDir = bin
+	}
+	a := localApp(t, root, cfg)
 	call(t, a, "/api/settings/native-runtime", "PUT", data{"idle_seconds": 90, "splash": ""})
 	return a, bin, text, gguf
+}
+
+func TestTurnPermissionBrowser(t *testing.T) {
+	if os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
+		t.Skip("requires Chromium and built UI")
+	}
+	t.Setenv("BQTRAIN_HOST_TOOLS", "")
+	a, bin, _, file := isolatedEngines(t, true)
+	if a.State().Config.LlamaDir != bin {
+		t.Fatal("stub not selected")
+	}
+	approvals := make(chan string, 3)
+	a.local.bench.ConfirmTurn = func(mode string) bool { approvals <- mode; return mode == "automatic" }
+	call(
+		t,
+		a,
+		"/api/inference/load",
+		"POST",
+		data{
+			"model_path":             file,
+			"engine":                 "llama.cpp",
+			"max_seq_length":         4096,
+			"chat_template_override": "{{tools}} {{tool_call}} {{messages}}",
+		},
+	)
+	browserFixture(t, a, "turn-access")
+	if len(approvals) != 1 || <-approvals != "automatic" {
+		t.Fatal("unexpected confirmation count")
+	}
 }
 
 func TestEngineManagerBrowser(t *testing.T) {
@@ -129,7 +176,13 @@ func TestEngineRoutes(t *testing.T) {
 	a = localApp(t, a.State().Home, cfg)
 	check(pref, "GET", nil, "engine", "mlx-lm")
 	check("/api/llama/update-status?local_only=true", "GET", nil, "installed_tag", "b9012")
-	check("/api/settings/native-runtime", "PATCH", data{"python": filepath.Join(bin, "python")}, "idle_seconds", float64(90))
+	check(
+		"/api/settings/native-runtime",
+		"PATCH",
+		data{"python": filepath.Join(bin, "python")},
+		"idle_seconds",
+		float64(90),
+	)
 	check("/api/settings/native-runtime", "GET", nil, "splash_source", "已禁用")
 	for _, tc := range []struct{ model, explicit, saved, want string }{
 		{text, "", "", "mlx-lm"}, {file, "", "", "llama.cpp"}, {file, "", "llama_cpp", "llama.cpp"}, {file, "llama.cpp", "splash", "llama.cpp"}, {text, "mlx-lm", "llama.cpp", "mlx-lm"},
@@ -148,8 +201,30 @@ func TestEngineRoutes(t *testing.T) {
 		call(t, a, pref, "PUT", data{"engine": "mlx-lm"})
 	}
 	call(t, a, override, "PUT", data{"model_id": text, "engine": "auto"})
-	call(t, a, "/api/chat/threads", "POST", data{"id": "engine-test", "title": "test", "modelType": "base", "createdAt": 1, "settings": data{"maxTokens": 8}})
-	task := taskPost(t, a, "", data{"title": "MLX", "prompt": "fixture", "reasoningEffort": "off", "timezone": "UTC", "schedule": data{"kind": "hourly", "hours": 1}, "threadId": "engine-test", "model": text, "allowModelLoad": true, "notify": "none"}, 201)
+	call(
+		t,
+		a,
+		"/api/chat/threads",
+		"POST",
+		data{"id": "engine-test", "title": "test", "modelType": "base", "createdAt": 1, "settings": data{"maxTokens": 8}},
+	)
+	task := taskPost(
+		t,
+		a,
+		"",
+		data{
+			"title":           "MLX",
+			"prompt":          "fixture",
+			"reasoningEffort": "off",
+			"timezone":        "UTC",
+			"schedule":        data{"kind": "hourly", "hours": 1},
+			"threadId":        "engine-test",
+			"model":           text,
+			"allowModelLoad":  true,
+			"notify":          "none",
+		},
+		201,
+	)
 	id := task["id"].(string)
 	taskPost(t, a, "/"+id+"/run", data{"loadModel": true}, 202)
 	deadline := time.Now().Add(6 * time.Second)
@@ -159,7 +234,13 @@ func TestEngineRoutes(t *testing.T) {
 	check("/api/inference/status", "GET", nil, "engine", "mlx-lm")
 	awaitTask(t, a, id)
 	for _, op := range []string{"validate", "estimate-memory", "load"} {
-		code, msg := requestLocal(a.State().Base, "/api/inference/"+op, "POST", data{"engine": "llama.cpp", "model_path": text}, false)
+		code, msg := requestLocal(
+			a.State().Base,
+			"/api/inference/"+op,
+			"POST",
+			data{"engine": "llama.cpp", "model_path": text},
+			false,
+		)
 		if code == 200 || !strings.Contains(msg, "GGUF") {
 			t.Fatal(op, code, msg)
 		}
@@ -175,10 +256,12 @@ func TestEngineOwnerIsolation(t *testing.T) {
 	base := a.State().Base
 	path := "/api/settings/llama-cpp-path"
 	call(t, a, path, "PUT", data{"path": bin})
-	if code, msg := requestLocal(base, "/api/llama/update", "POST", data{}, false); code != 400 || !strings.Contains(msg, "指定目录不会被覆盖") {
+	if code, msg := requestLocal(base, "/api/llama/update", "POST", data{}, false); code != 400 ||
+		!strings.Contains(msg, "指定目录不会被覆盖") {
 		t.Fatal(code, msg)
 	}
-	if code, _ := requestLocal(base, path, "PUT", data{"path": t.TempDir()}, false); code != 400 || a.State().Config.LlamaDir != bin {
+	if code, _ := requestLocal(base, path, "PUT", data{"path": t.TempDir()}, false); code != 400 ||
+		a.State().Config.LlamaDir != bin {
 		t.Fatal("invalid path accepted")
 	}
 	// A locked workspace must not expose the native manager or change settings.
@@ -195,7 +278,8 @@ func TestEngineOwnerIsolation(t *testing.T) {
 	a.mu.Lock()
 	a.local.ownerLocked = false
 	a.mu.Unlock()
-	if a.State().Config.LlamaDir != bin || parse(t, call(t, a, "/api/settings/default-engine", "GET", nil))["engine"] != "auto" {
+	if a.State().Config.LlamaDir != bin ||
+		parse(t, call(t, a, "/api/settings/default-engine", "GET", nil))["engine"] != "auto" {
 		t.Fatal("unauthorized write")
 	}
 }

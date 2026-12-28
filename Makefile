@@ -2,15 +2,24 @@ WAILS_VERSION := v2.17.4
 WAILS := .tools/wails
 APP := build/bin/BQTrain.app
 ARCH := $(shell go env GOARCH)
-ARCHIVE := BQTrain-macOS-$(ARCH).zip
+PLATFORM := $(shell go env GOOS)
+PYTHON ?= python3
+EXE := $(if $(filter windows,$(PLATFORM)),.exe)
+WAILS_FLAGS ?= $(if $(filter linux,$(PLATFORM)),-tags webkit2_41)
+SERVER := build/bin/bqtraind$(EXE)
+PACKAGE := $(PYTHON) scripts/distribution.py package --platform $(PLATFORM) --arch $(ARCH)
 
-.PHONY: build dev ui tools package source notices verify check-shell check-mlx check-engine check-gguf check-training check-torch check-training-ui check-unsloth check-compression
+.PHONY: check-service-training check-independence build server dev ui tools package package-server source notices verify check-shell check-mlx check-engine check-gguf check-training check-torch check-training-ui check-unsloth check-compression
 
 build: tools ui
-	$(WAILS) build -s -trimpath
+	$(WAILS) build -s -m -trimpath $(WAILS_FLAGS)
+
+server: ui
+	mkdir -p build/bin
+	go build -trimpath -buildvcs=false -ldflags "-s -w" -o "$(SERVER)" ./cmd/bqtraind
 
 dev: tools
-	$(WAILS) dev
+	$(WAILS) dev $(WAILS_FLAGS)
 
 tools: $(WAILS)
 $(WAILS): go.mod
@@ -25,20 +34,32 @@ ui: frontend/node_modules/.bq-installed
 	npm run build --prefix frontend
 
 verify:
+ifeq ($(PLATFORM),darwin)
 	plutil -lint "$(APP)/Contents/Info.plist"
 	codesign --verify --deep --strict --verbose=1 "$(APP)"
+else
+	go version -m "build/bin/BQTrain$(EXE)"
+endif
 
-package: build
-	$(MAKE) verify
-	ditto -c -k --keepParent --sequesterRsrc "$(APP)" "build/bin/$(ARCHIVE)"
-	cd build/bin && shasum -a 256 "$(ARCHIVE)" > "$(ARCHIVE).sha256"
+package: build server
+	$(PACKAGE)
 	$(MAKE) source
 
-source:
-	python3 scripts/distribution.py source
+package-server: server
+	$(PACKAGE) --component service
 
-notices:
-	python3 scripts/distribution.py notices
+source:
+	$(PYTHON) scripts/distribution.py source
+
+notices: frontend/node_modules/.bq-installed
+	mkdir -p frontend/dist
+	touch frontend/dist/.keep
+	$(PYTHON) scripts/distribution.py notices
+
+check-independence:
+	mkdir -p frontend/dist
+	touch frontend/dist/.keep
+	$(PYTHON) -IB scripts/check_independence.py
 
 check-shell:
 	mkdir -p frontend/dist
@@ -65,6 +86,10 @@ check-compression:
 
 check-torch:
 	BQTRAIN_TORCH_TEST=1 go test -timeout=10m -count=1 -v -run '^TestTorch(TrainingObjectives|TrainingModalities|DiffusionTraining|FlowTraining)$$' ./internal/native
+
+# The standalone scheduler test uses a synthetic worker, no model or GPU.
+check-service-training: server
+	BQTRAIN_BROWSER_DISABLE_GPU=1 node scripts/smoke_web.cjs "$(SERVER)" --scheduler
 
 check-training-ui: ui
 	BQTRAIN_MLX_TEST=1 BQTRAIN_TORCH_TEST=1 BQTRAIN_UNSLOTH_TEST=1 go test -timeout=9m -count=1 -v -run '^Test(Media|Decision)?TrainingBrowser$$' .

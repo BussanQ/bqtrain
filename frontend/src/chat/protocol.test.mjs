@@ -15,7 +15,7 @@ import {
   threadSettings,
   visibleMessage,
 } from './protocol.ts'
-import { acceptEvent, appendReport, settleMessage } from './events.ts'
+import { acceptEvent, appendReport, responseStop, settleMessage } from './events.ts'
 import { extraOptions, serializeSrt } from './media.ts'
 import { sourceRef, readTranscript } from './audio.ts'
 import { readPrompts, writePrompts } from './prompts.ts'
@@ -127,7 +127,13 @@ test('媒体附件和工具轨迹按顺序重放，工具授权、知识库范�
   assert.equal(payload.messages[4].content, '工具后')
   assert.equal(payload.rag_scope.kb_id, 'k')
   assert.equal(payload.enable_tools, true)
-  assert.deepEqual(payload.enabled_tools, ['web_search', 'python', 'terminal', 'edit_file', 'search_knowledge_base'])
+  assert.deepEqual(payload.enabled_tools, [
+    'web_search',
+    'python',
+    'terminal',
+    'edit_file',
+    'search_knowledge_base',
+  ])
   assert.equal(payload.sandbox_level, 'high')
   assert.equal(payload.tool_call_timeout, settings.toolTimeout)
   assert.equal(payload.max_tool_calls_per_message, settings.toolLimit)
@@ -155,8 +161,15 @@ test('项目 MCP 允许列表只能缩小本轮选择，禁用和空列表不会
 })
 
 test('项目资料仅暂停本轮可执行工具，保留原始检索和设置', () => {
-  const original = { ...defaults(), toolsEnabled: true, mcpEnabledForChat: true, mcpChatServerIds: ['a'],
-    codeToolsEnabled: true, webFetchToolsEnabled: true, ragEnabled: true }
+  const original = {
+    ...defaults(),
+    toolsEnabled: true,
+    mcpEnabledForChat: true,
+    mcpChatServerIds: ['a'],
+    codeToolsEnabled: true,
+    webFetchToolsEnabled: true,
+    ragEnabled: true,
+  }
   const turn = localProjectTurn(original)
   const req = completionRequest({ id: 'thread', projectId: 'p' }, [message('q')], local, turn, 'run', '')
   assert.equal(turn.ragEnabled, true)
@@ -519,15 +532,32 @@ test('本机审批事件重放后保持拒绝状态，MCP 历史向模型重放�
   const answer = { ...message('answer', 'assistant'), content: [] }
   const state = { seq: 0, status: 'running' }
   const emit = (seq, payload) => acceptEvent(answer, state, raw({ type: 'chunk', seq, payload }), true)
-  const start = { type: 'tool_start', tool_name: '连接 / read', tool_call_id: 'id', approval_id: 'bqa-only',
-    awaiting_confirmation: true, arguments: { query: 'q' }, provenance: { function_name: 'mcp_alias' } }
+  const start = {
+    type: 'tool_start',
+    tool_name: '连接 / read',
+    tool_call_id: 'id',
+    approval_id: 'bqa-only',
+    awaiting_confirmation: true,
+    arguments: { query: 'q' },
+    provenance: { function_name: 'mcp_alias' },
+  }
   emit(1, start)
-  emit(2, { type: 'tool_end', tool_call_id: 'id', provenance: { function_name: 'mcp_alias', approval_outcome: 'denied' }, result: '拒绝' })
+  emit(2, {
+    type: 'tool_end',
+    tool_call_id: 'id',
+    provenance: { function_name: 'mcp_alias', approval_outcome: 'denied' },
+    result: '拒绝',
+  })
   emit(1, start)
   assert.equal(answer.content[0].pending, false)
   assert.equal(answer.content[0].isError, true)
   const refs = [{ filename: '来源', text: '摘录', url: 'https://example.invalid/source', citationId: 1 }]
-  emit(3, { type: 'tool_end', tool_call_id: 'search', tool_name: 'web_search', result: '结果\n__RAG_SOURCES__:' + JSON.stringify(refs) })
+  emit(3, {
+    type: 'tool_end',
+    tool_call_id: 'search',
+    tool_name: 'web_search',
+    result: '结果\n__RAG_SOURCES__:' + JSON.stringify(refs),
+  })
   assert.deepEqual(answer.content[1].sources, refs)
   const replay = requestMessages([answer], { ...defaults(), toolsEnabled: true }, { id: 'tool-model' })
   assert.equal(replay[0].tool_calls[0].function.name, 'mcp_alias')
@@ -535,7 +565,13 @@ test('本机审批事件重放后保持拒绝状态，MCP 历史向模型重放�
   assert.equal(replay[3].content, '结果')
   assert.doesNotMatch(JSON.stringify(replay), /bqa-only|__RAG_SOURCES__/)
   const original = { ...answer, metadata: { generationRunId: 'r', bq: { citations: refs } } }
-  const saved = settleMessage(original, answer.content, state, { id: 'r', lastEventSeq: 3, status: 'completed' }, 'fixture')
+  const saved = settleMessage(
+    original,
+    answer.content,
+    state,
+    { id: 'r', lastEventSeq: 3, status: 'completed' },
+    'fixture'
+  )
   assert.deepEqual(saved.metadata.bq.citations, refs)
 })
 
@@ -543,4 +579,111 @@ test('检索预算限制注入量并预留聊天历史和回答空间', () => {
   assert.equal(retrievalBudget(4096, 256, []), 1365)
   assert.equal(retrievalBudget(100000, 0, []), 12000)
   assert.throws(() => retrievalBudget(1024, 512, ['测试'.repeat(80)]), /上下文不足/)
+})
+
+test('电脑操作仅本轮有效，不能复用其他工具或写入对话配置', () => {
+  const s = {
+    ...defaults(),
+    computerSession: 'grant',
+    toolsEnabled: true,
+    webFetchToolsEnabled: true,
+    browserToolsEnabled: true,
+    mcpEnabledForChat: true,
+    mcpChatServerIds: ['m'],
+    fileProject: 'project',
+    projectFileAccess: 'write',
+    codeToolsEnabled: true,
+  }
+  const req = completionRequest(thread, [message('q')], local, s, 'run', '')
+  assert.deepEqual(req.enabled_tools, ['computer'])
+  assert.equal(req.computer_session, 'grant')
+  assert.equal(req.mcp_enabled, false)
+  assert.equal(req.project_file_access, undefined)
+  assert.equal(req.sandbox_attachments, undefined)
+  assert.equal(req.mcp_server_ids, undefined)
+  assert.equal(threadSettings(s).computerSession, undefined)
+  assert.equal(restoreSettings(defaults(), s).computerSession, undefined)
+})
+
+test('工具调用次数为零时禁用工具，重试或去重不改变权限', () => {
+  const turn = (s) => completionRequest(thread, [message('user')], local, s, 'id', '')
+  const options = {
+    ...defaults(),
+    toolsEnabled: true,
+    codeToolsEnabled: true,
+    nudgeTools: true,
+    dedupTools: true,
+    healTools: true,
+    toolLimit: 0,
+    waitForTools: true,
+  }
+  const disabled = turn(options)
+  assert.equal(disabled.enable_tools, false)
+  assert.deepEqual(disabled.enabled_tools, [])
+  assert.equal(disabled.computer_session, undefined)
+  const value = restoreSettings(defaults(), threadSettings({ ...options, unlimitedTools: true }))
+  const active = turn(value)
+  assert.equal(active.unlimited_tool_calls, true)
+  assert.equal(active.wait_for_tools, true)
+  assert.equal(active.auto_heal_tool_calls, true)
+  assert.equal(active.nudge_tool_calls, true)
+  assert.equal(active.deduplicate_tool_calls, true)
+  assert.equal(active.confirm_tool_calls, true)
+  assert.equal(active.sandbox_level, 'high')
+})
+
+test('引用与备注只按原始文本进入草稿，保留多行引用的边界', async () => {
+  const { quoteMessage } = await import('./quotes.ts')
+  assert.equal(quoteMessage('  draft  ', []), '  draft  ')
+  const a = [
+    { id: 'private-source', text: 'first\r\nsecond\n\nlast', comment: ' 确认 ' },
+    { id: 'other', text: '> nested', comment: '' },
+  ]
+  const body = quoteMessage('请解释', a)
+  assert.equal(body, '> first\n> second\n> \n> last\n\n确认\n\n> > nested\n\n请解释')
+  const payload = completionRequest(thread, [message('q', 'user', null, body)], local, defaults(), 'run', '')
+  assert.ok(!JSON.stringify(payload).includes('private-source'))
+  assert.ok(JSON.stringify(payload).includes('确认'))
+})
+
+test('受信任文件夹只应用在当前本机模型，不存入会话或外发工具结果', () => {
+  const settings = { ...defaults(), toolsEnabled: true, codeToolsEnabled: true, trustedFolder: 'session-folder' }
+  const make = (target, messages = [message('q')]) =>
+    completionRequest(thread, messages, target, settings, 'request', '')
+  assert.equal(make(local).trusted_folder, 'session-folder')
+  assert.ok(make(local).enabled_tools.includes('trusted_run'))
+  assert.equal(threadSettings(settings).trustedFolder, undefined)
+  assert.equal(localProjectTurn(settings).trustedFolder, undefined)
+  const saved = message('r', 'assistant', 'q', 'text')
+  saved.content.push({
+    type: 'tool-call',
+    toolName: 'trusted_read',
+    toolCallId: 'x',
+    result: 'fixture-private-file',
+  })
+  const outgoing = make(remote, [message('q'), saved, message('last')])
+  assert.equal(outgoing.trusted_folder, undefined)
+  assert.ok(!JSON.stringify(outgoing).includes('fixture-private-file'))
+  assert.ok(!outgoing.enabled_tools.includes('trusted_read'))
+})
+
+test('temporary replies keep stop causes distinct with and without usage', () => {
+  const m = message('a', 'assistant'),
+    state = { status: 'running', seq: 0 }
+  acceptEvent(
+    m,
+    state,
+    JSON.stringify({ choices: [{ finish_reason: 'length' }], usage: { prompt_tokens: 28, completion_tokens: 4 } }),
+    false
+  )
+  assert.equal(responseStop(m.content, state, 32), 'context_window')
+  assert.equal(responseStop(m.content, state, 33), 'length')
+  assert.equal(responseStop(m.content, state), 'length')
+  assert.equal(responseStop([...m.content, { type: 'tool-call' }], state, 31), 'length')
+  acceptEvent(m, state, JSON.stringify({ quote_cut: true, choices: [{ finish_reason: 'stop' }] }), false)
+  assert.equal(responseStop(m.content, state), 'quote_cut')
+  assert.equal(responseStop([{ type: 'reasoning', text: 'only thoughts' }], state), 'empty')
+  assert.equal(responseStop([{ type: 'tool-call' }], state), undefined)
+  assert.equal(responseStop([{ type: 'audio' }], { finish: 'stop' }), undefined)
+  assert.equal(responseStop([], { finish: 'content_filter' }), 'content_filter')
 })

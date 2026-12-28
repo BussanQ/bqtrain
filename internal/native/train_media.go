@@ -26,7 +26,9 @@ func (s *Service) mediaPresets(r *http.Request, m M) (M, error) {
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
 	const key = "bq_training_presets"
-	settings := obj(s.get(key, M{"activePreset": "Default", "currentParams": M{}, "customPresets": []any{}, "saved": false}))
+	settings := obj(
+		s.get(key, M{"activePreset": "Default", "currentParams": M{}, "customPresets": []any{}, "saved": false}),
+	)
 	if r.Method == "GET" {
 		return settings, nil
 	}
@@ -56,52 +58,20 @@ func (s *Service) mediaPresets(r *http.Request, m M) (M, error) {
 	return settings, s.set(key, settings)
 }
 
-type mediaFamily struct {
-	name, label, repo string
-	resolution        int
+func validateDiffusionReview(f mediaFamily, m M) error {
+	if f.name == "moss-image" {
+		grant, ok := m["_code_review"].(*codeReview)
+		if !ok || grant.Files["pipeline_moss_image.py"] == "" || grant.Files["model_index.json"] == "" {
+			return errReview
+		}
+	} else if m["trust_remote_code"] == true {
+		return errReview
+	}
+	return nil
 }
 
-var mediaFamilies = []mediaFamily{
-	{"sdxl", "SDXL", "stabilityai/stable-diffusion-xl-base-1.0", 1024},
-	{"sd15", "SD 1.5", "stable-diffusion-v1-5/stable-diffusion-v1-5", 512},
-	{"sd3", "Stable Diffusion 3.5", "stabilityai/stable-diffusion-3.5-medium", 1024},
-	{"flux", "FLUX.1", "black-forest-labs/FLUX.1-dev", 1024},
-	{"wan", "Wan 2.1", "Wan-AI/Wan2.1-T2V-1.3B-Diffusers", 480},
-}
-
-func diffusionFamily(f mediaFamily) M {
-	video := f.name == "wan"
-	label := "DiT"
-	if f.name == "sd15" || f.name == "sdxl" {
-		label = "UNet"
-	}
-	defaults := M{
-		"resolution":       f.resolution,
-		"train_batch_size": 1,
-		"mixed_precision":  "no",
-		"base_precision":   "bf16",
-		"cache_latents":    false,
-	}
-	item := M{
-		"name":                  f.name,
-		"label":                 f.label,
-		"base_repos":            []string{f.repo},
-		"default_base":          f.repo,
-		"precision_modes":       []string{},
-		"recommended_precision": "bf16",
-		"supports_bucketing":    true,
-		"supports_checkpoints":  true,
-		"supports_samples":      !video,
-		"is_video":              video,
-		"params":                label,
-		"defaults":              defaults,
-		"gated":                 f.name == "flux" || f.name == "sd3",
-		"vram_note":             "使用 Diffusers 训练 " + label + " LoRA。建议为完整基座准备足够的显存或内存。",
-	}
-	if video {
-		item["note"] = "支持单个 Transformer 的 Wan 2.1 文生视频模型。使用每段素材开头的指定帧数，所有帧采用相同的变换。"
-	}
-	return item
+func trainingSampleFile(file string) bool {
+	return trainingImage(file) || trainingClip(file) && strings.HasSuffix(file, ".mp4")
 }
 func trainingClip(name string) bool {
 	if !workspaceBaseName(name) || strings.HasPrefix(name, ".") {
@@ -436,56 +406,79 @@ func uploadTrainingImages(w http.ResponseWriter, r *http.Request, root *os.Root)
 	return meta, e
 }
 func (s *Service) validateDiffusion(m M) error {
-	family := str(m, "model_family")
-	if family == "" {
-		base := str(m, "base_model")
-		identify := strings.ToLower(filepath.Base(base))
-		if filepath.IsAbs(base) {
-			identify += " " + strings.ToLower(str(configAt(join(base, "model_index.json")), "_class_name"))
-		}
-		switch {
-		case strings.Contains(identify, "sdxl"),
-			strings.Contains(identify, "diffusionxl"),
-			strings.Contains(identify, "diffusion-xl"):
-			family = "sdxl"
-		case strings.Contains(identify, "sd15"),
-			strings.Contains(identify, "diffusion-v1"),
-			strings.Contains(identify, "stablediffusionpipeline"):
-			family = "sd15"
-		case strings.Contains(identify, "sd3"), strings.Contains(identify, "diffusion-3"), strings.Contains(identify, "diffusion3"):
-			family = "sd3"
-		case strings.Contains(identify, "flux"):
-			family = "flux"
-		case strings.Contains(identify, "wan"):
-			family = "wan"
-		}
-		m["model_family"] = family
+	f := familyByID(str(m, "model_family"))
+	if str(m, "model_family") == "" {
+		f = detectDiffusionFamily(str(m, "base_model"))
+		m["model_family"] = f.name
 	}
-	if !slices.ContainsFunc(mediaFamilies, func(v mediaFamily) bool { return v.name == family }) {
+	if f.name == "" {
 		return errors.New("请选择支持的扩散模型系列")
 	}
-	scale := 16
-	if family == "sdxl" || family == "sd15" {
-		scale = 8
+	if n := num(m, "resolution"); n < 64 || n > 2048 || n%f.multiple != 0 {
+		return fmt.Errorf("训练分辨率须为 64 到 2048 之间的 %d 的倍数", f.multiple)
 	}
-	if n := num(m, "resolution"); n < 64 || n > 2048 || n%scale != 0 {
-		return errors.New("无效训练分辨率，请检查模型系列要求")
-	}
-	if num(m, "num_gpus") > 1 {
-		return errors.New("当前扩散训练仅支持单个设备")
-	}
-	if family == "wan" {
+	if f.video() {
 		if m["num_frames"] == nil {
-			m["num_frames"] = 17
+			m["num_frames"] = obj(diffusionFamily(f)["defaults"])["num_frames"]
 		}
 		n := num(m, "num_frames")
-		if n < 5 || n > 129 || (n-1)%4 != 0 || m["num_frames"] != float64(n) && m["num_frames"] != n {
-			return errors.New("视频训练需要 5 至 129 帧，帧数应为 4 的倍数加 1")
-		}
-		if num(m, "sample_every") > 0 {
-			return errors.New("视频训练不支持过程样图")
+		if !f.validFrames(n) || m["num_frames"] != float64(n) && m["num_frames"] != n {
+			return fmt.Errorf("视频训练支持 %d 到 129 帧，帧数从 %d 开始每次增加 %d", f.first, f.first, f.cadence)
 		}
 	}
+	if n := num(m, "sample_every"); n > 0 {
+		prompts := list(m["sample_prompts"])
+		if len(prompts) == 0 {
+			return errors.New("请填写采样提示词或关闭定期预览")
+		}
+		for _, v := range prompts {
+			text, ok := v.(string)
+			if !ok || strings.TrimSpace(text) == "" || len(text) > 16384 {
+				return errors.New("无效采样提示词")
+			}
+		}
+	}
+	switch str(m, "base_precision") {
+	case "", "bf16":
+	case "nf4", "int8":
+		if s.training.backend(m) != "cuda" {
+			return errors.New("NF4 和 INT8 扩散训练需要支持 bitsandbytes 的 CUDA 设备")
+		}
+	default:
+		return errors.New("扩散模型精度无效")
+	}
+	if x := m["block_swap"]; x != nil && x != "off" && x != float64(0) {
+		if x != "auto" {
+			if err := validateRange(m, "block_swap", 1, 1024, true); err != nil {
+				return err
+			}
+		}
+		if m["gradient_checkpointing"] != true || str(m, "base_precision") != "bf16" || s.training.backend(m) == "cpu" ||
+			f.multiple == 8 {
+			return errors.New("层交换需在加速卡上使用非量化的 DiT 并开启梯度检查点")
+		}
+	}
+	if str(m, "compile_transformer") == "on" && m["block_swap"] != nil && m["block_swap"] != "off" &&
+		m["block_swap"] != float64(0) {
+		return errors.New("请在层交换与编译中选择一种")
+	}
+	if mod := m["lora_target_modules"]; mod != nil {
+		arr, ok := mod.([]any)
+		if !ok || len(arr) > 128 {
+			return errors.New("请使用 LoRA 模块名称列表")
+		}
+		for _, k := range arr {
+			if v, ok := k.(string); !ok || strings.TrimSpace(v) == "" || len(v) > 256 {
+				return errors.New("无效的 LoRA 模块名称")
+			}
+		}
+	}
+	if e := validateDiffusionReview(f, m); e != nil {
+		return e
+	}
+	m["_pipeline"] = f.pipeline
+	m["_video"] = f.video()
+	m["_multiple"] = f.multiple
 	name := str(m, "data_dir")
 	if !filepath.IsAbs(name) {
 		if !workspaceBaseName(name) {
@@ -515,7 +508,8 @@ func (s *Service) trainingSample(w http.ResponseWriter, r *http.Request, id stri
 	}
 	run := obj(row["run"])
 	file := r.URL.Query().Get("path")
-	if !trainingImage(file) || !slices.ContainsFunc(list(run["samples"]), func(x any) bool { return obj(x)["path"] == file }) {
+	if !trainingSampleFile(file) ||
+		!slices.ContainsFunc(list(run["samples"]), func(x any) bool { return obj(x)["path"] == file }) {
 		return nil, pass
 	}
 	dir, e := s.libraryDefaultDir("fineTunes", false)

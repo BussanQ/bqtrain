@@ -103,7 +103,9 @@ def dataset(c, evaluation=False):
         ds = s3_dataset(c["s3_config"])
     else:
         name = c.get("dataset_local_path") or c["hf_dataset"]
-        ds = load_dataset(name, c.get("subset") or None, split=split, streaming=stream)
+        revision = c.get("_verified_dataset_revision")
+        options = {"revision": revision} if revision else {}
+        ds = load_dataset(name, c.get("subset") or None, split=split, streaming=stream, **options)
     if not evaluation:
         start = c.get("dataset_slice_start") or 0
         end = c.get("dataset_slice_end")
@@ -167,9 +169,7 @@ def messages(row, c):
 
 
 def tokens(row, c, tokenizer):
-    raw = (
-        c.get("is_cpt") or c.get("training_type") == "Continued Pretraining" or c.get("format_type") == "raw"
-    )
+    raw = c.get("is_cpt") or c.get("training_type") == "Continued Pretraining" or c.get("format_type") == "raw"
     turns = [] if raw else messages(row, c)
     mask = bool(turns and c.get("train_on_completions"))
     if turns:
@@ -217,7 +217,7 @@ def preview(c):
 
     source, gguf = gguf_location(c)
     tok = AutoTokenizer.from_pretrained(
-        source, trust_remote_code=False, **({"gguf_file": gguf} if gguf else {})
+        source, trust_remote_code=bool(c.get("_reviewed")), **({"gguf_file": gguf} if gguf else {})
     )
     n = min(max(1, c.get("num_samples", 3)), 12)
     source = [{"text": c["text"]}] if c.get("text") else dataset(c)

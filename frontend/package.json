@@ -14,11 +14,17 @@
     "echarts": "^6.0.0",
     "lucide-vue-next": "^0.577.0",
     "marked": "^17.0.1",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
     "vue": "^3.5.25"
   },
   "devDependencies": {
+    "@babel/parser": "7.29.21",
     "@types/node": "^24.10.0",
     "@vitejs/plugin-vue": "^6.0.2",
+    "@vue/compiler-sfc": "3.5.48",
+    "esbuild": "0.28.2",
+    "magic-string": "0.30.21",
     "typescript": "~5.9.3",
     "vite": "^7.3.0",
     "vue-tsc": "^3.2.4"

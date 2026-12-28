@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import {
   ArrowRight,
@@ -13,6 +14,9 @@ import {
   LoaderCircle,
   RotateCw,
 } from 'lucide-vue-next'
+import { useCapacity } from './useCapacity'
+import { fitsRepo } from './capacity'
+import { chatDisplay } from '../chat/conversation'
 import { navigate } from '../api'
 import { errorText, fmtCount, repoId, taskName, tasks, type HubRecord, type Kind } from './catalog'
 import { hubSource, searchHub, type HubSource } from './hub'
@@ -22,6 +26,10 @@ const emit = defineEmits<{ select: [record: HubRecord] }>()
 const isModels = computed(() => props.kind === 'models')
 const source = ref<HubSource>()
 const records = ref<HubRecord[]>([])
+const capacity = useCapacity()
+const matching = computed(() =>
+  isModels.value && chatDisplay.fitOnly ? records.value.filter((r) => fitsRepo(capacity.value, r)) : records.value
+)
 const search = ref(props.initialQuery || '')
 const author = ref('')
 const task = ref('')
@@ -61,7 +69,7 @@ const modelFilters: Record<string, string> = {
 }
 function tags(item: HubRecord) {
   return [
-    item.pipeline_tag && taskName(item.pipeline_tag),
+    item.pipeline_tag && translateUI(taskName(item.pipeline_tag)),
     item.library_name,
     ...(item.tags || []).filter(
       (tag) =>
@@ -130,7 +138,7 @@ async function fetchPage(append = false) {
     page.value = result.page
     cursor.value = result.cursor
   } catch (e) {
-    if (!request.signal.aborted) error.value = '目录查询失败。' + errorText(e)
+    if (!request.signal.aborted) error.value = translateUI('目录查询失败。') + errorText(e)
   } finally {
     clearTimeout(timeout)
     if (controller === request && timedOut) error.value = '请求超时，请重试或切换仓库源。'
@@ -214,14 +222,18 @@ onBeforeUnmount(stop)
       </button>
     </form>
     <div v-if="showFilters" class="tools">
+      <label v-if="isModels" class="row">
+        <input v-model="chatDisplay.fitOnly" type="checkbox" />
+        隐藏已知超出容量的模型
+      </label>
       <select v-if="isModels" v-model="task" aria-label="任务类型" @change="fetchPage()">
         <option value="">全部任务</option>
-        <option v-for="(label, value) in tasks" :key="value" :value="value">{{ label }}</option>
+        <option v-for="(label, value) in tasks" :key="value" :value="value">{{ translateUI(label) }}</option>
       </select>
       <select v-model="filter" aria-label="标签" @change="fetchPage()">
         <option value="">全部标签</option>
         <option v-for="(label, value) in isModels ? modelFilters : datasetFilters" :key="value" :value="value">
-          {{ label }}
+          {{ translateUI(label) }}
         </option>
       </select>
       <label class="search-field">
@@ -238,7 +250,7 @@ onBeforeUnmount(stop)
     </div>
     <div v-if="error" class="error-box">
       <AlertTriangle :size="16" />
-      <span class="push">{{ error }}</span>
+      <span class="push">{{ translateUI(error) }}</span>
       <button class="link" @click="fetchPage()">重试</button>
     </div>
     <div v-if="busy && !records.length" class="empty">
@@ -252,7 +264,10 @@ onBeforeUnmount(stop)
       <button class="secondary" @click="resetFilters">清除筛选</button>
     </div>
     <div v-else class="results">
-      <button class="repo" v-for="item in records" :key="item.id" :title="item.id" @click="emit('select', item)">
+      <button v-if="matching.length < records.length" @click="chatDisplay.fitOnly = false">
+        已按设备容量隐藏 {{ records.length - matching.length }} 个仓库 · 全部显示
+      </button>
+      <button class="repo" v-for="item in matching" :key="item.id" :title="item.id" @click="emit('select', item)">
         <span class="repo-top">
           <span class="mark"><component :is="isModels ? Box : Database" :size="18" /></span>
           <span class="push">

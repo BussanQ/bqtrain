@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, ref, onActivated, onMounted, watch } from 'vue'
 import {
   Archive,
@@ -303,7 +304,7 @@ onActivated(() => {
     <nav class="tabs" aria-label="模型库">
       <button v-for="item in tabs" :key="item.id" :class="{ chosen: tab === item.id }" @click="tab = item.id">
         <component :is="item.icon" :size="16" />
-        {{ item.label }}
+        {{ translateUI(item.label) }}
         <em v-if="item.id === 'downloads' && working.length">{{ working.length }}</em>
       </button>
     </nav>
@@ -341,7 +342,7 @@ onActivated(() => {
         </label>
         <select v-model="source" aria-label="来源">
           <option value="">全部来源</option>
-          <option v-for="v in sourceOptions" :key="v" :value="v">{{ sources[v] || v }}</option>
+          <option v-for="v in sourceOptions" :key="v" :value="v">{{ translateUI(sources[v] || v) }}</option>
         </select>
         <select v-model="format" aria-label="格式">
           <option value="">全部格式</option>
@@ -409,7 +410,9 @@ onActivated(() => {
             <div class="meta">
               <span class="pill">{{ row.model_format.toUpperCase() }}</span>
               <span v-if="row.engine" :title="row.engine_reason">{{ row.engine }}</span>
-              <span v-if="row.context_length">上下文 {{ row.context_estimated ? '约' : '' }}{{ row.context_length.toLocaleString() }}</span>
+              <span v-if="row.context_length">
+                上下文 {{ row.context_estimated ? '约' : '' }}{{ row.context_length.toLocaleString() }}
+              </span>
               <span v-if="systemRows.has(localKey(row))" class="pill">系统模型</span>
               <span v-if="row.partial" class="pill pending">
                 {{ row.companion_prefetch ? '依赖文件' : '部分下载' }}
@@ -418,7 +421,7 @@ onActivated(() => {
                 其他 Hub 缓存
               </span>
               <span v-else>{{ sources[row.source] || row.source }}</span>
-              <span v-if="row.task">{{ taskName(row.task) }}</span>
+              <span v-if="row.task">{{ translateUI(taskName(row.task)) }}</span>
               <span v-if="row.format_variant">{{ row.format_variant }}</span>
             </div>
           </div>
@@ -477,9 +480,7 @@ onActivated(() => {
       @select="showRemote"
     />
     <Downloads v-else-if="tab === 'downloads'" :queue="queue" />
-    <Engines v-else-if="route.page === 'models'"
-      :key="engine?.base"
-      @changed="refresh" />
+    <Engines v-else-if="route.page === 'models'" :key="engine?.base" @changed="refresh" />
     <ModelDialog
       v-if="selected"
       :model="selected"

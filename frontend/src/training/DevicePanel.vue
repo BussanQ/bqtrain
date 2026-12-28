@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { temperature } from '../formatting.ts'
 import { Cpu, Gauge, Thermometer, Zap } from 'lucide-vue-next'
 import type { Hardware } from './config'
 import { fmt, pct } from './metrics'
@@ -36,7 +37,7 @@ defineProps<{ hardware?: Hardware; name?: string; device: string; free?: number 
           </span>
           <span v-if="gpu.temperature_c != null" title="温度">
             <Thermometer :size="14" />
-            {{ fmt(gpu.temperature_c, 1) }}°C
+            {{ temperature(gpu.temperature_c) }}
           </span>
           <span v-if="gpu.power_draw_w != null" title="功率">
             <Zap :size="14" />

@@ -1,0 +1,138 @@
+const assert = require('node:assert/strict')
+module.exports = async function (page, state, requests, errors) {
+  page.setDefaultTimeout(6500)
+  const btn = (name, scope = page) => scope.getByRole('button', { name, exact: true })
+  const dlg = page.getByRole('dialog')
+  const nav = (title) => page.locator('.nav-btn[title="' + title + '"]')
+  const mod = state.platform === 'darwin' ? 'Meta' : 'Control'
+  const field = page.getByLabel('消息内容', { exact: true })
+  const key = (id) => page.locator('[data-command="' + id + '"]')
+  const bind = async (id, combo, change = false) => {
+    await key(id)
+      .locator(change ? '.key button:first-child' : 'button[title^="添加快捷键"]')
+      .first()
+      .click()
+    const request = page.waitForResponse(
+      (r) => r.url().includes('settings/shortcuts') && r.request().method() === 'PUT'
+    )
+    await page.keyboard.press(combo)
+    assert.ok((await request).ok())
+    await key(id).locator('kbd').first().waitFor()
+  }
+  await page.evaluate(async (base) => {
+    const put = async (path, body) => {
+      const response = await fetch(base + '/api/' + path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+      if (!response.ok) throw Error(await response.text())
+    }
+    await put('chat/projects', { id: 'suite-project', name: '切换项目示例' })
+    for (const id of ['alpha', 'beta'])
+      await put('chat/threads', { id, title: id, modelType: 'base', createdAt: Date.now(), updatedAt: Date.now() })
+  }, state.base)
+  await nav('设置').click()
+  await btn('键盘快捷键').click()
+  await key('newChat').waitFor()
+  assert.ok((await page.locator('[data-command]').count()) >= 69)
+  await bind('openCommandPalette', mod + '+Shift+Y', true)
+  await key('renameChat').locator('button[title^="添加快捷键"]').click()
+  await page.keyboard.press(mod + '+Shift+Y')
+  await page.getByText(/已用于「打开命令面板」/).waitFor()
+  await btn('取消录制').click()
+  await bind('renameChat', mod + '+Shift+L')
+  await bind('selectAllChats', mod + '+Shift+A')
+  await bind('markChatUnread', mod + '+Shift+U')
+  await bind('openSidePanelPlan', mod + '+Shift+J')
+  await btn('按键查找').click()
+  await page.getByLabel('按键查找', { exact: true }).click()
+  await page.keyboard.press(mod + '+Shift+L')
+  assert.equal(await page.locator('[data-command]').count(), 1)
+  await btn('按名称查找').click()
+  await btn('对话与记忆').click()
+  await page.getByLabel('发送方式').selectOption('multiline')
+  await page.getByLabel('在输入框上方预览 Markdown').check()
+  await page.getByLabel(/将富文本中的格式/).check()
+  await page.keyboard.press(mod + '+f')
+  await page.getByLabel('查找页面文字').fill('草稿')
+  await page.waitForFunction(() => document.querySelector('.page-find span')?.innerText.startsWith('1 /'))
+  await page.keyboard.press('Escape')
+  await page.reload()
+  await field.waitFor()
+  await page.keyboard.press(mod + '+k')
+  assert.equal(await page.locator('.palette').count(), 0)
+  await page.keyboard.press(mod + '+Shift+Y')
+  await page.locator('.palette').waitFor()
+  await page.keyboard.press('Escape')
+  await field.fill('第一行\n第二行')
+  await field.press('End')
+  await field.press('Enter')
+  assert.equal(await field.inputValue(), '第一行\n第二行\n')
+  await field.fill('测试中文')
+  const ignored = await field.evaluate((el) =>
+    el.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true })
+    )
+  )
+  assert.equal(ignored, true)
+  await field.fill('')
+  await field.evaluate((el) => {
+    const data = new DataTransfer()
+    data.setData(
+      'text/html',
+      '<p><b>加粗文字</b> <a href="javascript:bad()">链接</a></p><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr></table><img src="https://example.invalid/should-not-load"/>'
+    )
+    el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: data }))
+  })
+  const pasted = await field.inputValue()
+  assert.ok(
+    pasted.includes('**加粗文字**') && pasted.includes('| 1 | 2 |') && !pasted.includes('javascript:'),
+    pasted
+  )
+  await page.locator('.draft-preview strong').waitFor()
+  await field.fill('')
+  await page.keyboard.press(mod + '+Shift+H')
+  await dlg.getByTitle('alpha', { exact: true }).click()
+  await dlg.waitFor({ state: 'hidden' })
+  await btn('切换项目').click()
+  await dlg.getByLabel('搜索项目').fill('示例')
+  await btn('切换项目示例', dlg).click()
+  await btn('确认', dlg).click()
+  await dlg.waitFor({ state: 'hidden' })
+  assert.ok((await btn('切换项目').innerText()).includes('切换项目示例'))
+  await page.keyboard.press(mod + '+Shift+L')
+  await page.getByLabel('对话新标题').fill('已重命名')
+  await btn('确认', dlg).click()
+  await dlg.waitFor({ state: 'hidden' })
+  await page.keyboard.press(mod + '+Shift+J')
+  await page.getByPlaceholder('添加待办…').waitFor()
+  await page.getByTitle('关闭对话侧栏').click()
+  await page.keyboard.press(mod + '+Shift+H')
+  await dlg.getByTitle('已重命名', { exact: true }).waitFor()
+  await page.keyboard.press(mod + '+Shift+A')
+  await dlg.getByText('选中 2 条', { exact: true }).waitFor()
+  await page.keyboard.press(mod + '+Shift+U')
+  await page.waitForFunction(() => document.querySelectorAll('.conversation .badge').length === 2)
+  await btn('多选', dlg).click()
+  await btn('全选', dlg).click()
+  await dlg.getByLabel('批量移动到项目').selectOption({ label: '移出项目' })
+  const moved = page.waitForResponse(
+    (r) => r.url().endsWith('/api/chat/threads') && r.request().method() === 'PATCH'
+  )
+  await btn('移动所选', dlg).click()
+  assert.deepEqual((await (await moved).json()).moved, ['alpha'])
+  await btn('多选', dlg).click()
+  await btn('全选', dlg).click()
+  await page.keyboard.press('Escape')
+  await btn('多选', dlg).waitFor()
+  await page.keyboard.press('Escape')
+  await nav('设置').click()
+  await btn('键盘快捷键').click()
+  await btn('全部重置').click()
+  await page.waitForFunction(() =>
+    document.querySelector('[data-command=openCommandPalette] kbd')?.textContent.includes('K')
+  )
+  assert.deepEqual(errors, [])
+  console.log('Shortcut recorder, keyboard, IME, clipboard, Markdown preview and bulk history verified')
+}

@@ -17,6 +17,10 @@ func TestDesktopAgentBrowser(t *testing.T) {
 	if os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
 		t.Skip("requires Playwright")
 	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("BQTRAIN_PYTHON", "")
+	t.Setenv("HF_HUB_CACHE", "")
+	t.Setenv("OLLAMA_MODELS", "")
 	var searches atomic.Int32
 	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body data
@@ -31,7 +35,10 @@ func TestDesktopAgentBrowser(t *testing.T) {
 			messages := body["messages"].([]any)
 			last := messages[len(messages)-1].(data)
 			if last["content"] == "fixture search" {
-				fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"fixture-id","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"sample\"}"}},{"id":"lookup","type":"function","function":{"name":"search_knowledge_base","arguments":"{\"query\":\"星云灯塔\"}"}}]},"finish_reason":"tool_calls"}]}`)
+				fmt.Fprint(
+					w,
+					`{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"fixture-id","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"sample\"}"}},{"id":"lookup","type":"function","function":{"name":"search_knowledge_base","arguments":"{\"query\":\"星云灯塔\"}"}}]},"finish_reason":"tool_calls"}]}`,
+				)
 			} else if last["role"] == "tool" {
 				if last["tool_call_id"] == "lookup" && (!strings.Contains(last["content"].(string), "星云灯塔坐标在南岸") || messages[len(messages)-2].(data)["tool_call_id"] != "fixture-id") {
 					t.Error("retrieval pairing or budget")
@@ -49,11 +56,18 @@ func TestDesktopAgentBrowser(t *testing.T) {
 				t.Error("query missing")
 			}
 			searches.Add(1)
-			fmt.Fprint(w, `{"results":[{"title":"Fixture source","url":"https://example.invalid/fixture","content":"answer"}]}`)
+			fmt.Fprint(
+				w,
+				`{"results":[{"title":"Fixture source","url":"https://example.invalid/fixture","content":"answer"}]}`,
+			)
 		case "/mcp":
 			result := data{"protocolVersion": "2025-03-26"}
 			if body["method"] == "tools/list" {
-				result = data{"tools": []data{{"name": "fixture_read", "description": "synthetic tool", "inputSchema": data{"type": "object"}}}}
+				result = data{
+					"tools": []data{
+						{"name": "fixture_read", "description": "synthetic tool", "inputSchema": data{"type": "object"}},
+					},
+				}
 			}
 			json.NewEncoder(w).Encode(data{"id": body["id"], "jsonrpc": "2.0", "result": result})
 		default:
@@ -63,8 +77,19 @@ func TestDesktopAgentBrowser(t *testing.T) {
 	defer endpoint.Close()
 	t.Setenv("BQ_TEST_ENDPOINT", endpoint.URL)
 	a := localApp(t, t.TempDir(), hostenv.Config{Tools: true})
-	call(t, a, "/api/providers/", "POST", data{"display_name": "fixture", "provider_type": "custom", "base_url": endpoint.URL + "/v1", "manual_models": []string{"agent-test"}})
-	call(t, a, "/api/chat/settings", "PUT", data{"inferenceParams": data{"toolsEnabled": true, "webFetchToolsEnabled": true, "permissionMode": "ask", "maxTokens": 80}})
+	call(
+		t,
+		a,
+		"/api/providers/",
+		"POST",
+		data{
+			"display_name":  "fixture",
+			"provider_type": "custom",
+			"base_url":      endpoint.URL + "/v1",
+			"manual_models": []string{"agent-test"},
+		},
+	)
+	call(t, a, "/api/chat/settings", "PUT", data{"inferenceParams": data{"maxTokens": 80}})
 	browserFixture(t, a, "agent")
 	if a.State().PID != 0 || searches.Load() != 2 {
 		t.Fatalf("training worker started or unapproved search: %d", searches.Load())

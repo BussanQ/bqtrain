@@ -6,7 +6,7 @@ def loader_options(c, source, gguf, full, checkpointing, local_rank):
         model_name=source,
         max_seq_length=c.get("max_seq_length", 2048),
         full_finetuning=full,
-        trust_remote_code=False,
+        trust_remote_code=bool(c.get("_reviewed")),
         load_in_4bit=bool(not full and c.get("load_in_4bit")),
         device_map={"": local_rank},
         use_gradient_checkpointing=checkpointing,
@@ -37,7 +37,7 @@ def loader_options(c, source, gguf, full, checkpointing, local_rank):
         if c["offload_layers"]:
             options["prefetch_depth"] = c.get("prefetch_depth", 2)
     selected = c.get("gpu_ids") or [0]
-    if c.get("parallel_mode") != "ddp":
+    if c.get("parallel_mode") in (None, "", "auto", "single", "layer_split", "device_map"):
         limits = c.get("offload_vram_gb_per_device") or []
         budgets = [limits[i] if i < len(limits) else c.get("offload_vram_gb") for i in selected]
         memory = {i: f"{max(1, int(limit * 1024))}MiB" for i, limit in enumerate(budgets) if limit}

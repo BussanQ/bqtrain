@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { onMounted, ref } from 'vue'
 import {
   AlertCircle,
@@ -145,11 +146,13 @@ onMounted(() => {
           <h3 :title="job.input.repo_id" class="truncate">{{ job.input.repo_id }}</h3>
           <div class="meta">
             <span :class="{ ok: job.state === 'complete', bad: job.state === 'error' }">
-              {{ status[job.state] }}
+              {{ translateUI(status[job.state]) }}
             </span>
             <span v-if="job.input.gguf_variant">{{ job.input.gguf_variant }}</span>
             <span v-if="job.input.scope_id">{{ job.input.scope_id }}</span>
-            <span v-if="job.input.hub_source">{{ job.input.hub_source === 'modelscope' ? 'ModelScope' : 'Hugging Face' }}</span>
+            <span v-if="job.input.hub_source">
+              {{ job.input.hub_source === 'modelscope' ? 'ModelScope' : 'Hugging Face' }}
+            </span>
             <span v-if="job.transport">{{ job.transport.toUpperCase() }}</span>
             <span v-if="job.attempt && job.attempt > 1">第 {{ job.attempt }} 次尝试</span>
             <span v-if="job.retries">已重试 {{ job.retries }} 次</span>

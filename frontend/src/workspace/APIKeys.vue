@@ -1,12 +1,16 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
+import { dayOnly } from '../formatting.ts'
 import { onDeactivated, ref } from 'vue'
 import { Copy, Eye, EyeOff, KeyRound, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { api, copy, confirmAction, navigate, notify } from '../api'
 import { date, useAction, useLoad } from './common'
 import Sheet from './Sheet.vue'
 import Blank from './Blank.vue'
-const root = '/api/auth/api-keys'
-type Scope = 'inference'
+import { user, browserMode } from '../web'
+const ownKeys = user.value?.owner === false
+const root = ownKeys ? '/api/auth/member-keys' : '/api/auth/api-keys'
+type Scope = 'inference' | 'full'
 type Key = {
   id: number
   name: string
@@ -27,7 +31,7 @@ const endpoint = ref('')
 const loadedModels = ref<string[]>([])
 const grantModels = ref<string[]>([])
 const limited = ref(false)
-const accessLabels = { inference: '仅本机推理' }
+const accessLabels = { inference: '仅推理', full: '完整工具权限' }
 const modal = ref(''),
   selected = ref<Key>(),
   secret = ref(''),
@@ -40,7 +44,7 @@ const { reload, error, loading } = useLoad(async () => {
   const data = await api(root)
   items.value = data.api_keys
   members.value = data.accounts
-  endpoint.value = data.endpoint
+  endpoint.value = browserMode ? location.origin + '/v1' : data.endpoint
   loadedModels.value = data.models
 })
 function close() {
@@ -62,7 +66,20 @@ function save() {
   perform(async () => {
     const k = selected.value
     if (limited.value && !grantModels.value.length) throw new Error('请勾选此密钥可用的模型')
-    const body = { name: title.value.trim(), access: scope.value, models: limited.value ? grantModels.value : [] }
+    if (
+      scope.value === 'full' &&
+      !(await confirmAction(
+        '此密钥能使用全部已授权模型及已发布的 MCP 工具，包括下载、训练、导出和取消任务。请仅交给受信任的客户端。',
+        '授予完整工具权限？'
+      ))
+    )
+      return
+    const body = {
+      name: title.value.trim(),
+      access: scope.value,
+      confirm_full: scope.value === 'full',
+      models: limited.value ? grantModels.value : [],
+    }
     if (k) {
       await api(root + '/' + k.id, body, 'PATCH')
       notify('密钥已更新')
@@ -93,7 +110,7 @@ function revoke(k: Key) {
     <div class="panel stack">
       <div class="between">
         <h2>OpenAI 兼容接口</h2>
-        <button class="secondary" @click="navigate('requests')">API 监控</button>
+        <button v-if="!ownKeys" class="secondary" @click="navigate('requests')">API 监控</button>
       </div>
       <div>
         <p class="hint">Base URL</p>
@@ -104,8 +121,13 @@ function revoke(k: Key) {
           </button>
         </div>
       </div>
-      <p class="hint">
-        密钥仅允许使用已加载的模型。可在
+      <p v-if="browserMode" class="hint">
+        网页地址的 /v1 接口要求 Bearer 密钥。{{
+          ownKeys ? '此账号只能为授权模型签发推理密钥。' : '请在可信网络或 HTTPS 连接使用。'
+        }}
+      </p>
+      <p v-else class="hint">
+        密钥默认只允许推理。完整工具权限还需要在「网络与工具」中逐项发布。可在
         <button class="flat-btn" @click="navigate('settings', { tab: 'inference' })">推理与资源</button>
         开启或关闭回环 API，设置监听端口。关闭接口后，已创建的长期密钥仍保留，可在此撤销。
       </p>
@@ -138,7 +160,7 @@ curl "{{ endpoint }}/models" \
         <div class="fill col">
           <div class="row">
             <b class="truncate">{{ k.name }}</b>
-            <span class="badge">{{ accessLabels[k.access] }}</span>
+            <span class="badge">{{ translateUI(accessLabels[k.access]) }}</span>
             <span class="badge" v-if="k.member_name">{{ k.member_name }}</span>
             <span class="badge danger" v-if="!k.is_active">已失效</span>
           </div>
@@ -146,7 +168,7 @@ curl "{{ endpoint }}/models" \
           <p class="hint">
             {{ k.models.length ? k.models.join('、') : k.member_id ? '沿用成员权限' : '所有已加载模型' }} ·
             上次使用 {{ date(k.last_used_at) }} ·
-            {{ k.expires_at ? '到期 ' + new Date(k.expires_at).toLocaleDateString() : '长期有效' }}
+            {{ k.expires_at ? '到期 ' + dayOnly(k.expires_at) : '长期有效' }}
           </p>
         </div>
         <div class="row">
@@ -172,7 +194,7 @@ curl "{{ endpoint }}/models" \
         </label>
         <label v-if="members.length">
           所属成员
-          <select v-model="memberID" :disabled="!!selected">
+          <select v-model="memberID" :disabled="!!selected" @change="scope = 'inference'">
             <option value="">独立密钥</option>
             <option v-for="member in members" :key="member.id" :value="member.id" :disabled="!member.active">
               {{ member.name }}{{ member.active ? '' : ' · 已停用' }}
@@ -182,7 +204,7 @@ curl "{{ endpoint }}/models" \
         <p v-if="memberID" class="hint">仅对该成员已获授权的模型有效。要更换所属成员，请撤销并重新创建密钥。</p>
         <label>
           访问权限
-          <select v-model="scope">
+          <select v-model="scope" :disabled="ownKeys || !!memberID" @change="limited = false">
             <option v-for="(n, k) in accessLabels" :value="k">{{ n }}</option>
           </select>
         </label>
@@ -191,7 +213,7 @@ curl "{{ endpoint }}/models" \
           <input type="number" min="1" max="3650" v-model.number="days" placeholder="留空表示永不过期" />
         </label>
         <label class="row">
-          <input type="checkbox" v-model="limited" />
+          <input type="checkbox" :disabled="scope === 'full'" v-model="limited" />
           只允许访问指定模型
         </label>
         <div v-if="limited" class="stack">
@@ -202,7 +224,7 @@ curl "{{ endpoint }}/models" \
           </label>
         </div>
         <p class="hint">
-          支持列出已加载模型、对话补全和嵌入计算。未限定模型的独立密钥可访问当前以及以后加载的所有本机模型。
+          推理权限支持列出模型、对话、嵌入和已开放的结构化决策。完整工具权限仅适用于不限制模型的独立密钥。
         </p>
       </form>
       <template #footer>

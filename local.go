@@ -2,32 +2,46 @@ package main
 
 import (
 	"context"
-	"errors"
-	"net/http"
 	"time"
+
+	"bqtrain/frontend"
+	"bqtrain/internal/workbench"
 
 	"bqtrain/internal/gateway"
 	"bqtrain/internal/hostenv"
 	"bqtrain/internal/native"
 )
 
-var errWorkspaceOwner = errors.New("无法确认旧工作区归属，请恢复原有 local.key 或使用新的 BQTRAIN_HOME")
+var errWorkspaceOwner = workbench.ErrOwner
 
 type localSession struct {
 	native      *native.Service
+	bench       *workbench.Workbench
 	ownerLocked bool
 }
 
 func (a *App) startLocal(ctx context.Context, root string, cfg hostenv.Config) (*localSession, error) {
-	if hostenv.WorkspaceLocked(root) {
-		return nil, errWorkspaceOwner
-	}
-	l := &localSession{}
-	n, err := native.New(ctx, root, cfg, a.log)
+	b, err := workbench.Open(ctx, root, cfg, frontend.Assets(), a.log)
 	if err != nil {
 		return nil, err
 	}
-	l.native = n
+	b.ConfirmTurn = func(mode string) bool {
+		warning := a.label("只为本轮自动批准所选工具。系统沙盒保持开启。联网工具和 MCP 可能向外发送数据。")
+		switch mode {
+		case "software":
+			warning = a.label("本轮 Python 和终端将在系统沙盒外运行，每条命令仍会询问。命令可以访问本机账号的文件和网络。")
+		case "full":
+			warning = a.label("完全访问会让模型在系统沙盒外自动执行本轮命令。它可读取、删除或外发账号能访问的文件。恶意提示可能造成数据丢失或泄露。")
+		case "automatic":
+		default:
+			return false
+		}
+		approved, e := a.Confirm(warning, a.label("确认本轮工具权限"))
+		return e == nil && approved
+	}
+	n := b.Owner
+	n.SaveTraining = nil
+	l := &localSession{native: n, bench: b}
 	n.OwnerActive = func() bool {
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -47,19 +61,14 @@ func (a *App) startLocal(ctx context.Context, root string, cfg hostenv.Config) (
 		a.state.Config = cfg
 		return nil
 	}
-	n.StartScheduler(n.OwnerActive)
-	gate, err := gateway.OpenLocal(func(w http.ResponseWriter, r *http.Request) {
-		if !n.OwnerActive() {
-			http.Error(w, errWorkspaceOwner.Error(), http.StatusUnauthorized)
-			return
-		}
-		if !n.Handle(w, r) {
-			http.NotFound(w, r)
-		}
-	})
+	b.Start()
+	gate, err := gateway.OpenLocalAt(b.Desktop, a.desktopPort())
 	if err != nil {
-		n.Close()
+		b.Close()
 		return nil, err
+	}
+	if err := b.AutoStart(); err != nil {
+		a.log("网页服务启动失败: " + err.Error())
 	}
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -74,4 +83,4 @@ func (a *App) startLocal(ctx context.Context, root string, cfg hostenv.Config) (
 	}
 	return l, nil
 }
-func (l *localSession) close() { l.native.Close() }
+func (l *localSession) close() { l.bench.Close() }

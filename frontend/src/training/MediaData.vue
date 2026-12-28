@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, ref, shallowRef, watch } from 'vue'
 import {
   BookImage,
@@ -341,7 +342,7 @@ async function add() {
         {{ uploading ? '导入中…' : '导入素材' }}
       </button>
     </template>
-    <p v-if="error" class="ft-error">{{ error }}</p>
+    <p v-if="error" class="ft-error">{{ translateUI(error) }}</p>
     <hr class="ft-line" />
     <label class="ft-label">
       默认提示词

@@ -1,7 +1,8 @@
-import { reactive, ref, watchEffect, watch } from 'vue'
+import { accountKey } from './web'
+import { reactive, ref, watch } from 'vue'
 import { api, connected, engine } from './api'
 type Prefs = {
-  accent: 'teal' | 'ocean' | 'indigo' | 'clay'
+  accent: string
   theme: 'light' | 'dark' | 'system'
   folded: boolean
   collapsedMenus: Record<string, boolean>
@@ -9,6 +10,12 @@ type Prefs = {
   menuBar: boolean
   landing: string
   requestStats: boolean
+  queuePrompts: boolean
+  sendMode: 'enter' | 'multiline' | 'always'
+  richPaste: boolean
+  draftPreview: boolean
+  shareDraft: boolean
+  contextDisplay: boolean
 }
 const defaults: Prefs = {
   accent: 'teal',
@@ -19,10 +26,16 @@ const defaults: Prefs = {
   menuBar: true,
   landing: 'chat',
   requestStats: true,
+  queuePrompts: true,
+  sendMode: 'enter',
+  richPaste: false,
+  draftPreview: false,
+  shareDraft: false,
+  contextDisplay: true,
 }
 let saved: Partial<Prefs> = {}
 try {
-  saved = JSON.parse(localStorage.getItem('bq-prefs') || '{}')
+  saved = JSON.parse(localStorage.getItem(accountKey('bq-prefs')) || '{}')
 } catch {}
 export const prefs = reactive({
   ...defaults,
@@ -32,15 +45,11 @@ export const prefs = reactive({
 const match = window.matchMedia('(prefers-color-scheme: dark)')
 export const dark = ref(match.matches)
 match.addEventListener('change', (e) => (dark.value = e.matches))
-watchEffect(() => {
-  document.documentElement.dataset.accent = prefs.accent
-  document.documentElement.dataset.theme = prefs.theme === 'system' ? (dark.value ? 'dark' : 'light') : prefs.theme
-  document.documentElement.classList.toggle('compact', prefs.compact)
-})
-watch(prefs, (p) => localStorage.setItem('bq-prefs', JSON.stringify(p)))
+watch(prefs, (p) => localStorage.setItem(accountKey('bq-prefs'), JSON.stringify(p)))
 type TrainingProgress = { label: string; step?: number; total_steps?: number }
 export const live = reactive({
   system: null as any,
+  details: null as any,
   training: null as TrainingProgress | null,
   hw: null as any,
   failed: false,

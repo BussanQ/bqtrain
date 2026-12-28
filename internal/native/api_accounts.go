@@ -20,8 +20,8 @@ func grantModels(m M) ([]string, error) {
 		}
 		for _, v := range modelList {
 			model, ok := v.(string)
-			if !ok || model == "" || len(model) > 1024 || strings.ContainsAny(model, "/\\\x00\r\n") {
-				return nil, errors.New("请使用 API 返回的模型 ID")
+			if !ok || !validModelRule(model) {
+				return nil, errors.New("请输入模型 ID、组织/仓库或组织/*")
 			}
 			if !slices.Contains(allowed, model) {
 				allowed = append(allowed, model)
@@ -33,7 +33,17 @@ func grantModels(m M) ([]string, error) {
 }
 
 func (s *Service) apiKeys(r *http.Request, p string, m M) (any, error) {
+	return s.scopedKeys(r, p, m, "")
+}
+func (s *Service) scopedKeys(r *http.Request, p string, m M, member string) (any, error) {
 	id := strings.TrimPrefix(strings.TrimPrefix(p, "auth/api-keys"), "/")
+	if member != "" {
+		if !s.MemberWorkspaceEnabled(member) || str(m, "member_id") != "" && str(m, "member_id") != member ||
+			str(m, "access") == "full" {
+			return nil, noAccess
+		}
+		m["member_id"] = member
+	}
 	switch r.Method {
 	case "GET":
 		if id != "" && p != "settings/connection-models" {
@@ -42,24 +52,30 @@ func (s *Service) apiKeys(r *http.Request, p string, m M) (any, error) {
 		items, e := rows(
 			s.db,
 			`SELECT k.id,k.prefix key_prefix,k.name,k.created created_at,k.expires expires_at,k.last_used last_used_at,
+        CASE WHEN a.member_id IS NULL AND EXISTS(SELECT 1 FROM bq_api_admin WHERE key_id=k.id) THEN 'full' ELSE 'inference' END access,
         COALESCE(g.models,'[]') models_json,m.id member_id,m.name member_name,COALESCE(m.active,1) member_active
         FROM bq_api_keys k LEFT JOIN bq_api_grants g ON k.id=g.key_id
-        LEFT JOIN bq_member_keys a ON k.id=a.key_id LEFT JOIN bq_api_members m ON m.id=a.member_id ORDER BY k.id DESC`,
+        LEFT JOIN bq_member_keys a ON k.id=a.key_id LEFT JOIN bq_api_members m ON m.id=a.member_id WHERE (?='' OR a.member_id=?) ORDER BY k.id DESC`, member, member,
 		)
 		if e != nil {
 			return nil, e
 		}
 		for _, v := range items {
-			v["access"] = "inference"
 			v["is_active"] = num(v, "member_active") == 1 &&
 				(v["expires_at"] == nil || str(v, "expires_at") > time.Now().UTC().Format(time.RFC3339))
+		}
+		if member != "" {
+			return M{"api_keys": items, "accounts": []M{}, "models": []string{}}, nil
 		}
 		members, e := membersForAPI(s.db)
 		if e != nil {
 			return nil, e
 		}
 		addr := ""
-		models := []string{}
+		models := s.publicDecisions()
+		for id := range s.apiSwitches() {
+			models = append(models, id)
+		}
 		if id := s.encoderID(); id != "" {
 			models = append(models, id)
 		}
@@ -68,7 +84,7 @@ func (s *Service) apiKeys(r *http.Request, p string, m M) (any, error) {
 			addr = "http://" + s.public.Addr + "/v1"
 		}
 		for _, server := range s.models {
-			if !server.stopping {
+			if !server.stopping && !slices.Contains(models, server.publicID()) {
 				models = append(models, server.publicID())
 			}
 		}
@@ -78,7 +94,12 @@ func (s *Service) apiKeys(r *http.Request, p string, m M) (any, error) {
 		if id == "" {
 			return nil, pass
 		}
-		result, e := s.db.Exec("DELETE FROM bq_api_keys WHERE id=?", id)
+		result, e := s.db.Exec(
+			"DELETE FROM bq_api_keys WHERE id=? AND (?='' OR EXISTS(SELECT 1 FROM bq_member_keys WHERE key_id=bq_api_keys.id AND member_id=?))",
+			id,
+			member,
+			member,
+		)
 		if e != nil {
 			return nil, e
 		}
@@ -94,8 +115,12 @@ func (s *Service) apiKeys(r *http.Request, p string, m M) (any, error) {
 		return nil, pass
 	}
 	name := strings.TrimSpace(str(m, "name"))
-	if name == "" || len([]rune(name)) > 128 || m["access"] != "inference" {
-		return nil, errors.New("请填写名称，仅支持本机推理权限")
+	full := m["access"] == "full"
+	if name == "" || len([]rune(name)) > 128 || !full && m["access"] != "inference" {
+		return nil, errors.New("请填写名称和有效的密钥权限")
+	}
+	if full && (m["confirm_full"] != true || str(m, "member_id") != "" || len(list(m["models"])) != 0) {
+		return nil, errors.New("完整权限仅可授予属主确认的独立密钥，不能绑定成员或限制模型")
 	}
 	allowed, e := grantModels(m)
 	if e != nil {
@@ -109,7 +134,7 @@ func (s *Service) apiKeys(r *http.Request, p string, m M) (any, error) {
 	var keyID int64
 	response := M{"name": name}
 	if r.Method == "PATCH" {
-		if e = tx.QueryRow("UPDATE bq_api_keys SET name=? WHERE id=? RETURNING id", name, id).Scan(&keyID); e != nil {
+		if e = tx.QueryRow("UPDATE bq_api_keys SET name=? WHERE id=? AND (?='' OR EXISTS(SELECT 1 FROM bq_member_keys WHERE key_id=bq_api_keys.id AND member_id=?)) RETURNING id", name, id, member, member).Scan(&keyID); e != nil {
 			return nil, errors.New("密钥已不存在")
 		}
 	} else {
@@ -142,6 +167,19 @@ func (s *Service) apiKeys(r *http.Request, p string, m M) (any, error) {
 		}
 		response["key"] = key
 	}
+	if full {
+		var bound bool
+		if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM bq_member_keys WHERE key_id=?)", keyID).Scan(&bound); e != nil ||
+			bound {
+			return nil, noAccess
+		}
+		if _, e = tx.Exec("INSERT OR IGNORE INTO bq_api_admin(key_id) VALUES(?)", keyID); e != nil {
+			return nil, e
+		}
+		m["models"] = []any{}
+	} else if _, e = tx.Exec("DELETE FROM bq_api_admin WHERE key_id=?", keyID); e != nil {
+		return nil, e
+	}
 	if _, set := m["models"]; set {
 		if _, e = tx.Exec("INSERT OR REPLACE INTO bq_api_grants(key_id,models) VALUES(?,?)", keyID, encode(allowed)); e != nil {
 			return nil, e
@@ -153,21 +191,63 @@ func (s *Service) apiKeys(r *http.Request, p string, m M) (any, error) {
 
 // Member and key policies are intersected on every request. An empty list at
 // one level leaves the other level intact, including when lists are disjoint.
-type apiGrant struct{ member, key []string }
-
-func (g apiGrant) allows(id string) bool {
-	return (len(g.member) == 0 || slices.Contains(g.member, id)) && (len(g.key) == 0 || slices.Contains(g.key, id))
+type apiGrant struct {
+	resident      *server
+	account       string
+	member, key   []string
+	preview, full bool
 }
+
+func validModelRule(rule string) bool {
+	if strings.TrimSpace(rule) != rule || rule == "" || len(rule) > 1024 ||
+		strings.IndexFunc(rule, unicode.IsControl) >= 0 ||
+		strings.Contains(rule, "\\") {
+		return false
+	}
+	if strings.HasSuffix(rule, "/*") {
+		return validRepo(strings.TrimSuffix(rule, "*") + "model")
+	}
+	if strings.ContainsAny(rule, "/*") {
+		return validRepo(rule)
+	}
+	return true
+}
+
+func matchesModelRules(rules []string, id, repo string) bool {
+	if len(rules) == 0 {
+		return true
+	}
+	if id != "" && slices.Contains(rules, id) {
+		return true
+	}
+	if !validRepo(repo) {
+		return false
+	}
+	org, _, _ := strings.Cut(repo, "/")
+	for _, rule := range rules {
+		if strings.EqualFold(rule, repo) || strings.EqualFold(rule, org+"/*") {
+			return true
+		}
+	}
+	return false
+}
+func (g apiGrant) allowsModel(id, repo string) bool {
+	return matchesModelRules(g.member, id, repo) && matchesModelRules(g.key, id, repo)
+}
+func (g apiGrant) allows(id string) bool { return g.allowsModel(id, "") }
 
 func (s *Service) authorizedAPIKey(digest []byte) (apiGrant, bool) {
 	now := time.Now().UTC().Format(time.RFC3339)
 	var key, member string
+	var g apiGrant
 	e := s.db.QueryRow(`UPDATE bq_api_keys SET last_used=? WHERE digest=? AND (expires IS NULL OR expires>?)
     AND NOT EXISTS (SELECT 1 FROM bq_member_keys k LEFT JOIN bq_api_members m ON k.member_id=m.id WHERE k.key_id=bq_api_keys.id AND COALESCE(m.active,0)<>1)
     RETURNING COALESCE((SELECT models FROM bq_api_grants WHERE key_id=bq_api_keys.id),'[]'),
-    COALESCE((SELECT m.models FROM bq_api_members m JOIN bq_member_keys k ON k.member_id=m.id WHERE k.key_id=bq_api_keys.id),'[]')`, now, digest, now).Scan(&key, &member)
-	var g apiGrant
-	if e != nil || json.Unmarshal([]byte(key), &g.key) != nil || g.key == nil || json.Unmarshal([]byte(member), &g.member) != nil ||
+    COALESCE((SELECT m.models FROM bq_api_members m JOIN bq_member_keys k ON k.member_id=m.id WHERE k.key_id=bq_api_keys.id),'[]'),
+    COALESCE((SELECT member_id FROM bq_member_keys WHERE key_id=bq_api_keys.id),''),
+    EXISTS(SELECT 1 FROM bq_api_admin a WHERE a.key_id=bq_api_keys.id AND NOT EXISTS(SELECT 1 FROM bq_member_keys k WHERE k.key_id=a.key_id))`, now, digest, now).Scan(&key, &member, &g.account, &g.full)
+	if e != nil || json.Unmarshal([]byte(key), &g.key) != nil || g.key == nil ||
+		json.Unmarshal([]byte(member), &g.member) != nil ||
 		g.member == nil {
 		return apiGrant{}, false
 	}
@@ -190,13 +270,16 @@ func (s *Service) accounts(r *http.Request, p string, m M) (any, error) {
 		if e != nil {
 			return nil, e
 		}
-		models := []string{}
+		models := s.publicDecisions()
+		for id := range s.apiSwitches() {
+			models = append(models, id)
+		}
 		if id := s.encoderID(); id != "" {
 			models = append(models, id)
 		}
 		s.mu.Lock()
 		for _, srv := range s.models {
-			if !srv.stopping {
+			if !srv.stopping && !slices.Contains(models, srv.publicID()) {
 				models = append(models, srv.publicID())
 			}
 		}
@@ -219,6 +302,9 @@ func (s *Service) accounts(r *http.Request, p string, m M) (any, error) {
 		switch r.Method {
 		case "DELETE":
 			if _, e = tx.Exec("DELETE FROM bq_api_keys WHERE id IN (SELECT key_id FROM bq_member_keys WHERE member_id=?)", id); e != nil {
+				return nil, e
+			}
+			if _, e = tx.Exec("DELETE FROM bq_api_usage WHERE account=?", id); e != nil {
 				return nil, e
 			}
 			if _, e = tx.Exec("DELETE FROM bq_api_members WHERE id=?", id); e != nil {

@@ -9,9 +9,24 @@ extern void BQMenuAction(int tag);
 @end
 
 static BQMenu *tray;
+static NSArray<NSString *> *labels;
+void BQMenuLabels(const char *json) {
+    NSData *data = [[NSData alloc] initWithBytes:json length:strlen(json)];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSArray *next = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+        if (![next isKindOfClass:[NSArray class]] || next.count != 10) return;
+        [labels release];
+        labels = [next copy];
+        for (NSMenuItem *item in tray.item.menu.itemArray) {
+            if (item.tag > 0 && item.tag < labels.count) item.title = labels[item.tag];
+        }
+    });
+    [data release];
+}
 
 @implementation BQMenu
 - (void)add:(NSString *)title tag:(int)tag {
+    if (tag > 0 && tag < labels.count) title = labels[tag];
     NSMenuItem *entry = [self.item.menu addItemWithTitle:title action:@selector(select:) keyEquivalent:@""];
     entry.target = self;
     entry.tag = tag;
@@ -108,4 +123,43 @@ void BQBadge(int count) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSApp.dockTile.badgeLabel = count > 0 ? [NSString stringWithFormat:@"%d",count] : nil;
     });
+}
+
+static BOOL BQDockHidden = NO;
+static id BQDidHide, BQWillUnhide;
+
+static void BQSyncDock(BOOL hidden) {
+    NSApplicationActivationPolicy policy = (BQDockHidden && hidden && tray.item)
+        ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular;
+    if ([NSApp activationPolicy] != policy) [NSApp setActivationPolicy:policy];
+}
+
+void BQDockVisibility(int value) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        BQDockHidden = value != 0;
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        if (!BQDidHide) {
+            BQDidHide = [center addObserverForName:NSApplicationDidHideNotification object:NSApp queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                BQSyncDock(YES);
+            }];
+            BQWillUnhide = [center addObserverForName:NSApplicationWillUnhideNotification object:NSApp queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+                BQSyncDock(NO);
+            }];
+        }
+        BQSyncDock(NSApp.isHidden);
+    });
+}
+int BQCopyPNG(const void *data, size_t count) {
+    __block int ok = 0;
+    void (^write)(void) = ^{
+        @autoreleasepool {
+            NSData *image = [NSData dataWithBytes:data length:count];
+            NSPasteboard *board = [NSPasteboard generalPasteboard];
+            [board clearContents];
+            ok = [board setData:image forType:NSPasteboardTypePNG] ? 1 : 0;
+        }
+    };
+    if ([NSThread isMainThread]) write();
+    else dispatch_sync(dispatch_get_main_queue(), write);
+    return ok;
 }

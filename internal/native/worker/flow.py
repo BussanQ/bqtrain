@@ -2,6 +2,7 @@
 
 import torch
 from PIL import Image, ImageOps
+from flow_models import WAN, shifted_sigma
 
 VIDEO_EXTENSIONS = {
     ".mp4": "mov",
@@ -13,7 +14,7 @@ VIDEO_EXTENSIONS = {
 }
 
 
-def bucket_size(file, size, video):
+def bucket_size(file, size, video, minimum=16):
     # Group similar aspect ratios at approximately the requested pixel
     # budget. Use multiples that work with the VAE and patch projection.
     import math
@@ -30,7 +31,7 @@ def bucket_size(file, size, video):
             if image.getexif().get(274) in (5, 6, 7, 8):
                 width, height = height, width
     factor = math.sqrt(max(0.25, min(4, width / max(1, height))))
-    multiple = 64 if size >= 256 else 16
+    multiple = max(minimum, 64 if size >= 256 else 16)
 
     def align(x):
         return max(64, min(2048, round(x / multiple) * multiple))
@@ -65,21 +66,12 @@ def read_pixels(file, dimensions, center, flip, frames):
     return torch.stack(clip, dim=1)
 
 
-def normalize_latents(pipe, family, z):
-    config = pipe.vae.config
-    if family == "wan":
-        mean = z.new_tensor(config.latents_mean).view(1, -1, 1, 1, 1)
-        std = z.new_tensor(config.latents_std).view(1, -1, 1, 1, 1)
-        return (z - mean) / std
-    return (z - (getattr(config, "shift_factor", None) or 0)) * config.scaling_factor
-
-
 def conditioning(pipe, family, prompt, device):
     if family == "flux":
         text, pooled, ids = pipe.encode_prompt(prompt=prompt, device=device, max_sequence_length=256)
         return text, pooled, ids
     options = dict(prompt=prompt, device=device, do_classifier_free_guidance=False)
-    if family != "wan":
+    if family not in WAN:
         options["num_images_per_prompt"] = 1
     if family == "sd3":
         options.update(prompt_2=None, prompt_3=None)
@@ -94,11 +86,7 @@ def flow_loss(c, pipe, data):
     batch = len(data)
     device = latents.device
     dtype = latents.dtype
-    t = torch.rand(batch, device=device)
-    shift = c.get("flow_shift")
-    if not isinstance(shift, (int, float)):
-        shift = getattr(pipe.scheduler.config, "shift", 1.0)
-    sigma = shift * t / (1 + (shift - 1) * t)
+    sigma = shifted_sigma(c, pipe, latents)
     scale = sigma.view(batch, *([1] * (latents.ndim - 1))).to(dtype)
     noise = torch.randn_like(latents)
     noisy = (1 - scale) * latents + scale * noise
@@ -109,6 +97,9 @@ def flow_loss(c, pipe, data):
         timestep=sigma * pipe.scheduler.config.num_train_timesteps,
         return_dict=False,
     )
+    if family == "wan2.2-ti2v-5b" and getattr(pipe.config, "expand_timesteps", False):
+        f, h, w = latents.shape[-3:]
+        inputs["timestep"] = inputs["timestep"][:, None].expand(batch, f * (h // 2) * (w // 2))
     if family in ("sd3", "flux"):
         inputs["pooled_projections"] = torch.cat([d[2] for d in data])
     if family == "flux":

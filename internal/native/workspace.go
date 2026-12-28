@@ -15,6 +15,7 @@ import (
 const managedProjectCondition = `EXISTS (SELECT 1 FROM bq_project_roots b WHERE b.project_id=p.id) AND COALESCE(p.working_folder,'')=''`
 
 type workspaceState struct {
+	scratch    [32]sync.Mutex
 	grantsMu   sync.Mutex
 	grants     map[string]folderGrant
 	contexts   map[string]projectContextGrant
@@ -22,6 +23,7 @@ type workspaceState struct {
 	library    sync.Mutex
 	thumbnails sync.Mutex
 	sources    sync.Mutex
+	syncJobs   sync.Map
 }
 
 type folderGrant struct {
@@ -36,7 +38,7 @@ func (s *Service) initWorkspace() error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec(`
+	if _, err = tx.Exec(groupSchema + `
 CREATE TABLE IF NOT EXISTS bq_project_roots(project_id TEXT PRIMARY KEY REFERENCES chat_projects(id) ON DELETE CASCADE,identity TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS bq_project_memory(scope TEXT PRIMARY KEY,text TEXT NOT NULL,revision TEXT NOT NULL);
 CREATE TRIGGER IF NOT EXISTS bq_clear_project_memory AFTER DELETE ON chat_projects BEGIN
@@ -45,6 +47,7 @@ END;
 CREATE TABLE IF NOT EXISTS bq_git_worktrees(project_id TEXT PRIMARY KEY REFERENCES chat_projects(id) ON DELETE CASCADE,main_dir TEXT NOT NULL,identity TEXT NOT NULL,git_dir TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS bq_git_saved(project_id TEXT NOT NULL REFERENCES chat_projects(id) ON DELETE CASCADE,sha TEXT NOT NULL,head TEXT NOT NULL,identity TEXT NOT NULL,PRIMARY KEY(project_id,sha));
 CREATE TABLE IF NOT EXISTS bq_project_links(id TEXT PRIMARY KEY,project_id TEXT NOT NULL REFERENCES chat_projects(id) ON DELETE CASCADE,path TEXT NOT NULL,identity TEXT NOT NULL,name TEXT NOT NULL,auto_sync INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'idle',synced INTEGER NOT NULL DEFAULT 0,failures INTEGER NOT NULL DEFAULT 0,error TEXT,UNIQUE(project_id,path),UNIQUE(project_id,name));
+CREATE TABLE IF NOT EXISTS bq_book_links(id TEXT PRIMARY KEY,book_id TEXT NOT NULL REFERENCES bq_books(id) ON DELETE CASCADE,path TEXT NOT NULL,identity TEXT NOT NULL,name TEXT NOT NULL,auto_sync INTEGER NOT NULL,status TEXT NOT NULL DEFAULT 'idle',synced INTEGER NOT NULL DEFAULT 0,failures INTEGER NOT NULL DEFAULT 0,error TEXT,ocr INTEGER NOT NULL DEFAULT 0,language TEXT,server_id TEXT,UNIQUE(book_id,path),UNIQUE(book_id,name));
 CREATE TABLE IF NOT EXISTS bq_project_sources(doc TEXT PRIMARY KEY REFERENCES bq_documents(id) ON DELETE CASCADE,link TEXT REFERENCES bq_project_links(id) ON DELETE CASCADE,path TEXT,fingerprint TEXT,original BLOB,UNIQUE(link,path));
 CREATE TABLE IF NOT EXISTS library_folders(id TEXT PRIMARY KEY,name TEXT NOT NULL,parent_id TEXT,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS library_entries(item_id TEXT PRIMARY KEY,name TEXT,favorite INTEGER NOT NULL DEFAULT 0,folder_id TEXT,updated_at INTEGER NOT NULL,opened_at INTEGER,fingerprint TEXT);
@@ -54,8 +57,10 @@ CREATE TABLE IF NOT EXISTS library_uploads(id TEXT PRIMARY KEY,name TEXT NOT NUL
 	}
 
 	for table, fields := range map[string][]string{
-		"chat_projects":   {"mcp_server_ids TEXT", "root_path TEXT", "working_folder TEXT", "working_folder_identity TEXT", "working_folder_stable_identity TEXT", "sandbox_working_folder INTEGER NOT NULL DEFAULT 0", "folder_skills INTEGER NOT NULL DEFAULT 0", "skill_choices TEXT", "memory_mode TEXT NOT NULL DEFAULT 'default'"},
-		"library_entries": {"opened_at INTEGER", "fingerprint TEXT"},
+		"chat_projects":      {"mcp_server_ids TEXT", "root_path TEXT", "working_folder TEXT", "working_folder_identity TEXT", "working_folder_stable_identity TEXT", "sandbox_working_folder INTEGER NOT NULL DEFAULT 0", "folder_skills INTEGER NOT NULL DEFAULT 0", "skill_choices TEXT", "memory_mode TEXT NOT NULL DEFAULT 'default'"},
+		"bq_project_links":   {"ocr INTEGER NOT NULL DEFAULT 0", "language TEXT", "server_id TEXT"},
+		"bq_project_sources": {"book_link TEXT REFERENCES bq_book_links(id) ON DELETE CASCADE"},
+		"library_entries":    {"opened_at INTEGER", "fingerprint TEXT"},
 	} {
 		info, err := rows(tx, "PRAGMA table_info("+table+")")
 		if err != nil {
@@ -74,6 +79,9 @@ CREATE TABLE IF NOT EXISTS library_uploads(id TEXT PRIMARY KEY,name TEXT NOT NUL
 			}
 		}
 	}
+	if _, err = tx.Exec("CREATE UNIQUE INDEX IF NOT EXISTS bq_book_doc_path ON bq_project_sources(book_link,path) WHERE book_link IS NOT NULL"); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -85,7 +93,10 @@ func (s *Service) workspaceKnowledgeRoute(r *http.Request, p string, m M) bool {
 		return e == nil && projectThread
 	}
 	return strings.HasPrefix(p, "rag/projects/") || strings.HasPrefix(p, "rag/linked-folders/bqf-") ||
-		strings.HasPrefix(p, "rag/documents/bqd-") || p == "rag/linked-folders" && r.URL.Query().Get("scope_type") == "project" ||
+		strings.HasPrefix(
+			p,
+			"rag/documents/bqd-",
+		) || p == "rag/linked-folders" && r.URL.Query().Get("scope_type") == "project" ||
 		p == "rag/search" && str(m, "project_id") != "" && str(m, "kb_id") == ""
 }
 
@@ -130,7 +141,8 @@ func (s *Service) GrantFolder(path string) (string, error) {
 	}
 	info, e := os.Lstat(path)
 	app, appErr := os.Stat(root)
-	if e != nil || appErr != nil || !info.IsDir() || workspaceContains(app, path) || workspaceContains(info, root) || filepath.Dir(path) == path {
+	if e != nil || appErr != nil || !info.IsDir() || workspaceContains(app, path) || workspaceContains(info, root) ||
+		filepath.Dir(path) == path {
 		return "", errors.New("不可关联应用数据目录、其上级或子目录")
 	}
 	w := &s.workspace

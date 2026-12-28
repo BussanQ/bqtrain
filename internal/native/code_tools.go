@@ -2,13 +2,12 @@ package native
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
-	"os/exec"
-	"path/filepath"
-	"runtime"
 	"strings"
-	"time"
+
+	"bqtrain/internal/isolate"
 )
 
 // Code tools are never available to unattended tasks or external API keys.
@@ -19,7 +18,18 @@ func codeTool(db reader, m M, name string, background bool) (toolSpec, error) {
 		m["sandbox_level"] != "high" {
 		return toolSpec{}, noAccess
 	}
-	t := toolSpec{name: name, display: name, source: "scratch", remote: thread}
+	options, _, e := sandboxOptions(db)
+	if e != nil {
+		return toolSpec{}, e
+	}
+	t := toolSpec{
+		revision: encode(options),
+		name:     name,
+		display:  name,
+		source:   "scratch",
+		remote:   thread,
+		user:     str(m, "user_message_id"),
+	}
 	desc := map[string]string{
 		"terminal":  "Run a shell command in this chat's isolated scratch folder without network access. Requires approval.",
 		"python":    "Run Python in this chat's isolated scratch folder without network access. Requires approval.",
@@ -45,7 +55,12 @@ func codeTool(db reader, m M, name string, background bool) (toolSpec, error) {
 	}
 	t.schema = M{"type": "object", "properties": props, "required": required, "additionalProperties": false}
 	if id := str(m, "user_message_id"); id != "" && len(list(m["sandbox_attachments"])) > 0 {
-		row, e := one(db, "SELECT attachments_json FROM chat_messages WHERE thread_id=? AND id=? AND role='user'", thread, id)
+		row, e := one(
+			db,
+			"SELECT attachments_json FROM chat_messages WHERE thread_id=? AND id=? AND role='user'",
+			thread,
+			id,
+		)
 		if e != nil {
 			return toolSpec{}, noAccess
 		}
@@ -74,11 +89,28 @@ func (s *Service) runCode(ctx context.Context, t toolSpec, args M, budget int) (
 		!scopeExists(s.db, "threads/"+t.remote) {
 		return "", nil, noAccess
 	}
+	lock := &s.workspace.scratch[sha256.Sum256([]byte(t.remote))[0]%32]
+	if !lock.TryLock() {
+		return "", nil, errors.New("文件仍在使用，请稍后重试")
+	}
+	defer lock.Unlock()
+	options, _, e := sandboxOptions(s.db)
+	if e != nil {
+		return "", nil, e
+	}
+	if ctx.Err() != nil || t.revision != encode(options) {
+		return "", nil, noAccess
+	}
+	if !scopeExists(s.db, "threads/"+t.remote) {
+		return "", nil, noAccess
+	}
 	dir, e := s.openDataFolder(join(s.dataDir, "sandbox", t.remote), true)
 	if e != nil {
 		return "", nil, e
 	}
 	defer dir.Close()
+	release := s.trackScratch(t, dir)
+	defer release()
 	if len(t.files) > 0 {
 		originals, e := s.openDataFolder(join(s.dataDir, "chat-originals"), false)
 		if e != nil {
@@ -115,108 +147,26 @@ func (s *Service) runCode(ctx context.Context, t toolSpec, args M, budget int) (
 		n, e := writeWorkspaceFile(dir, name, strings.NewReader(str(args, "content")), 1<<20, expected)
 		return fmt.Sprintf("已写入 %s（%d 字节）", name, n), nil, e
 	}
-	path, e := filepath.EvalSymlinks(dir.Name())
-	if e != nil {
-		return "", nil, e
+	src := str(args, "command")
+	if t.name == "python" {
+		src = str(args, "code")
 	}
-	cmd, e := sandboxCommand(ctx, path, t.name, args)
-	if e != nil {
-		return "", nil, e
+	if t.host &&
+		(!hostToolsAllowed() || turnMode(ctx) != "full" && turnMode(ctx) != "software" || location(ctx).Remote || s.member != nil) {
+		return "", nil, noAccess
 	}
-	prepareMCP(cmd)
-	cmd.Dir = path
-	cmd.Env = []string{"HOME=" + path, "TMPDIR=" + path, "PATH=/usr/bin:/bin", "LANG=en_US.UTF-8"}
-	cmd.WaitDelay = 2 * time.Second
-	out := gitBuffer{left: budget}
-	cmd.Stdout = &out
-	cmd.Stderr = &out
-	e = cmd.Run()
-	// Do not leave a background command running after this approval.
-	if cmd.Process != nil && cmd.Cancel != nil {
-		_ = cmd.Cancel()
-	}
+	out := gitBuffer{left: scratchLimit}
+	e = isolate.Run(
+		ctx,
+		isolate.Program{Root: s.root, Directory: dir.Name(), Tool: t.name, Host: t.host, Content: src, Options: options},
+		&out,
+	)
 	if ctx.Err() != nil {
 		return "", nil, ctx.Err()
 	}
 	if e != nil && out.Len() == 0 {
 		return "", nil, e
 	}
-	text := strings.ToValidUTF8(out.String(), "")
-	if out.truncated {
-		text += "\n[输出已截断]"
-	}
-	if e != nil {
-		text += fmt.Sprintf("\n%v", e)
-	}
-	return text, nil, nil
-}
-func sandboxCommand(ctx context.Context, path, name string, args M) (*exec.Cmd, error) {
-	call := []string{"/bin/sh", "-c", str(args, "command")}
-	if name == "python" {
-		python := "/usr/bin/python3"
-		if runtime.GOOS == "darwin" {
-			python = "/Library/Developer/CommandLineTools/usr/bin/python3"
-		}
-		call = []string{python, "-IB", "-c", str(args, "code")}
-	} else if name != "terminal" {
-		return nil, noAccess
-	}
-	switch runtime.GOOS {
-	case "darwin":
-		// Parameters keep user-controlled paths out of the sandbox policy.
-		const policy = `(version 1)
- (deny default)
- (import "dyld-support.sb")
- (allow file-map-executable (subpath "/System/Library") (subpath "/usr/lib") (subpath "/Library/Developer/CommandLineTools"))
- (allow process-exec process-fork sysctl-read file-read-metadata)
- (allow file-read* (subpath "/bin") (subpath "/usr/bin") (subpath "/usr/lib") (subpath "/usr/share") (subpath "/System/Library") (subpath "/Library/Developer/CommandLineTools") (literal "/dev/urandom") (literal "/dev/random") (literal "/dev/null"))
- (allow file-write-data (literal "/dev/null"))
- (allow file-read* file-write* (subpath (param "SCRATCH")))`
-		return exec.CommandContext(
-			ctx,
-			"/usr/bin/sandbox-exec",
-			append([]string{"-D", "SCRATCH=" + path, "-p", policy}, call...)...), nil
-	case "linux":
-		binary, e := exec.LookPath("bwrap")
-		if e != nil {
-			return nil, errors.New("代码工具需要安装 bubblewrap")
-		}
-		flags := []string{
-			"--unshare-all",
-			"--die-with-parent",
-			"--new-session",
-			"--ro-bind",
-			"/usr",
-			"/usr",
-			"--symlink",
-			"usr/bin",
-			"/bin",
-			"--symlink",
-			"usr/lib",
-			"/lib",
-			"--symlink",
-			"usr/lib64",
-			"/lib64",
-			"--proc",
-			"/proc",
-			"--dev",
-			"/dev",
-			"--tmpfs",
-			"/tmp",
-			"--bind",
-			path,
-			"/work",
-			"--chdir",
-			"/work",
-			"--setenv",
-			"HOME",
-			"/work",
-			"--setenv",
-			"TMPDIR",
-			"/tmp",
-			"--",
-		}
-		return exec.CommandContext(ctx, binary, append(flags, call...)...), nil
-	}
-	return nil, errors.New("此平台没有已配置的代码沙盒")
+	text, err := codeOutput(dir, &out, e, budget)
+	return text, nil, err
 }

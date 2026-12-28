@@ -21,7 +21,10 @@ import (
 
 var join = filepath.Join
 var shards = regexp.MustCompile(`(?i)-([0-9]{5})-of-([0-9]{5})\.gguf$`)
-var quantRE = regexp.MustCompile(`(?i)(?:^|[._/-])((?:UD-|IQ-|QAT-)?(?:I?Q[0-9][A-Z0-9_]*|BF16|F(?:32|16)|MXFP4|NVFP4))(?:[.-]|$)`)
+
+var quantRE = regexp.MustCompile(
+	`(?i)(?:^|[._/-])((?:UD-|IQ-|QAT-)?(?:I?Q[0-9][A-Z0-9_]*|BF16|F(?:32|16)|MXFP4|NVFP4))(?:[.-]|$)`,
+)
 var repoRE = regexp.MustCompile(`^[\w][\w.-]*/[\w][\w.-]*$`)
 
 func validRepo(id string) bool {
@@ -80,7 +83,12 @@ func (v weight) row(active string) M {
 		"last_modified":  v.updated,
 		"partial":        v.partial,
 		"task":           "text-generation",
-		"capabilities":   M{"can_chat": !v.partial, "can_train": v.format != "gguf", "can_delete": v.source != "ollama", "requires_variant": v.cache != "" && v.format == "gguf"},
+		"capabilities": M{
+			"can_chat":         !v.partial,
+			"can_train":        v.format != "gguf",
+			"can_delete":       v.source != "ollama",
+			"requires_variant": v.cache != "" && v.format == "gguf",
+		},
 	}
 }
 
@@ -102,8 +110,17 @@ func (s *Service) cache() string {
 }
 
 func (s *Service) caches() []string {
+	if s.member != nil {
+		return []string{join(s.root, "huggingface/hub")}
+	}
 	h, _ := os.UserHomeDir()
-	paths := []string{s.cache(), join(s.root, "huggingface/hub"), join(h, ".cache/huggingface/hub"), os.Getenv("HF_HUB_CACHE"), s.cfg.CacheDir}
+	paths := []string{
+		s.cache(),
+		join(s.root, "huggingface/hub"),
+		join(h, ".cache/huggingface/hub"),
+		os.Getenv("HF_HUB_CACHE"),
+		s.cfg.CacheDir,
+	}
 	for _, k := range []string{"hugging_face_cache_history", "hugging_face_download_homes"} {
 		for _, v := range list(s.get(k, nil)) {
 			if d, ok := v.(string); ok && filepath.IsAbs(d) {
@@ -171,6 +188,23 @@ func diskWeight(path, source, repo, cache string) weight {
 }
 
 func (s *Service) inventory() []weight {
+	all := s.listWeights()
+	if s.member == nil {
+		return all
+	}
+	g, e := s.member.grant()
+	if e != nil {
+		return nil
+	}
+	out := make([]weight, 0, len(all))
+	for _, v := range all {
+		if (v.source == "bqtrain" || g.allowsModel("", v.repo)) && s.memberPath(v.path) {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+func (s *Service) listWeights() []weight {
 	s.scanMu.Lock()
 	defer s.scanMu.Unlock()
 	if time.Since(s.scanTime) < time.Second {
@@ -229,7 +263,8 @@ func (s *Service) inventory() []weight {
 			}
 			base := join(dir, d.Name())
 			snap := join(base, "snapshots")
-			if b, e := os.ReadFile(join(base, "refs/main")); e == nil && revision.MatchString(strings.TrimSpace(string(b))) {
+			if b, e := os.ReadFile(join(base, "refs/main")); e == nil &&
+				revision.MatchString(strings.TrimSpace(string(b))) {
 				scan(join(snap, strings.TrimSpace(string(b))), "hf_cache", repo, base, true)
 			}
 			scan(snap, "hf_cache", repo, base, true)
@@ -246,12 +281,18 @@ func (s *Service) inventory() []weight {
 		{join(h, ".omlx/models"), "omlx"},
 		{join(h, ".hermes/models"), "hermes"},
 	} {
-		scan(x.dir, x.src, "", "", true)
+		if s.member == nil || x.src == "models_dir" || x.src == "bqtrain" {
+			scan(x.dir, x.src, "", "", true)
+		}
 	}
-	out = append(out, ollamaWeights(h, seen)...)
+	if s.member == nil {
+		out = append(out, ollamaWeights(h, seen)...)
+	}
 	folders, _ := s.folders()
 	for _, f := range folders {
-		scan(str(f, "path"), "custom", "", "", f["recursive"] == true)
+		if s.member == nil {
+			scan(str(f, "path"), "custom", "", "", f["recursive"] == true)
+		}
 	}
 	s.scanned = out
 	s.scanTime = time.Now()
@@ -269,7 +310,10 @@ func (s *Service) find(id, q string) (weight, bool) {
 		}
 	}
 	for _, v := range s.inventory() {
-		if v.format == "gguf" && (v.path == id || v.repo != "" && v.repo == id || v.cache != "" && (v.cache == id || snapshotRoot(v.path) == id) || filepath.Dir(v.path) == id) && (q == "" || v.q == q) && companion(v.path) == "" {
+		if v.format == "gguf" &&
+			(v.path == id || v.repo != "" && v.repo == id || v.cache != "" && (v.cache == id || snapshotRoot(v.path) == id) || filepath.Dir(v.path) == id) &&
+			(q == "" || v.q == q) &&
+			companion(v.path) == "" {
 			return v, true
 		}
 	}
@@ -290,6 +334,8 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M) (an
 		return M{"removed": true}, e
 	}
 	switch p {
+	case "models/gguf-drop":
+		return s.modelDrop(w, r, m)
 	case "hub/scan-folders":
 		if r.Method == "POST" {
 			dir := str(m, "path")
@@ -324,7 +370,7 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M) (an
 		}
 		return M{"folders": suggestions}, nil
 	case "models/browse-folders":
-		return browse(r, m)
+		return s.browseFolders(r, m)
 	case "hub/sdxl-checkpoint":
 		if r.Method != "GET" || !s.owner() {
 			return nil, noAccess
@@ -355,8 +401,17 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M) (an
 	case "hub/models-folder":
 		return M{"path": filepath.Dir(s.cache())}, nil
 	case "hub/hidden-models":
-		return M{"needles": []string{"mmproj", "ggml-vocab", "embedding", "whisper"}, "exact_ids": []string{}, "exact_paths": []string{}}, nil
-	case "hub/local", "hub/training-models", "hub/cached-gguf", "hub/cached-models", "hub/cached-lora-adapters", "hub/orphan-companions":
+		return M{
+			"needles":     []string{"mmproj", "ggml-vocab", "embedding", "whisper"},
+			"exact_ids":   []string{},
+			"exact_paths": []string{},
+		}, nil
+	case "hub/local",
+		"hub/training-models",
+		"hub/cached-gguf",
+		"hub/cached-models",
+		"hub/cached-lora-adapters",
+		"hub/orphan-companions":
 		key := "models"
 		if strings.HasPrefix(p, "hub/cached-") {
 			key = "cached"
@@ -390,7 +445,9 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M) (an
 			if part != "" && v.format == "gguf" {
 				continue
 			}
-			if p == "hub/local" && v.cache == "" && v.source != "bqtrain" || p == "hub/training-models" && v.source == "bqtrain" || key == "cached" && v.cache != "" && (p == "hub/cached-gguf") == (v.format == "gguf") {
+			if p == "hub/local" && v.cache == "" && v.source != "bqtrain" ||
+				p == "hub/training-models" && v.source == "bqtrain" ||
+				key == "cached" && v.cache != "" && (p == "hub/cached-gguf") == (v.format == "gguf") {
 				row := s.describeWith(v, v.row(active), prefs, global)
 				rows = append(rows, row)
 			}
@@ -407,7 +464,16 @@ func (s *Service) hub(w http.ResponseWriter, r *http.Request, p string, m M) (an
 			}
 		}
 		return s.variants(r, nil)
-	case "hub/download-history", "hub/checkpoint-update", "models/download-progress", "hub/download", "hub/active-downloads", "hub/transport-status", "hub/download-status", "hub/download/cancel", "hub/gguf-download-progress", "hub/download-progress":
+	case "hub/download-history",
+		"hub/checkpoint-update",
+		"models/download-progress",
+		"hub/download",
+		"hub/active-downloads",
+		"hub/transport-status",
+		"hub/download-status",
+		"hub/download/cancel",
+		"hub/gguf-download-progress",
+		"hub/download-progress":
 		return s.transfer(r, p, m)
 	}
 	return nil, pass
@@ -431,7 +497,8 @@ func (s *Service) manageFiles(p, method string, m M) (any, error) {
 	if local && (path == "" || str(m, "id") != path) {
 		return nil, errors.New("请重新选择本机模型")
 	}
-	if !local && (!validRepo(repo) || !filepath.IsAbs(cache) || filepath.Base(cache) != "models--"+strings.ReplaceAll(repo, "/", "--")) {
+	if !local &&
+		(!validRepo(repo) || !filepath.IsAbs(cache) || filepath.Base(cache) != "models--"+strings.ReplaceAll(repo, "/", "--")) {
 		return nil, errors.New("请重新选择缓存副本")
 	}
 	if m["only_if_orphan"] == true && hasMain(all, cache) {
@@ -510,7 +577,13 @@ func (s *Service) manageFiles(p, method string, m M) (any, error) {
 		if e != nil {
 			blocked = append(blocked, e.Error())
 		}
-		return M{"blocked_by": blocked, "reclaimed_bytes": total, "retained_companions": []M{}, "freeable_companions": []M{}, "delete_with": []M{}}, nil
+		return M{
+			"blocked_by":          blocked,
+			"reclaimed_bytes":     total,
+			"retained_companions": []M{},
+			"freeable_companions": []M{},
+			"delete_with":         []M{},
+		}, nil
 	}
 	if method != "DELETE" || (p != "hub/delete-cached" && p != "hub/local/delete") {
 		return nil, errors.New("不支持此操作")
@@ -560,45 +633,6 @@ func revealModel(path string) (M, error) {
 		cmd = exec.Command("explorer", "/select,", path)
 	}
 	return M{"ok": true}, cmd.Run()
-}
-
-func browse(r *http.Request, m M) (M, error) {
-	dir := r.URL.Query().Get("path")
-	home, _ := os.UserHomeDir()
-	if dir == "" {
-		dir = home
-	}
-	if r.Method == "POST" {
-		name := str(m, "name")
-		if !filepath.IsLocal(name) || filepath.Base(name) != name || name == "." {
-			return nil, errors.New("无效目录名")
-		}
-		dir = join(str(m, "parent"), name)
-		if !filepath.IsAbs(dir) {
-			return nil, errors.New("需要绝对路径")
-		}
-		if e := os.Mkdir(dir, 0700); e != nil {
-			return nil, e
-		}
-	}
-	entries, e := os.ReadDir(dir)
-	if e != nil {
-		return nil, e
-	}
-	out := []M{}
-	n := 0
-	for _, f := range entries {
-		hidden := strings.HasPrefix(f.Name(), ".")
-		if hidden && r.URL.Query().Get("show_hidden") != "true" {
-			continue
-		}
-		if f.IsDir() {
-			out = append(out, M{"name": f.Name(), "hidden": hidden})
-		} else if gguf(f.Name()) {
-			n++
-		}
-	}
-	return M{"current": dir, "parent": filepath.Dir(dir), "places": []M{{"path": home, "label": "主目录"}}, "entries": out, "model_files_here": n}, nil
 }
 
 func snapshotRoot(path string) string {
@@ -714,7 +748,10 @@ func checkpointWeight(base, source, repo, cache string) (weight, bool) {
 			pipeline = true
 		}
 		// Trainer state is not model data and may dwarf the adapter.
-		if f.Name() == "optimizer_state.safetensors" || f.Name() == "trainable.safetensors" || strings.HasPrefix(f.Name(), "optimizer.") || strings.HasPrefix(f.Name(), "scheduler.") || strings.HasPrefix(f.Name(), "rng_state") {
+		if f.Name() == "optimizer_state.safetensors" || f.Name() == "trainable.safetensors" ||
+			strings.HasPrefix(f.Name(), "optimizer.") ||
+			strings.HasPrefix(f.Name(), "scheduler.") ||
+			strings.HasPrefix(f.Name(), "rng_state") {
 			continue
 		}
 		if ext := modelWeightExt(f.Name()); ext != "" {

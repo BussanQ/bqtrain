@@ -3,6 +3,7 @@ import { api, confirmAction, nativeOwner, notify, route } from '../api'
 import { bytes, humanError, newID, type Provider } from './protocol'
 import {
   extraOptions,
+  defaultTuning,
   mediaPath,
   phaseLabels,
   type CatalogItem,
@@ -82,6 +83,7 @@ const extras = {
 
 export function useVisual(kind: 'image' | 'video') {
   const native = nativeOwner()
+  const blockedCPU = ref(false)
   const supported = native
     ? {
         load: ['text_encoder_file', 'text_encoder_type', 'vae_file', 'clip_l_file'],
@@ -91,12 +93,13 @@ export function useVisual(kind: 'image' | 'video') {
     : extras
   const video = kind === 'video'
   const root = mediaPath(kind)
+  const trustFingerprint = ref('')
   const engine = ref<'auto' | 'sd_cpp' | 'diffusers'>('auto')
   const model = ref('')
   const file = ref('')
   const status = ref<RenderStatus>({ loaded: false })
   const progress = ref<Progress>({})
-  const task = ref<'' | 'plan' | 'load' | 'unload' | 'generate' | 'queue'>('')
+  const task = ref<'' | 'plan' | 'load' | 'unload' | 'generate' | 'queue' | 'benchmark'>('')
   const loadId = ref('')
   const videoId = ref('')
   const seconds = ref<number>()
@@ -104,6 +107,20 @@ export function useVisual(kind: 'image' | 'video') {
   let loadControl: AbortController | undefined
   const failed = ref('')
   const memory = ref('auto')
+  const tuning = reactive(defaultTuning())
+  const h3Task = ref<'fl2va' | 'ref2va'>('fl2va')
+  const scene = reactive({
+    keep: 'last' as 'last' | 'first',
+    sound: true,
+    refSize: 'match' as 'match' | 'max',
+    layers: 4,
+    guidance2: undefined as number | undefined,
+    flow: undefined as number | undefined,
+    audioFlow: undefined as number | undefined,
+    maskBlur: 0,
+    localFill: false,
+    padding: 32,
+  })
   const extraLoad = ref('')
   const extraGenerate = ref('')
   const providers = ref<MediaProvider[]>([])
@@ -112,7 +129,9 @@ export function useVisual(kind: 'image' | 'video') {
   const online = computed(() => native && !!providerId.value)
   const mediaKey = video ? 'video_models' : 'image_models'
   const providerModels = computed(() => provider.value?.[mediaKey] || [])
-  const hasCatalog = computed(() => video ? provider.value?.has_video_catalog : provider.value?.has_image_catalog)
+  const hasCatalog = computed(() =>
+    video ? provider.value?.has_video_catalog : provider.value?.has_image_catalog
+  )
   const readingModels = ref(false)
   const catalog = ref<CatalogItem[]>([])
   const prompt = ref('')
@@ -125,17 +144,74 @@ export function useVisual(kind: 'image' | 'video') {
   const guidance = ref<number>()
   const seed = ref(-1)
   const batch = ref(1)
+  const together = ref(false)
+  const score = ref<{
+    baseline: number
+    candidate: number
+    mean_absolute_error: number
+    speedup: number
+    baseline_peak?: number
+    candidate_peak?: number
+    samples: number
+  }>()
+  const ending = ref(false)
   const sampler = ref('default')
   const schedule = ref('')
   const strength = ref(0.75)
   const workflow = ref('')
   const hires = ref(false)
+  const grid = reactive({
+    enabled: false,
+    x: { field: 'steps', text: '8, 12, 20', index: 0 },
+    y: { field: '', text: '', index: 0 },
+  })
+  function axis({ field, text, index }: typeof grid.x) {
+    if (!field) return
+    const values = text
+      .split(/[,，\n]/)
+      .map((v) => v.trim())
+      .filter(Boolean)
+      .map((v) => {
+        if (['sampler', 'schedule_type', 'prompt_sr'].includes(field)) return v
+        if (!Number.isFinite(Number(v))) throw new Error('对照值应为数字')
+        return Number(v)
+      })
+    if (!values.length) throw new Error('请填写参数对照值')
+    return { field, values, index: field === 'lora_weight' ? index : undefined }
+  }
+  const segmenters = ref<{ id: string; name: string }[]>([])
+  const detailer = reactive({
+    enabled: false,
+    model: '',
+    targets: 'face',
+    confidence: 0.5,
+    denoise: 0.5,
+    crop_factor: 3,
+    guide_size: 512,
+    max_size: 1024,
+    guide_size_for: 'bbox',
+    dilation: 10,
+    feather: 5,
+    drop_size: 10,
+    prompt: '',
+    negative_prompt: '',
+    steps: undefined as number | undefined,
+    guidance: undefined as number | undefined,
+  })
+  const upscaler = ref('lanczos')
+  const upscalers = ref<{ id: string; name: string }[]>([])
+  const localized = ref('')
   const scale = ref(1.5)
+  const hiresSteps = ref<number>(),
+    hiresGuidance = ref<number>(),
+    referenceSize = ref<number>()
   const denoise = ref(0.5)
   const controlId = ref('')
   const controlType = ref('canny')
   const controlStrength = ref(1)
   const preview = ref(true)
+  const embeddings = ref<{ id: string; token: string }[]>([])
+  const promptWeighting = ref(true)
   const loras = ref<{ id: string; weight: number }[]>([])
   const adapters = ref<Adapter[]>([])
   const controlnets = ref<Adapter[]>([])
@@ -145,7 +221,7 @@ export function useVisual(kind: 'image' | 'video') {
     control: string
     continuation: string
     images: string[]
-    videos: string[]
+    videos: { video: string; audio?: string; trim_start_seconds?: number; trim_end_seconds?: number }[]
     audios: string[]
   }>({
     first: '',
@@ -164,12 +240,56 @@ export function useVisual(kind: 'image' | 'video') {
   const family = computed(
     () =>
       catalog.value.find((c) => c.id === model.value)?.family ||
-      (status.value.loaded ? status.value.family : undefined)
+      (status.value.loaded && status.value.repo_id === model.value ? status.value.family : undefined)
   )
   const picked = computed(() => catalog.value.find((c) => c.id === model.value))
   const residents = computed(() => [status.value.display_repo_id, status.value.repo_id].filter(Boolean))
+  const pipeline = computed(
+    () =>
+      !online.value &&
+      (engine.value === 'diffusers' ||
+        (engine.value === 'auto' &&
+          (picked.value?.engine === 'diffusers' ||
+            (status.value.engine === 'diffusers' && residents.value.includes(model.value)))))
+  )
+  const h3 = computed(() => pipeline.value && family.value === 'minimax-h3')
+  const sonic = computed(() => pipeline.value && /^(minimax-h3$|cosmos3-nano|ltx-)/.test(family.value || ''))
+  const generateKeys = computed(() =>
+    !pipeline.value
+      ? supported[kind]
+      : video
+        ? []
+        : [
+            'prompts',
+            'seeds',
+            'clip_skip',
+            'cfg_rescale',
+            'cfg_interval_end',
+            'shift',
+            'base_shift',
+            'max_shift',
+            'variation_seed',
+            'variation_strength',
+          ]
+  )
+  const pendingSettings = computed(
+    () =>
+      !!(
+        pipeline.value &&
+        residents.value.includes(model.value) &&
+        status.value.loaded &&
+        (JSON.stringify(tuning) !== JSON.stringify({ ...defaultTuning(), ...status.value.tuning }) ||
+          memory.value !== (status.value.memory_mode || 'auto') ||
+          (h3.value && h3Task.value !== status.value.h3_task))
+      )
+  )
   const canGenerate = computed(
-    () => !!(model.value && (provider.value || (status.value.loaded && residents.value.includes(model.value))))
+    () =>
+      !!(
+        model.value &&
+        (provider.value ||
+          (status.value.loaded && residents.value.includes(model.value) && !pendingSettings.value))
+      )
   )
   const working = computed(() => !!task.value)
   const fraction = computed(() => {
@@ -187,6 +307,7 @@ export function useVisual(kind: 'image' | 'video') {
       generate: '正在生成',
       unload: '正在卸载',
       queue: '正在排队',
+      benchmark: '预热并比较两种执行方式',
       '': '',
     }[task.value]
   })
@@ -203,6 +324,9 @@ export function useVisual(kind: 'image' | 'video') {
     if (!model.value && response.loaded && !providerId.value)
       model.value = response.display_repo_id || response.repo_id || ''
     if (settings && response.loaded && !online.value) {
+      if (response.h3_task) h3Task.value = response.h3_task
+      if (response.memory_mode) memory.value = response.memory_mode
+      Object.assign(tuning, defaultTuning(), response.tuning || {})
       const d = response.defaults || response.generation_defaults
       steps.value = d?.steps
       guidance.value = d?.guidance
@@ -273,17 +397,25 @@ export function useVisual(kind: 'image' | 'video') {
       }
       if (params.provider) providerId.value = params.provider
       if (params.prompt) prompt.value = params.prompt
-      if (params.lora) loras.value = [{ id: params.lora, weight: 1 }]
-      else if (params.model) loras.value = []
+      if (params.lora) {
+        loras.value = [{ id: params.lora, weight: 1 }]
+        engine.value = /\.(gguf|safetensors)$/i.test(model.value) ? 'sd_cpp' : 'diffusers'
+      } else if (params.model) loras.value = []
     }
     try {
-      const [list, sources] = await Promise.all([
+      const [list, sources, cpu] = await Promise.all([
         api<{ models: CatalogItem[] }>('/api/inference/media/catalog'),
         api<MediaProvider[]>(native ? '/api/inference/media/providers' : '/api/providers/').catch(() => []),
+        kind === 'video' && native
+          ? api<{ needs_cpu_video: boolean; cpu_video: boolean }>('/api/inference/media/engines').catch(
+              () => undefined
+            )
+          : undefined,
         sync(!working.value && !model.value),
         refreshQueue(),
       ])
       if (destroyed || ticket !== sequence) return
+      blockedCPU.value = !!cpu?.needs_cpu_video && !cpu.cpu_video
       catalog.value = list.models.filter((m) => m.kind === kind)
       const previous = providerModels.value
       providers.value = sources.filter((p) => p.is_enabled && (!native || p.native))
@@ -338,7 +470,43 @@ export function useVisual(kind: 'image' | 'video') {
     clearTimeout(pollTimer)
     clearTimeout(queueTimer)
   })
-  watch([model, file, engine, extraLoad, memory, providerId], () => {
+  watch(model, () => {
+    trustFingerprint.value = ''
+    together.value = false
+    embeddings.value = []
+  })
+  watch(
+    () => references.first,
+    (value) => {
+      if (!value) {
+        workflow.value = ''
+        localized.value = ''
+      }
+    }
+  )
+  watch(
+    [
+      model,
+      width,
+      height,
+      steps,
+      batch,
+      guidance,
+      seed,
+      prompt,
+      negative,
+      frames,
+      fps,
+      () => status.value.load_id,
+    ],
+    () => {
+      score.value = undefined
+    }
+  )
+  watch(tuning, () => {
+    plan.value = undefined
+  })
+  watch([model, file, engine, extraLoad, memory, providerId, trustFingerprint, h3Task], () => {
     plan.value = undefined
     failed.value = ''
   })
@@ -387,11 +555,16 @@ export function useVisual(kind: 'image' | 'video') {
     return {
       model_path: model.value.trim(),
       memory_mode: memory.value,
-      engine: video ? undefined : engine.value,
+      h3_task: h3.value ? h3Task.value : undefined,
+      engine: engine.value,
+      trust_remote_code: !!trustFingerprint.value,
+      approved_remote_code_fingerprint: trustFingerprint.value || undefined,
       gguf_filename: selected || undefined,
       model_kind: selected ? (/\.gguf$/i.test(selected) ? 'gguf' : 'single_file') : undefined,
       loras: video && loras.value.length ? loras.value : undefined,
-      ...extraOptions(extraLoad.value, supported.load),
+      ...(pipeline.value
+        ? { ...tuning, gpu_ids: [...tuning.gpu_ids] }
+        : extraOptions(extraLoad.value, supported.load)),
     }
   }
   async function check() {
@@ -414,6 +587,7 @@ export function useVisual(kind: 'image' | 'video') {
     const token = (loadId.value = newID())
     try {
       const params = loadPayload()
+      let acknowledged = false
       let download: { download?: boolean; revision?: string; hub_source?: string; download_files?: string[] } = {}
       if (native) {
         loadControl = new AbortController()
@@ -426,6 +600,24 @@ export function useVisual(kind: 'image' | 'video') {
         ))
         if (current.incompatible_reason || current.plan_failed)
           throw new Error(current.incompatible_reason || '无法确定所需文件。')
+        if (current.memory?.exceeds) {
+          const fit = current.memory
+          const warning =
+            '权重至少需要 ' +
+            bytes(fit.estimated_bytes) +
+            '，当前' +
+            fit.source +
+            '预算为 ' +
+            bytes(fit.available_bytes) +
+            '。'
+          if (!fit.can_override)
+            throw new Error(warning + '可先尝试低显存模式或卸载其他模型。本机属主可在推理引擎的内存策略中调整。')
+          acknowledged = await confirmAction(
+            warning + '实际峰值可能更高，内存不足可能导致系统卡顿。继续加载？',
+            '超出可用预算'
+          )
+          if (!acknowledged) return
+        }
         if (current.total_bytes) {
           const files = current.entries.flatMap((e) => e.files || [])
           if (
@@ -452,7 +644,7 @@ export function useVisual(kind: 'image' | 'video') {
       }
       const result = await api<RenderStatus>(
         root + '/load',
-        { ...params, ...download, load_token: token },
+        { ...params, ...download, load_token: token, accept_memory_risk: acknowledged || undefined },
         'POST',
         undefined,
         loadControl?.signal
@@ -548,7 +740,7 @@ export function useVisual(kind: 'image' | 'video') {
       seed: typeof seed.value === 'number' ? seed.value : -1,
       live_preview: preview.value,
       reference_images: src.images.length ? src.images : undefined,
-      ...extraOptions(extraGenerate.value, supported[kind]),
+      ...extraOptions(extraGenerate.value, generateKeys.value),
     }
     if (video)
       return {
@@ -558,21 +750,70 @@ export function useVisual(kind: 'image' | 'video') {
         first_frame: src.first || undefined,
         last_frame: src.last || undefined,
         continuation_video: src.continuation || undefined,
-        reference_videos: src.videos.length ? src.videos.map((video) => ({ video })) : undefined,
+        fused_guidance: (pipeline.value && family.value?.startsWith('wan') && together.value) || undefined,
+        continuation_keep: src.continuation ? scene.keep : undefined,
+        guidance_2:
+          family.value?.endsWith('-a14b') && typeof scene.guidance2 === 'number' ? scene.guidance2 : undefined,
+        ...(pipeline.value && typeof scene.flow === 'number' ? { flow_shift: scene.flow } : {}),
+        ...(h3.value && typeof scene.audioFlow === 'number' ? { audio_flow_shift: scene.audioFlow } : {}),
+        reference_image_size: h3.value && src.images.length ? scene.refSize : undefined,
+        enable_sound: sonic.value ? scene.sound : undefined,
+        reference_videos: src.videos.length
+          ? src.videos.map((r) => ({
+              ...r,
+              trim_start_seconds: r.trim_start_seconds || undefined,
+              trim_end_seconds: r.trim_end_seconds || undefined,
+            }))
+          : undefined,
         reference_audios: src.audios.length ? src.audios : undefined,
       }
+    if (detailer.enabled && !detailer.model) throw new Error('请先下载并选择细节修复的选区模型。')
     if (src.last && !src.first) throw new Error('请先选择一张原图，再添加蒙版。')
     if (src.control && !controlId.value) throw new Error('请选择 ControlNet 模型。')
     return {
       ...common,
-      batch_size: batch.value,
+      batch_size: grid.enabled ? 1 : batch.value,
+      combine_batch: (!grid.enabled && pipeline.value && batch.value > 1 && together.value) || undefined,
+      detailer: detailer.enabled
+        ? {
+            ...detailer,
+            steps: detailer.steps || undefined,
+            guidance: typeof detailer.guidance === 'number' ? detailer.guidance : undefined,
+          }
+        : undefined,
+      xy: grid.enabled ? { x: axis(grid.x), y: axis(grid.y) } : undefined,
       init_image: src.first || undefined,
-      mask_image: src.last || undefined,
-      strength: src.first && !workflow.value ? strength.value : undefined,
-      workflow: workflow.value || undefined,
+      mask_image: workflow.value === 'edit' && localized.value ? undefined : src.last || undefined,
+      localized_edit:
+        src.last && workflow.value === 'edit' && localized.value
+          ? { mode: localized.value, image: src.last }
+          : undefined,
+      reference_resolution:
+        family.value === 'qwen-image-2.1' && typeof referenceSize.value === 'number'
+          ? referenceSize.value
+          : undefined,
+      upscale: src.first && workflow.value === 'upscale' ? scale.value : undefined,
+      upscale_model: src.first && workflow.value === 'upscale' ? upscaler.value : undefined,
+      embeddings: pipeline.value && embeddings.value.length ? embeddings.value : undefined,
+      prompt_weighting: promptWeighting.value,
+      layers: family.value === 'qwen-layered' ? scene.layers : undefined,
+      mask_blur: pipeline.value && src.last ? scene.maskBlur : undefined,
+      inpaint_only_masked: pipeline.value && src.last ? scene.localFill : undefined,
+      inpaint_padding: pipeline.value && src.last && scene.localFill ? scene.padding : undefined,
+      strength: src.first && (!workflow.value || workflow.value === 'upscale') ? strength.value : undefined,
+      workflow: src.first ? workflow.value || undefined : undefined,
       sampler: sampler.value === 'default' ? undefined : sampler.value,
       schedule_type: schedule.value || undefined,
-      hires: hires.value ? { scale: scale.value, denoise: denoise.value } : undefined,
+      hires:
+        hires.value && workflow.value !== 'upscale'
+          ? {
+              scale: scale.value,
+              denoise: denoise.value,
+              upscaler: upscaler.value,
+              steps: hiresSteps.value || undefined,
+              guidance: typeof hiresGuidance.value === 'number' ? hiresGuidance.value : undefined,
+            }
+          : undefined,
       loras: loras.value.length ? loras.value : undefined,
       controlnet: src.control
         ? {
@@ -586,10 +827,52 @@ export function useVisual(kind: 'image' | 'video') {
       model: providerId.value ? model.value : undefined,
     }
   }
+  async function compare() {
+    if (working.value || !canGenerate.value) return
+    failed.value = ''
+    try {
+      const input = payload()
+      if (
+        !(await confirmAction(
+          '用当前模型和参数进行一次预热、一次基准生成和一次合并生成。图片对照每轮至少生成两张。过程会占用计算资源，输出不会保存。继续？'
+        ))
+      )
+        return
+      if (working.value) return
+      task.value = 'benchmark'
+      score.value = undefined
+      loadControl = new AbortController()
+      score.value = await api(
+        root + (video ? '/fused-guidance/race' : '/batching/race'),
+        input,
+        'POST',
+        undefined,
+        loadControl.signal
+      )
+    } catch (e) {
+      if (!stopping.value) failed.value = humanError(e)
+    } finally {
+      if (task.value === 'benchmark') {
+        task.value = ''
+        loadControl = undefined
+        stopping.value = false
+      }
+    }
+  }
+  async function endSequence(id = generationId.value) {
+    try {
+      const response = await api<{ ending: boolean }>(root + '/generate/end-sequence', { cancel_id: id })
+      if (id === generationId.value) ending.value = response.ending
+      notify(response.ending ? '完成本张后结束，已生成图片会保留' : '该任务已结束或不支持逐张停止')
+    } catch (e) {
+      notify(humanError(e), 'error')
+    }
+  }
   async function generate(enqueue = false) {
     if (working.value || !canGenerate.value) return
     progress.value = {}
     failed.value = ''
+    ending.value = false
     task.value = enqueue ? 'queue' : 'generate'
     try {
       const id = (generationId.value = native ? newID() : '')
@@ -677,7 +960,9 @@ export function useVisual(kind: 'image' | 'video') {
     if (stopping.value) return
     stopping.value = true
     try {
-      if (task.value === 'load' && loadId.value) {
+      if (task.value === 'benchmark') {
+        loadControl?.abort()
+      } else if (task.value === 'load' && loadId.value) {
         if (native) loadControl?.abort()
         else await api(root + '/unload', { expected_load_id: loadId.value })
       } else if (task.value === 'generate') {
@@ -708,15 +993,23 @@ export function useVisual(kind: 'image' | 'video') {
     seed.value = record.seed ?? -1
     sampler.value = record.sampler || 'default'
     schedule.value = record.schedule_type || ''
+    scene.flow = record.flow_shift
+    scene.audioFlow = record.audio_flow_shift
+    scene.guidance2 = record.guidance_2
+    scene.keep = record.continuation_keep || 'last'
+    scene.refSize = record.reference_image_size || 'match'
+    scene.sound = record.enable_sound ?? record.has_audio ?? true
     if (!status.value.loaded) model.value = record.model
     notify('已复用提示词和主要参数')
   }
   return reactive({
     native,
+    blockedCPU,
     online,
     seconds,
     switchProvider,
     engine,
+    trustFingerprint,
     model,
     file,
     status,
@@ -726,6 +1019,13 @@ export function useVisual(kind: 'image' | 'video') {
     videoId,
     failed,
     memory,
+    pipeline,
+    h3,
+    h3Task,
+    scene,
+    sonic,
+    tuning,
+    pendingSettings,
     extraLoad,
     extraGenerate,
     providers,
@@ -745,11 +1045,25 @@ export function useVisual(kind: 'image' | 'video') {
     guidance,
     seed,
     batch,
+    together,
+    compare,
+    score,
+    endSequence,
+    ending,
     sampler,
     schedule,
     strength,
     workflow,
     hires,
+    grid,
+    detailer,
+    segmenters,
+    upscaler,
+    upscalers,
+    localized,
+    hiresSteps,
+    hiresGuidance,
+    referenceSize,
     scale,
     denoise,
     controlId,
@@ -757,6 +1071,8 @@ export function useVisual(kind: 'image' | 'video') {
     controlStrength,
     preview,
     loras,
+    embeddings,
+    promptWeighting,
     adapters,
     controlnets,
     references,
@@ -780,6 +1096,6 @@ export function useVisual(kind: 'image' | 'video') {
     generate,
     cancel,
     reuse,
-    advanced: { load: supported.load, generate: supported[kind] },
+    advanced: { load: supported.load, generate: generateKeys },
   })
 }

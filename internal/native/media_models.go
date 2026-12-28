@@ -15,9 +15,12 @@ import (
 )
 
 type mediaModel struct {
-	id, token, exe, path string
-	args                 []string
-	loras                []any
+	tuning                 M
+	id, token, exe, path   string
+	args                   []string
+	loras                  []any
+	family, memory, h3Task string
+	review                 *codeReview
 }
 
 type mediaLoad struct {
@@ -32,9 +35,25 @@ type mediaPreset struct {
 }
 
 var mediaPresets = []mediaPreset{
-	{"stable-diffusion-v1-5/stable-diffusion-v1-5", "Stable Diffusion 1.5", "image", "sd15", "v1-5-pruned-emaonly.safetensors", "", ""},
+	{
+		"stable-diffusion-v1-5/stable-diffusion-v1-5",
+		"Stable Diffusion 1.5",
+		"image",
+		"sd15",
+		"v1-5-pruned-emaonly.safetensors",
+		"",
+		"",
+	},
 	{"stabilityai/stable-diffusion-xl-base-1.0", "SDXL Base 1.0", "image", "sdxl", "sd_xl_base_1.0.safetensors", "", ""},
-	{"Comfy-Org/Wan_2.1_ComfyUI_repackaged", "Wan 2.1 文生视频 1.3B", "video", "wan", "split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors", "split_files/vae/wan_2.1_vae.safetensors", "split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors"},
+	{
+		"Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+		"Wan 2.1 文生视频 1.3B",
+		"video",
+		"wan",
+		"split_files/diffusion_models/wan2.1_t2v_1.3B_fp16.safetensors",
+		"split_files/vae/wan_2.1_vae.safetensors",
+		"split_files/text_encoders/umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+	},
 }
 
 const systemSpeech = "macOS 系统语音"
@@ -42,54 +61,130 @@ const systemSpeech = "macOS 系统语音"
 func (s *Service) mediaCatalog(audioOnly bool) M {
 	out := []M{}
 	if mediaBinary("say") != "" {
-		out = append(out, M{"id": systemSpeech, "kind": "audio", "display_name": systemSpeech, "task": "tts", "workflows": []string{"speak"}, "family": "say", "downloaded": true})
+		out = append(
+			out,
+			M{
+				"id":           systemSpeech,
+				"kind":         "audio",
+				"display_name": systemSpeech,
+				"task":         "tts",
+				"workflows":    []string{"speak"},
+				"family":       "say",
+				"downloaded":   true,
+			},
+		)
 	}
 	for _, id := range whisperNames {
-		out = append(out, M{"id": id, "kind": "audio", "display_name": "Whisper " + id, "family": "whisper", "task": "asr", "workflows": []string{"transcribe"}})
+		out = append(
+			out,
+			M{
+				"id":           id,
+				"kind":         "audio",
+				"display_name": "Whisper " + id,
+				"family":       "whisper",
+				"task":         "asr",
+				"workflows":    []string{"transcribe"},
+			},
+		)
 	}
+	out = append(out, s.audioPackagesCatalog()...)
 	if !audioOnly {
-		for _, v := range mediaPresets {
-			item := M{"id": v.id, "display_name": v.name, "kind": v.kind, "family": v.family, "filename": v.file}
-			if file := s.cachedMedia(v.id, v.file); file != "" {
-				item["downloaded"] = true
+		out = append(out, s.visualCatalog()...)
+	}
+	if s.member != nil {
+		grant, e := s.member.grant()
+		out = slices.DeleteFunc(out, func(row M) bool {
+			id := str(row, "id")
+			if filepath.IsAbs(id) || id == systemSpeech {
+				return false
 			}
-			out = append(out, item)
-		}
-		for _, w := range s.inventory() {
-			if w.partial || w.format == "adapter" || w.format == "diffusers" {
-				continue
+			if row["engine"] == "audiocpp" {
+				id = audioRepo
 			}
-			for _, path := range w.parts {
-				if !isMediaWeight(path) || weightShard.MatchString(filepath.Base(path)) || gguf(path) && path != w.path {
-					continue
-				}
-				base := strings.ToLower(filepath.Base(path))
-				name := strings.ToLower(w.repo + "/" + base)
-				if strings.Contains(name, "controlnet") || strings.Contains(name, "lora") || strings.Contains(base, "vae") || strings.Contains(base, "clip_") || strings.Contains(base, "t5") {
-					continue
-				}
-				var kind string
-				switch {
-				case strings.Contains(name, "video"), strings.Contains(name, "wan2"), strings.Contains(name, "ltx-"):
-					kind = "video"
-				case strings.Contains(name, "stable-diffusion"), strings.Contains(name, "sdxl"), strings.Contains(name, "flux"), strings.Contains(name, "-image"):
-					kind = "image"
-				default:
-					continue
-				}
-				size := w.size
-				if path != w.path {
-					if info, err := os.Stat(path); err == nil {
-						size = info.Size()
-					}
-				}
-				out = append(out, M{"id": path, "display_name": filepath.Base(path), "kind": kind, "family": "sd_cpp", "size_bytes": size, "downloaded": true})
+			if row["family"] == "whisper" {
+				id, _, _ = speechFiles(id, "gguf", "")
 			}
-		}
+			return e != nil || !grant.allowsModel("", id)
+		})
 	}
 	return M{"models": out, "native": true}
 }
 
+func (s *Service) visualCatalog() []M {
+	var out []M
+
+	for _, v := range mediaPresets {
+		item := M{"id": v.id, "display_name": v.name, "kind": v.kind, "family": v.family, "filename": v.file}
+		if file := s.cachedMedia(v.id, v.file); file != "" {
+			item["downloaded"] = true
+		}
+		out = append(out, item)
+	}
+	out = append(out, s.pipelineCatalog()...)
+	for _, w := range s.inventory() {
+		if w.format == "diffusers" && !w.partial {
+			if f := detectRenderFamily(w.path); f.name != "" && diffusionIndex(w.path) != "" {
+				out = append(
+					out,
+					M{
+						"id":           w.path,
+						"display_name": filepath.Base(w.path),
+						"engine":       "diffusers",
+						"family":       f.name,
+						"kind":         pipelineKind(f),
+						"downloaded":   true,
+					},
+				)
+			}
+		}
+		if w.partial || w.format == "adapter" || w.format == "diffusers" {
+			continue
+		}
+		for _, path := range w.parts {
+			if !isMediaWeight(path) || weightShard.MatchString(filepath.Base(path)) || gguf(path) && path != w.path {
+				continue
+			}
+			base := strings.ToLower(filepath.Base(path))
+			name := strings.ToLower(w.repo + "/" + base)
+			if strings.Contains(name, "controlnet") || strings.Contains(name, "lora") || strings.Contains(base, "vae") ||
+				strings.Contains(base, "clip_") ||
+				strings.Contains(base, "t5") {
+				continue
+			}
+			var kind string
+			switch {
+			case strings.Contains(name, "video"), strings.Contains(name, "wan2"), strings.Contains(name, "ltx-"):
+				kind = "video"
+			case strings.Contains(name, "stable-diffusion"),
+				strings.Contains(name, "sdxl"),
+				strings.Contains(name, "flux"),
+				strings.Contains(name, "-image"):
+				kind = "image"
+			default:
+				continue
+			}
+			size := w.size
+			if path != w.path {
+				if info, err := os.Stat(path); err == nil {
+					size = info.Size()
+				}
+			}
+			out = append(
+				out,
+				M{
+					"id":           path,
+					"display_name": filepath.Base(path),
+					"kind":         kind,
+					"family":       "sd_cpp",
+					"size_bytes":   size,
+					"downloaded":   true,
+				},
+			)
+		}
+	}
+
+	return out
+}
 func (s *Service) mediaAdapters(control bool) M {
 	key := "loras"
 	if control {
@@ -102,14 +197,26 @@ func (s *Service) mediaAdapters(control bool) M {
 			run := obj(v["run"])
 			path := str(run, "lora_path")
 			if info, e := os.Stat(path); e == nil && info.Mode().IsRegular() {
-				items = append(items, M{"id": path, "source": "local", "display_name": filepath.Base(filepath.Dir(path)), "format": "safetensors", "families": []string{str(run, "family")}, "size_bytes": info.Size(), "weight_default": 1})
+				items = append(
+					items,
+					M{
+						"id":             path,
+						"source":         "local",
+						"display_name":   filepath.Base(filepath.Dir(path)),
+						"format":         "safetensors",
+						"families":       []string{str(run, "family")},
+						"size_bytes":     info.Size(),
+						"weight_default": 1,
+					},
+				)
 			}
 		}
 	}
 	for _, w := range s.inventory() {
 		for _, f := range w.parts {
 			base := strings.ToLower(w.repo + "/" + filepath.Base(w.path) + "/" + filepath.Base(f))
-			if control && !strings.Contains(base, "controlnet") || !control && !strings.Contains(base, "lora") && w.format != "adapter" {
+			if control && !strings.Contains(base, "controlnet") ||
+				!control && !strings.Contains(base, "lora") && w.format != "adapter" {
 				continue
 			}
 			if isMediaWeight(f) {
@@ -155,6 +262,13 @@ func (s *Service) cachedMedia(repo, file string) string {
 var whisperNames = []string{"tiny", "base", "small", "large-v3-turbo", "large-v3"}
 
 func (s *Service) whisperPath(model string) string {
+	if s.member != nil {
+		repo, _, err := speechFiles(model, "gguf", "")
+		g, e := s.member.grant()
+		if err != nil || e != nil || !g.allowsModel("", repo) {
+			return ""
+		}
+	}
 	if filepath.IsAbs(model) && strings.EqualFold(filepath.Ext(model), ".bin") {
 		return model
 	}
@@ -166,24 +280,6 @@ func (s *Service) whisperPath(model string) string {
 		return path
 	}
 	return s.cachedMedia("ggerganov/whisper.cpp", "ggml-"+model+".bin")
-}
-
-func (s *Service) mediaSTTStatus() M {
-	downloaded := []string{}
-	for _, name := range whisperNames {
-		if s.whisperPath(name) != "" {
-			downloaded = append(downloaded, name)
-		}
-	}
-	gguf := M{"available": mediaBinary("whisper-cli") != "", "models": whisperNames, "downloaded_models": downloaded, "default_model": "base"}
-	if model := s.selectedMedia("stt"); model.id != "" {
-		gguf["loaded_model"] = model.id
-		gguf["device"] = "auto"
-		if slices.Contains(model.args, "-ng") {
-			gguf["device"] = "cpu"
-		}
-	}
-	return M{"gguf": gguf, "native": true}
 }
 
 func checkMediaWeight(path string, whisper bool) error {
@@ -226,14 +322,46 @@ func (s *Service) selectedMedia(kind string) mediaModel {
 
 func (s *Service) mediaStatus(kind string) M {
 	model := s.selectedMedia(kind)
-	result := M{"native": true, "loaded": model.id != "", "engine": model.exe, "load_id": model.token, "repo_id": model.id, "display_repo_id": model.id, "on_demand": true}
+	result := M{
+		"native":          true,
+		"loaded":          model.id != "",
+		"engine":          model.exe,
+		"load_id":         model.token,
+		"repo_id":         model.id,
+		"display_repo_id": model.id,
+		"on_demand":       true,
+	}
+	if kind != "audio" {
+		result["cards"] = s.training.cards
+		result["backend"] = s.training.device
+		result["tuning"] = model.tuning
+	}
 	if kind == "video" {
-		result["defaults"] = M{"num_frames": 81, "fps": 16, "default_resolution": []int{832, 480}, "resolution_multiple": 16}
+		result["defaults"] = M{
+			"num_frames":          81,
+			"fps":                 16,
+			"default_resolution":  []int{832, 480},
+			"resolution_multiple": 16,
+		}
+	}
+	if model.exe == "diffusers" {
+		f := renderFamily(model.family)
+		result["family"] = f.name
+		result["defaults"] = renderDefaults(f)
+		result["h3_task"] = model.h3Task
+		result["memory_mode"] = model.memory
 	}
 	if kind == "audio" {
 		result["is_audio"] = model.id != ""
 		result["model_identifier"] = model.id
 		result["audio_workflows"] = []string{"speak"}
+		result["available"] = s.audioCLI() != ""
+		if spec := audioSpec(model.id); spec.name != "" {
+			result["audio_workflows"] = strings.Fields(spec.flows)
+			result["audio_options"] = model.tuning
+			result["device"] = model.memory
+			result["family"] = model.family
+		}
 	}
 	return result
 }
@@ -282,9 +410,11 @@ type mediaSelection struct {
 
 func selectMediaWeights(kind string, m M) (mediaSelection, error) {
 	id := strings.TrimSpace(str(m, "model_path"))
-	sel := mediaSelection{main: str(m, "gguf_filename"), encoder: str(m, "text_encoder_file"), vae: str(m, "vae_file"), clip: str(m, "clip_l_file")}
-	if str(m, "engine") == "diffusers" {
-		return sel, errors.New("本机使用 sd-cli，请选择单文件权重或连接媒体提供商")
+	sel := mediaSelection{
+		main:    str(m, "gguf_filename"),
+		encoder: str(m, "text_encoder_file"),
+		vae:     str(m, "vae_file"),
+		clip:    str(m, "clip_l_file"),
 	}
 	switch {
 	case filepath.IsAbs(id):
@@ -365,13 +495,13 @@ func (s *Service) resolveMediaSelection(sel mediaSelection) (map[string]string, 
 	return paths, missing, nil
 }
 
-func (s *Service) mediaPlan(r *http.Request, kind string, m M) (M, error) {
+func (s *Service) visualPlan(r *http.Request, kind string, m M) (M, error) {
 	out := M{"total_bytes": 0, "required_bytes": 0, "entries": []M{}}
 	if kind == "audio" {
-		if str(m, "model_path") != systemSpeech || mediaBinary("say") == "" {
-			out["incompatible_reason"] = "本机可使用 macOS 系统语音，其他音频模型请连接独立 audio.cpp 服务。"
-		}
-		return out, nil
+		return s.audioModel(r, m, nil, nil)
+	}
+	if s.usePipeline(m) {
+		return s.pipelinePlan(r, kind, m, nil, nil)
 	}
 	sel, err := selectMediaWeights(kind, m)
 	if err != nil {
@@ -413,6 +543,13 @@ func (s *Service) mediaPlan(r *http.Request, kind string, m M) (M, error) {
 }
 
 func (s *Service) prepareVisual(r *http.Request, kind string, m M, load *mediaLoad, model *mediaModel) error {
+	if s.usePipeline(m) {
+		plan, err := s.pipelinePlan(r, kind, m, load, model)
+		if err != nil {
+			return err
+		}
+		return s.checkMediaMemory(r, int64(num(plan, "required_bytes")), m)
+	}
 	if mediaBinary("sd-cli") == "" {
 		return errors.New("请将独立 sd-cli 放入 BQTRAIN_MEDIA_BIN 或系统 PATH，也可选择媒体提供商")
 	}
@@ -446,22 +583,8 @@ func (s *Service) prepareVisual(r *http.Request, kind string, m M, load *mediaLo
 		if e != nil {
 			return e
 		}
-		s.media.mu.Lock()
-		load.download = d
-		s.media.mu.Unlock()
-		select {
-		case <-r.Context().Done():
-			if !shared {
-				d.cancel()
-			}
-			return r.Context().Err()
-		case <-d.done:
-			if d.state != "complete" {
-				if d.problem != "" {
-					return errors.New(d.problem)
-				}
-				return errors.New("模型下载已取消")
-			}
+		if err := s.awaitMedia(r.Context(), load, d, shared); err != nil {
+			return err
 		}
 		paths, missing, err = s.resolveMediaSelection(sel)
 		if err != nil {
@@ -470,6 +593,15 @@ func (s *Service) prepareVisual(r *http.Request, kind string, m M, load *mediaLo
 		if len(missing) != 0 {
 			return errors.New("未找到刚下载的媒体模型，请刷新模型库")
 		}
+	}
+	var total int64
+	for _, file := range paths {
+		if st, e := os.Stat(file); e == nil {
+			total += st.Size()
+		}
+	}
+	if e := s.checkMediaMemory(r, total, m); e != nil {
+		return e
 	}
 	model.path = paths[sel.main]
 	model.exe = "sd-cli"
@@ -536,34 +668,9 @@ func (s *Service) loadMedia(r *http.Request, kind string, m M) (M, error) {
 	h.mu.Unlock()
 	switch kind {
 	case "audio":
-		if model.id != systemSpeech || mediaBinary("say") == "" {
-			err = errors.New("请选择系统语音或在模型提供商中连接独立音频服务")
-		}
-		model.exe = "say"
+		_, err = s.audioModel(r.WithContext(ctx), m, load, &model)
 	case "stt":
-		model.exe = "whisper-cli"
-		model.path = s.whisperPath(model.id)
-		switch {
-		case !slices.Contains([]string{"gguf", ""}, str(m, "engine")):
-			err = errors.New("本机支持 whisper.cpp，其他转写服务请使用模型提供商")
-		case mediaBinary(model.exe) == "":
-			err = errors.New("未找到 whisper-cli，请配置独立 whisper.cpp 或选择在线转写服务")
-		case model.path == "":
-			err = errors.New("请先下载转写权重，或选择本地 .bin 文件")
-		default:
-			err = checkMediaWeight(model.path, true)
-		}
-		device := str(m, "device")
-		if device == "" || device == "default" {
-			device, _ = s.get("bq_stt_device", "auto").(string)
-		}
-		switch device {
-		case "cpu":
-			model.args = []string{"-ng"}
-		case "auto":
-		default:
-			err = errors.New("不支持的转写设备")
-		}
+		err = s.prepareSpeech(m, &model, false)
 	default:
 		err = s.prepareVisual(r.WithContext(ctx), kind, m, load, &model)
 	}

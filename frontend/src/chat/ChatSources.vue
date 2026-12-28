@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { FilePlus, FileText, RefreshCw, Search, Trash2 } from 'lucide-vue-next'
 import { api, confirmAction, notify, upload } from '../api'
@@ -132,7 +133,7 @@ async function search() {
         <FileText :size="14" />
         <span class="truncate" :title="d.filename">{{ d.filename }}</span>
         <small class="muted" :title="d.error || d.status">
-          {{ d.projectId ? '项目 · ' : '' }}{{ labels[d.status] || d.status
+          {{ d.projectId ? '项目 · ' : '' }}{{ translateUI(labels[d.status] || d.status)
           }}{{ d.numChunks ? ' · ' + d.numChunks + ' 段' : '' }}
         </small>
         <button

@@ -1,19 +1,14 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
-import { api, desktop, engine, saveText, copy } from '../api'
+import { ref } from 'vue'
+import { api, desktop, engine } from '../api'
+import { browserMode } from '../web'
 import { useLoad } from './common'
 import SettingsHead from './SettingsHead.vue'
-const logs = ref<string[]>([])
-const filter = ref('')
+import LogViewer from './LogViewer.vue'
 const hardware = ref<{ backend: string; versions: Record<string, string> }>()
 const { loading, reload, error } = useLoad(async () => {
-  const [entries, system] = await Promise.all([desktop().Logs(), api('/api/system/hardware')])
-  logs.value = entries
-  hardware.value = system
-}, 3500)
-const shown = computed(() =>
-  logs.value.filter((line) => line.toLowerCase().includes(filter.value.trim().toLowerCase())).join('\n')
-)
+  hardware.value = await api('/api/system/hardware')
+})
 </script>
 <template>
   <div class="stack">
@@ -39,20 +34,9 @@ const shown = computed(() =>
         <b>数据目录</b>
         <code>{{ engine?.home }}</code>
       </div>
-      <button class="secondary" @click="desktop().OpenHome()">打开数据目录</button>
+      <button v-if="!browserMode" class="secondary" @click="desktop().OpenHome()">打开数据目录</button>
     </section>
-    <section class="panel stack">
-      <div class="between">
-        <h2>运行日志</h2>
-        <div class="row">
-          <button :disabled="!shown" @click="copy(shown)">复制</button>
-          <button :disabled="!shown" @click="saveText('bqtrain.log', shown)">导出</button>
-        </div>
-      </div>
-      <p class="hint">日志可能包含本地路径和模型名称，分享前请核对内容。</p>
-      <input v-model="filter" type="search" placeholder="筛选日志" />
-      <pre class="code">{{ shown || '暂无匹配日志' }}</pre>
-    </section>
+    <LogViewer />
   </div>
 </template>
 <style scoped>

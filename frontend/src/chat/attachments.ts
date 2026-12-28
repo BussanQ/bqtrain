@@ -30,6 +30,7 @@ export async function readAttachment(file: File, codeEnabled: boolean): Promise<
     const form = new FormData()
     form.set('file', file)
     form.set('page_numbers', 'true')
+    if (/\.pdf$/i.test(file.name)) form.set('ocr', 'auto')
     let text: string
     if (
       mime.startsWith('text/') ||

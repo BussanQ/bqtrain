@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, ref } from 'vue'
 import { LoaderCircle, Play, Rows3 } from 'lucide-vue-next'
 import CatalogDialog from './CatalogDialog.vue'
@@ -8,9 +9,10 @@ const props = defineProps<{
   name: string
   mode: 'preview' | 'full'
   busy: boolean
+  loading?: { phase: string; fraction: number }
   error: string
 }>()
-const emit = defineEmits<{ close: []; start: [config: Config] }>()
+const emit = defineEmits<{ cancelLoad: []; close: []; start: [config: Config] }>()
 const run = ref<Config>(clone(props.payload.run))
 const modelCount = props.payload.recipe.columns.filter((c) => c.model_alias).length
 const endpoints = networkNotice(props.payload.recipe)
@@ -62,6 +64,11 @@ function start() {
         每行有 {{ modelCount }} 列调用模型，预计至少
         {{ modelCount * Number(run.rows || 0) }} 次生成请求。外部服务可能计费，重试或工具调用会增加用量。
       </p>
+      <div class="row" v-if="loading">
+        <span class="hint">{{ loading.phase }}</span>
+        <progress :value="loading.fraction || undefined" max="1" />
+        <button type="button" @click="emit('cancelLoad')">取消加载</button>
+      </div>
       <p v-if="endpoints" class="note endpoints">{{ endpoints }}</p>
       <details>
         <summary>并行、重试与提前停止</summary>
@@ -109,7 +116,7 @@ function start() {
           </template>
         </div>
       </details>
-      <p v-if="error" class="error-box">{{ error }}</p>
+      <p v-if="error" class="error-box">{{ translateUI(error) }}</p>
     </form>
     <template #footer>
       <span class="hint">运行前将保存并校验当前配方。</span>

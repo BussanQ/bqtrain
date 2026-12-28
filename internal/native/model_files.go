@@ -14,7 +14,8 @@ func (s *Service) removeModelFiles(paths []string, repo string, remove func() er
 	}
 	select {
 	case s.embedding.gate <- struct{}{}:
-		defer s.unlockEncoder()
+		// File retirement owns the pipe mutex only. No inference lease was acquired.
+		defer func() { <-s.embedding.gate }()
 	default:
 		return errors.New("请等待嵌入模型完成当前操作")
 	}
@@ -76,6 +77,9 @@ func (s *Service) removeModelFiles(paths []string, repo string, remove func() er
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if uses(s.helperPath) {
+		return errors.New("请等待辅助模型完成当前任务")
+	}
 	if s.loading != nil {
 		return errors.New("请等待模型加载完成")
 	}

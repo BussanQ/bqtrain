@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
+import { clockOnly } from '../formatting.ts'
 import { computed, onMounted, ref, watch } from 'vue'
 import {
   ArrowDownToLine,
@@ -14,7 +16,7 @@ import {
 } from 'lucide-vue-next'
 import { api, confirmAction, download, external, nativeOwner, navigate, notify } from '../api'
 import { errorText, query, repoId, when, type Sample } from './catalog'
-import { prefix, type Config } from './recipe'
+import { columnKinds, prefix, type Config } from './recipe'
 import { jobPath, stateNames, terminal, type Execution, type LogLine } from './recipeJobs'
 import CatalogDialog from './CatalogDialog.vue'
 import SamplesTable from './SamplesTable.vue'
@@ -47,6 +49,7 @@ async function confirmTool(id: string, decision: 'allow' | 'deny') {
 function selectProcessor(input: Event) {
   processor.value = (input.target as HTMLSelectElement).value
   rows.value = []
+  hidden.value = []
   total.value = 0
   void read()
 }
@@ -54,6 +57,16 @@ const page = ref(0),
   limit = 20,
   total = ref(0)
 const rows = ref<Sample[]>([])
+const hidden = ref<string[]>([])
+const columns = computed(() => Array.from(new Set(rows.value.flatMap((row) => Object.keys(row)))))
+const shown = computed(() => columns.value.filter((key) => !hidden.value.includes(key)))
+const visibleRows = computed(() =>
+  hidden.value.length
+    ? rows.value.map((row) =>
+        Object.fromEntries(shown.value.filter((k) => Object.hasOwn(row, k)).map((k) => [k, row[k]]))
+      )
+    : rows.value
+)
 const busy = ref('')
 const error = ref('')
 const analysis = ref<Config>()
@@ -79,8 +92,13 @@ const tabs = computed(() => [
   ...(props.live ? [{ id: 'events', name: '运行日志' }] : []),
   ...(done.value && props.job.artifact_path ? [{ id: 'publish', name: '发布到 Hub' }] : []),
 ])
+let pendingRead = false
 async function read(index = 0) {
-  if (busy.value || !readable.value) return
+  if (!readable.value) return
+  if (busy.value) {
+    if (busy.value === 'dataset') pendingRead = true
+    return
+  }
   busy.value = 'dataset'
   error.value = ''
   try {
@@ -101,6 +119,10 @@ async function read(index = 0) {
     error.value = running.value ? '还没有可用结果。稍后可刷新查看已完成的批次。' : errorText(e)
   } finally {
     busy.value = ''
+    if (pendingRead) {
+      pendingRead = false
+      void read(page.value)
+    }
   }
 }
 async function loadAnalysis() {
@@ -112,6 +134,24 @@ async function loadAnalysis() {
   }
 }
 const stats = computed(() => props.job.analysis || analysis.value)
+const insights = computed(() => {
+  const cols = (stats.value?.column_statistics || []) as Config[]
+  const count = cols.reduce((sum, c) => sum + (Number(c.num_records) || 0), 0)
+  const missing = cols.reduce((sum, c) => sum + (Number(c.num_null) || 0), 0)
+  return {
+    blank: count ? (100 * missing) / count : 0,
+    llm: cols.filter((c) => String(c.column_type).startsWith('llm-')).length,
+    extra: cols.filter((c) => /__(trace|reasoning_content|citations)$/.test(c.column_name)).length,
+    repetitive: cols
+      .filter(
+        (c) =>
+          c.num_records >= 10 &&
+          c.num_unique != null &&
+          c.num_unique / Math.max(1, c.num_records - c.num_null) <= 0.05
+      )
+      .map((c) => c.column_name),
+  }
+})
 async function save(format: 'jsonl' | 'parquet') {
   if (busy.value) return
   busy.value = format
@@ -179,11 +219,15 @@ function showDataset() {
 }
 function clock(ts?: number) {
   if (!ts) return ''
-  return new Date(ts * (ts < 1e12 ? 1000 : 1)).toLocaleTimeString('zh-CN', { hour12: false })
+  return clockOnly(ts * (ts < 1e12 ? 1000 : 1), true)
 }
 watch([done, () => props.job.has_analysis], () => {
-  if (done.value && !busy.value) read()
+  if (done.value) void read()
   if (done.value) loadAnalysis()
+})
+watch([() => props.job.dataset_rows, tab], ([count, t]) => {
+  if (running.value && t === 'dataset' && Number(count) > 0 && (total.value < 500 || !rows.value.length))
+    void read(page.value)
 })
 watch(tab, () => {
   error.value = ''
@@ -194,6 +238,7 @@ onMounted(() => {
     read()
     loadAnalysis()
   } else if (props.job.status === 'error' && props.live) tab.value = 'events'
+  else if (running.value && props.job.dataset_rows) void read()
 })
 </script>
 <template>
@@ -208,7 +253,7 @@ onMounted(() => {
         <span class="pill" :class="{ positive: done, pending: running }">
           <LoaderCircle v-if="running" class="spin" :size="13" />
           <Check v-if="done" :size="13" />
-          {{ label }}
+          {{ translateUI(label) }}
         </span>
         <span v-if="job.current_column && running" class="path">{{ job.current_column }}</span>
         <span v-if="job.batch?.total && running" class="hint">
@@ -240,6 +285,7 @@ onMounted(() => {
           <span v-if="progress.percent != null">{{ Number(progress.percent).toFixed(1) }}%</span>
           <span v-if="progress.done != null">处理 {{ progress.done }} / {{ progress.total || '—' }}</span>
           <span v-if="progress.rate != null">{{ Number(progress.rate).toFixed(2) }} 行/秒</span>
+          <span v-if="progress.filtered">已过滤 {{ progress.filtered }}</span>
           <span v-if="progress.failed" class="bad">失败 {{ progress.failed }}</span>
           <span v-if="progress.eta_sec != null">预计剩余 {{ Math.round(progress.eta_sec) }} 秒</span>
           <span v-if="job.column_progress?.percent != null">
@@ -249,6 +295,12 @@ onMounted(() => {
         <p v-if="job.source_progress" class="hint">
           {{ job.source_progress.repo }} · {{ job.source_progress.resource }} ·
           {{ job.source_progress.message || job.source_progress.status }}
+          · 已读取 {{ job.source_progress.fetched }} / {{ job.source_progress.target }} 条 ·
+          {{ job.source_progress.comments_fetched }} 条评论
+          <span v-if="job.source_progress.rate_remaining != null">
+            · 剩余额度 {{ job.source_progress.rate_remaining }}
+          </span>
+          <span v-if="job.source_progress.retry_at">· {{ clock(job.source_progress.retry_at) }} 自动重试</span>
         </p>
       </div>
       <template v-if="running && job.bqNative && nativeOwner()">
@@ -286,17 +338,34 @@ onMounted(() => {
               <option v-for="name in stats.processors" :key="name" :value="name">结构转换 · {{ name }}</option>
             </select>
           </label>
-          <SamplesTable v-if="rows.length" :key="page" :rows="rows" :offset="page * limit" />
+          <details v-if="columns.length">
+            <summary>显示列 · {{ shown.length }} / {{ columns.length }}</summary>
+            <div class="wrap-row">
+              <label v-for="name of columns" :key="name" class="check">
+                <input
+                  :checked="!hidden.includes(name)"
+                  type="checkbox"
+                  @change="hidden = hidden.includes(name) ? hidden.filter((x) => x !== name) : [...hidden, name]"
+                />
+                {{ name }}
+              </label>
+              <button @click="hidden = []">显示全部</button>
+              <button @click="hidden = [...columns]">隐藏全部</button>
+            </div>
+          </details>
+          <p v-if="running" class="hint">随批次更新预览，完整生成时最多暂存 500 行样本。</p>
+          <SamplesTable
+            v-if="rows.length && shown.length"
+            :key="page"
+            :rows="visibleRows"
+            :columns="shown"
+            :offset="page * limit"
+          />
+          <div v-else-if="rows.length" class="note">已隐藏全部列，可从“显示列”恢复。</div>
           <div v-else class="empty">
             <Database :size="22" class="muted" />
             <p>
-              {{
-                busy === 'dataset'
-                  ? '正在读取结果…'
-                  : running
-                    ? '任务在后台运行，完成后会自动显示生成结果。'
-                    : '暂无可预览的数据。'
-              }}
+              {{ busy === 'dataset' ? '正在读取结果…' : running ? '正在生成第一批样本。' : '暂无可预览的数据。' }}
             </p>
           </div>
           <div class="wrap-row">
@@ -332,7 +401,24 @@ onMounted(() => {
       </template>
       <template v-else-if="tab === 'analysis'">
         <div v-if="stats" class="stack">
-          <p>有效记录 {{ stats.num_records ?? '—' }} / {{ stats.target_num_records ?? '—' }}</p>
+          <p>
+            有效记录 {{ stats.num_records ?? '—' }} / {{ stats.target_num_records ?? '—' }}
+            <span v-if="stats.filtered_rows">· 过滤 {{ stats.filtered_rows }} 行</span>
+            <span v-if="stats.failed_rows">· 失败 {{ stats.failed_rows }} 行</span>
+          </p>
+          <p class="hint">
+            用时 {{ Math.round(elapsed) }} 秒 · 模型生成 {{ insights.llm }} 列 · 附加记录 {{ insights.extra }} 列 ·
+            空值率 {{ insights.blank.toFixed(2) }}%
+          </p>
+          <p class="hint" v-if="insights.repetitive.length">
+            不同值占比不高于 5% 的列 · {{ insights.repetitive.join('、') }}
+          </p>
+          <div v-if="stats.validation?.length" class="note">
+            <p v-for="check of stats.validation">
+              {{ check.column_name }} · 已校验 {{ check.checked }} 行，未通过 {{ check.invalid }} 行，过滤
+              {{ check.filtered }} 行
+            </p>
+          </div>
           <table v-if="stats.column_statistics?.length">
             <thead>
               <tr>
@@ -341,15 +427,19 @@ onMounted(() => {
                 <th>记录</th>
                 <th>空值</th>
                 <th>不同值</th>
+                <th>平均输入 Token</th>
+                <th>平均输出 Token</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="s in stats.column_statistics" :key="s.column_name">
                 <td>{{ s.column_name }}</td>
-                <td>{{ s.simple_dtype || s.pyarrow_dtype }}</td>
+                <td>{{ columnKinds[s.column_type] || s.column_type }} {{ s.simple_dtype || s.pyarrow_dtype }}</td>
                 <td>{{ s.num_records }}</td>
                 <td>{{ s.num_null }}</td>
-                <td>{{ s.num_unique }}</td>
+                <td>{{ s.num_unique ?? '—' }}</td>
+                <td>{{ s.avg_input_tokens == null ? '—' : Number(s.avg_input_tokens).toFixed(1) }}</td>
+                <td>{{ s.avg_output_tokens == null ? '—' : Number(s.avg_output_tokens).toFixed(1) }}</td>
               </tr>
             </tbody>
           </table>

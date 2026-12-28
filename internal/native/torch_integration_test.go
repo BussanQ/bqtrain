@@ -41,7 +41,13 @@ func TestTorchTrainingObjectives(t *testing.T) {
 		t.Fatal(err)
 	}
 	model := join(cache, "snapshots", rev)
-	cmd := exec.CommandContext(t.Context(), cfg.Python, "-IB", filepath.Join("..", "..", "scripts", "tiny_model.py"), model)
+	cmd := exec.CommandContext(
+		t.Context(),
+		cfg.Python,
+		"-IB",
+		filepath.Join("..", "..", "scripts", "tiny_model.py"),
+		model,
+	)
 	if b, e := cmd.CombinedOutput(); e != nil {
 		t.Fatal(e, string(b))
 	}
@@ -119,7 +125,8 @@ func TestTorchTrainingObjectives(t *testing.T) {
 			}
 			detail := agentAPI(t, s, "GET", "train/runs/"+id, nil, 200)
 			run := obj(detail["run"])
-			if run["status"] != "completed" || run["can_resume"] != true || num(run, "final_step") != 1 || run["final_loss"] == nil {
+			if run["status"] != "completed" || run["can_resume"] != true || num(run, "final_step") != 1 ||
+				run["final_loss"] == nil {
 				t.Fatal(run)
 			}
 			if run["artifacts_available"] != true || run["artifact_path"] != run["output_dir"] {
@@ -214,7 +221,8 @@ func TestTorchDiffusionTraining(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 		}
 		run := agentAPI(t, s, "GET", "train/diffusion/runs/"+id, nil, 200)
-		if run["status"] != "completed" || run["can_resume"] != true || num(run, "step") != steps || run["final_loss"] == nil ||
+		if run["status"] != "completed" || run["can_resume"] != true || num(run, "step") != steps ||
+			run["final_loss"] == nil ||
 			str(run, "lora_path") == "" {
 			t.Fatal(run)
 		}
@@ -226,7 +234,11 @@ func TestTorchDiffusionTraining(t *testing.T) {
 		t.Fatal("sample missing")
 	}
 	sample := obj(list(first["samples"])[0])
-	req := httptest.NewRequest("GET", "/api/train/diffusion/runs/"+str(first, "id")+"/sample?path="+str(sample, "path"), nil)
+	req := httptest.NewRequest(
+		"GET",
+		"/api/train/diffusion/runs/"+str(first, "id")+"/sample?path="+str(sample, "path"),
+		nil,
+	)
 	w := httptest.NewRecorder()
 	if !s.Handle(w, req) || w.Code != 200 || !bytes.HasPrefix(w.Body.Bytes(), []byte("\x89PNG")) {
 		t.Fatal(w.Code)
@@ -275,7 +287,13 @@ func TestTorchTrainingModalities(t *testing.T) {
 		t.Fatal("set BQTRAIN_PYTHON")
 	}
 	t.Setenv("HF_HUB_OFFLINE", "1")
-	cmd := exec.CommandContext(t.Context(), cfg.Python, "-IB", filepath.Join("..", "..", "scripts", "tiny_modalities.py"), root)
+	cmd := exec.CommandContext(
+		t.Context(),
+		cfg.Python,
+		"-IB",
+		filepath.Join("..", "..", "scripts", "tiny_modalities.py"),
+		root,
+	)
 	if b, e := cmd.CombinedOutput(); e != nil {
 		t.Fatal(e, string(b))
 	}
@@ -315,7 +333,8 @@ func TestTorchTrainingModalities(t *testing.T) {
 			}
 			detail := agentAPI(t, s, "GET", "train/runs/"+id, nil, 200)
 			run := obj(detail["run"])
-			if run["status"] != "completed" || run["can_resume"] != true || num(run, "final_step") != 1 || run["final_loss"] == nil {
+			if run["status"] != "completed" || run["can_resume"] != true || num(run, "final_step") != 1 ||
+				run["final_loss"] == nil {
 				t.Fatal(run)
 			}
 			t.Logf("step 1 loss %v", run["final_loss"])
@@ -346,7 +365,12 @@ func TestTorchTrainingModalities(t *testing.T) {
 		})
 	}
 	if len(exported) > 0 {
-		args := []string{"-IB", filepath.Join("..", "..", "scripts", "tiny_modalities.py"), root, s.workspaceLocation("exports")}
+		args := []string{
+			"-IB",
+			filepath.Join("..", "..", "scripts", "tiny_modalities.py"),
+			root,
+			s.workspaceLocation("exports"),
+		}
 		cmd := exec.CommandContext(t.Context(), cfg.Python, append(args, exported...)...)
 		if b, err := cmd.CombinedOutput(); err != nil {
 			t.Fatal(err, string(b))
@@ -359,13 +383,21 @@ func TestTorchFlowTraining(t *testing.T) {
 	if os.Getenv("BQTRAIN_TORCH_TEST") != "1" {
 		t.Skip("opt-in image and video flow matching check")
 	}
+	t.Setenv(cpuVideoEnv, "1")
 	root := t.TempDir()
 	cfg := hostenv.Config{Python: hostenv.Interpreter(root, hostenv.Config{})}
 	if cfg.Python == "" {
 		t.Fatal("set BQTRAIN_PYTHON")
 	}
 	t.Setenv("HF_HUB_OFFLINE", "1")
-	cmd := exec.CommandContext(t.Context(), cfg.Python, "-IB", filepath.Join("..", "..", "scripts", "tiny_flow.py"), root)
+	cmd := exec.CommandContext(
+		t.Context(),
+		cfg.Python,
+		"-IB",
+		filepath.Join("..", "..", "scripts", "tiny_flow.py"),
+		root,
+		"extended",
+	)
 	if b, e := cmd.CombinedOutput(); e != nil {
 		t.Fatal(e, string(b))
 	}
@@ -397,7 +429,7 @@ func TestTorchFlowTraining(t *testing.T) {
 	if !s.Handle(w, r) || w.Code != 200 || !strings.Contains(w.Body.String(), `"clip_count":1`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
-	for _, family := range []string{"wan", "flux", "sd3"} {
+	for _, family := range []string{"wan", "flux", "sd3", "wan2.2-ti2v-5b", "flux.2-klein", "z-image", "ddp"} {
 		t.Run(family, func(t *testing.T) {
 			payload := M{
 				"base_model":             join(root, family),
@@ -411,6 +443,18 @@ func TestTorchFlowTraining(t *testing.T) {
 				"ema_decay":              .8,
 				"gradient_checkpointing": true,
 			}
+			preview := family == "wan2.2-ti2v-5b" || family == "z-image" || family == "flux.2-klein"
+			if family == "ddp" {
+				payload["model_family"] = "flux"
+				payload["base_model"] = join(root, "flux")
+				payload["parallel_mode"] = "ddp"
+				payload["cpu_processes"] = 2
+			}
+			if preview {
+				payload["sample_every"] = 1
+				payload["sample_prompts"] = []string{"blue square"}
+				payload["cache_latents"] = true
+			}
 			for step := 1; step <= 2; step++ {
 				payload["train_steps"] = step
 				id := str(agentAPI(t, s, "POST", "train/diffusion/start", payload, 200), "job_id")
@@ -421,11 +465,82 @@ func TestTorchFlowTraining(t *testing.T) {
 					time.Sleep(100 * time.Millisecond)
 				}
 				run := agentAPI(t, s, "GET", "train/diffusion/runs/"+id, nil, 200)
-				if run["status"] != "completed" || num(run, "step") != step || run["final_loss"] == nil || run["can_resume"] != true {
+				if run["status"] != "completed" || num(run, "step") != step || run["final_loss"] == nil ||
+					run["can_resume"] != true {
 					t.Fatal(run)
 				}
 				if len(list(obj(run["metric_history"])["steps"])) != 1 {
 					t.Fatal("earlier step repeated", run)
+				}
+				if preview {
+					if step == 2 {
+						api := imageAPI
+						if family == "wan2.2-ti2v-5b" {
+							api = videoAPI
+						}
+						adapters := []M{{"id": run["lora_path"], "weight": 0.8}}
+						load := M{"model_path": payload["base_model"], "loras": adapters, "engine": "diffusers"}
+						plan := mediaResponse(t, s, "POST", api+"download-plan", load)
+						if num(plan, "required_bytes") < 100 || num(plan, "total_bytes") != 0 {
+							t.Fatal(plan)
+						}
+						status := mediaResponse(t, s, "POST", api+"load", load)
+						if status["engine"] != "diffusers" || status["loaded"] != true {
+							t.Fatal(status)
+						}
+						data := M{
+							"width":      64,
+							"height":     64,
+							"num_frames": 5,
+							"fps":        12,
+							"steps":      3,
+							"prompt":     "blue square",
+							"loras":      adapters,
+							"seed":       9,
+						}
+						if api == videoAPI {
+							data["first_frame"] = testShape(t)
+							data["flow_shift"] = 1.2
+						}
+						response := mediaResponse(t, s, "POST", api+"generate", data)
+						if api == videoAPI {
+							deadline := time.Now().Add(90 * time.Second)
+							id := str(response, "video_id")
+							for response["video"] == nil && id != "" && time.Now().Before(deadline) {
+								time.Sleep(100 * time.Millisecond)
+								response = mediaResponse(t, s, "GET", api+"generate-progress?video_id="+id, nil)
+								if response["active"] != true {
+									break
+								}
+							}
+							if num(obj(response["video"]), "num_frames") != 5 {
+								t.Fatal(response)
+							}
+						} else if len(list(response["images"])) != 1 {
+							t.Fatal(response)
+						}
+					}
+					samples := list(run["samples"])
+					if len(samples) != 1 {
+						t.Fatalf("missing sample %v", run)
+					}
+					name := str(obj(samples[0]), "path")
+					req := httptest.NewRequest(
+						"GET",
+						"/api/train/diffusion/runs/"+id+"/sample?path="+url.QueryEscape(name),
+						nil,
+					)
+					w := httptest.NewRecorder()
+					if !s.Handle(w, req) || w.Code != 200 || w.Body.Len() < 32 {
+						t.Fatal(w.Code, w.Body.Len())
+					}
+					if family == "wan2.2-ti2v-5b" {
+						if !validClip(w.Body, name) {
+							t.Fatal("invalid preview clip")
+						}
+					} else if !bytes.HasPrefix(w.Body.Bytes(), []byte("\x89PNG")) {
+						t.Fatal("invalid preview image")
+					}
 				}
 				t.Logf("step %d loss %v", step, run["final_loss"])
 				payload["resume_from_checkpoint"] = run["checkpoint_path"]

@@ -31,7 +31,11 @@ var mcpHeaderName = regexp.MustCompile("^[a-zA-Z0-9_-]+$")
 
 func safeEndpoint(raw string) bool {
 	u, e := url.Parse(raw)
-	return e == nil && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" && (u.Scheme == "https" || u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()))
+	return e == nil && u.Hostname() != "" && u.User == nil && u.RawQuery == "" && u.Fragment == "" &&
+		(u.Scheme == "https" || u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback()))
+}
+func safeMCPEndpoint(raw string) bool {
+	return raw == "https://huggingface.co/mcp?login" || safeEndpoint(raw)
 }
 func commandSpec(m M) (M, error) {
 	path := str(m, "command")
@@ -58,7 +62,8 @@ func checkEndpoint(raw string, h M) (string, error) {
 	local := strings.HasPrefix(raw, stdioPrefix)
 	for k, v := range h {
 		t, ok := v.(string)
-		if !ok || strings.ContainsAny(t, "\x00\r\n") || local && !varName.MatchString(k) || !local && !mcpHeaderName.MatchString(k) {
+		if !ok || strings.ContainsAny(t, "\x00\r\n") || local && !varName.MatchString(k) ||
+			!local && !mcpHeaderName.MatchString(k) {
 			return "", errors.New("请求头或环境变量格式错误")
 		}
 	}
@@ -66,7 +71,7 @@ func checkEndpoint(raw string, h M) (string, error) {
 		m, e := parseStdio(raw)
 		return str(m, "command"), e
 	}
-	if !safeEndpoint(raw) {
+	if !safeMCPEndpoint(raw) {
 		return "", invalidServer
 	}
 	return "", nil
@@ -162,7 +167,17 @@ func openMCP(ctx context.Context, raw string, h M, legacy bool) (*mcpSession, er
 			}
 		}
 	}
-	init, e := c.rpc("initialize", M{"protocolVersion": mcpVersion, "capabilities": M{}, "clientInfo": M{"name": "BQTrain", "version": "0.4"}}, false)
+	init, e := c.rpc(
+		"initialize",
+		M{
+			"protocolVersion": mcpVersion,
+			"capabilities": M{
+				"extensions": M{"io.modelcontextprotocol/ui": M{"mimeTypes": []string{"text/html;profile=mcp-app"}}},
+			},
+			"clientInfo": M{"name": "BQTrain", "version": "0.4"},
+		},
+		false,
+	)
 	if e == nil {
 		c.version = str(init, "protocolVersion")
 		if c.version == "" {
@@ -216,7 +231,8 @@ func (c *mcpSession) legacyEndpoint() error {
 		}
 		if event == "endpoint" && strings.HasPrefix(line, "data:") {
 			dest, e := base.Parse(strings.TrimSpace(line[5:]))
-			if e != nil || dest.Host != base.Host || dest.Scheme != base.Scheme || dest.User != nil || dest.Fragment != "" {
+			if e != nil || dest.Host != base.Host || dest.Scheme != base.Scheme || dest.User != nil ||
+				dest.Fragment != "" {
 				return invalidServer
 			}
 			c.endpoint = dest.String()
@@ -318,11 +334,13 @@ func (c *mcpSession) discover() ([]any, error) {
 		for _, v := range items {
 			t := obj(v)
 			name := str(t, "name")
-			if seen[name] || !mcpName.MatchString(name) || len(found) >= 128 || obj(t["inputSchema"])["type"] != "object" || len(encode(t)) > 65536 {
+			if seen[name] || !mcpName.MatchString(name) || len(found) >= 128 ||
+				obj(t["inputSchema"])["type"] != "object" ||
+				len(encode(t)) > 65536 {
 				return nil, invalidMCP
 			}
 			seen[name] = true
-			found = append(found, M{"name": name, "description": str(t, "description"), "inputSchema": t["inputSchema"]})
+			found = append(found, connectorDefinition(t))
 		}
 		cursor := str(result, "nextCursor")
 		if cursor == "" {

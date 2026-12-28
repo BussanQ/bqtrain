@@ -478,3 +478,65 @@ test('DDP plans count all replicas and use CPU on an Apple host only when reques
   assert.equal(trainingBackend(f, 'mlx'), 'mlx')
   assert(!Object.hasOwn(trainPayload(f), 'cpu_processes'))
 })
+
+import { repositoryName, localPath, modelBudget, budgetStatus } from './catalog.ts'
+test('training selections preserve local paths and only extract known Hub repositories', () => {
+  const f = setup()
+  assert.equal(repositoryName('https://hf.co/foo/bar', 'models'), 'foo/bar')
+  assert.equal(repositoryName('https://huggingface.co/datasets/foo/bar', 'datasets'), 'foo/bar')
+  for (const bad of [
+    'https://private.example/foo/bar',
+    'foo/bar.git',
+    'foo/../secret',
+    'a--b',
+    'a//b',
+    'https://hf.co/foo/bar?token=private',
+    'https://hf.co/datasets/foo/bar',
+    '/workspace/cache',
+    'a'.repeat(97),
+  ])
+    assert.equal(repositoryName(bad, 'models'), '')
+  assert.equal(repositoryName('demo', 'datasets'), 'demo')
+  assert.ok(localPath('C:\\weights\\demo'))
+  assert.ok(localPath('/models/demo'))
+  const cards = [
+    { index: 0, name: 'A', total_gb: 24, free_gb: 8 },
+    { index: 1, name: 'B', total_gb: 12, free_gb: 10 },
+  ]
+  assert.deepEqual(modelBudget(f, 'cuda', cards), { key: 'qlora', limit: 24 })
+  assert.equal(modelBudget(f, 'cpu').key, 'cpu')
+  f.p.parallel_mode = 'ddp'
+  assert.equal(modelBudget(f, 'cuda', cards).limit, 12)
+  f.objective = 'full'
+  f.p.gpu_ids = [1]
+  assert.deepEqual(modelBudget(f, 'cuda', cards), { key: 'full', limit: 12 })
+  assert.equal(budgetStatus(25, 24), 'over')
+  assert.equal(budgetStatus(22, 24), 'tight')
+  assert.equal(budgetStatus(undefined, 2), '')
+  f.p.hf_dataset = 'data.git'
+  assert.ok(validate(f, 'cuda').some((i) => i.step === 1))
+})
+
+test('训练目标边界在提交之前可见', () => {
+  const f = setup()
+  const has = (text: string) => validate(f, 'cpu').some((i) => i.message.includes(text))
+  f.p.loraplus_lr_ratio = 1025
+  assert.ok(has('LoRA+'))
+  f.p.loraplus_lr_ratio = 1024
+  assert.ok(!has('LoRA+'))
+  f.objective = 'cpt'
+  f.p.target_modules = ['lm_head', 'embed_tokens']
+  f.p.embedding_learning_rate = 1
+  assert.ok(has('嵌入学习率') && has('投影模块'))
+  f.p.embedding_learning_rate = 0.00001
+  f.p.target_modules.push('q_proj')
+  assert.ok(!has('嵌入学习率') && !has('投影模块'))
+  f.objective = 'grpo'
+  f.grpo.rewards = [{ ...reward(), type: 'exact_match', weight: 0 }]
+  assert.ok(has('权重需要非零'))
+  f.grpo.rewards[0].weight = -1
+  assert.ok(!has('权重需要非零'))
+  f.objective = 'kto'
+  f.preference.undesirable_weight = 101
+  assert.ok(has('样本权重'))
+})

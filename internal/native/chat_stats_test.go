@@ -24,11 +24,18 @@ func TestChatStatsSnapshots(t *testing.T) {
 	} {
 		stats.observe(frame, "")
 	}
-	if stats != (chatStats{tokens: 101, input: 200, ms: 2000, rate: 50}) {
+	if stats != (chatStats{tokens: 101, input: 200, cached: 20, ms: 2000, rate: 50}) {
 		t.Fatal(stats)
 	}
 	statsWithTools := stats
-	statsWithTools.observe(M{"id": "chatcmpl-external-tools", "usage": M{"completion_tokens": 142}, "timings": M{"predicted_n": 101, "predicted_ms": 2000, "predicted_per_second": 50}}, "")
+	statsWithTools.observe(
+		M{
+			"id":      "chatcmpl-external-tools",
+			"usage":   M{"completion_tokens": 142},
+			"timings": M{"predicted_n": 101, "predicted_ms": 2000, "predicted_per_second": 50},
+		},
+		"",
+	)
 	if statsWithTools.tokens != 142 || statsWithTools.rate != 0 {
 		t.Fatal(statsWithTools)
 	}
@@ -40,7 +47,10 @@ func TestChatStatsSnapshots(t *testing.T) {
 		}
 	}
 	var mlx chatStats
-	mlx.observe(M{"usage": M{"completion_tokens": 101}, "timings": M{"predicted_ms": 2000, "predicted_per_second": 50.5}}, "")
+	mlx.observe(
+		M{"usage": M{"completion_tokens": 101}, "timings": M{"predicted_ms": 2000, "predicted_per_second": 50.5}},
+		"",
+	)
 	if mlx.rate != 50.5 || mlx.tokens != 101 {
 		t.Fatal(mlx)
 	}
@@ -74,7 +84,8 @@ func TestChatStatsReopen(t *testing.T) {
 	}
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req M
-		if json.NewDecoder(r.Body).Decode(&req) != nil || req["timings_per_token"] != true || obj(req["stream_options"])["include_usage"] != true {
+		if json.NewDecoder(r.Body).Decode(&req) != nil || req["timings_per_token"] != true ||
+			obj(req["stream_options"])["include_usage"] != true {
 			t.Error("missing internal telemetry", req)
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -96,7 +107,13 @@ data: [DONE]
 	}))
 	defer mock.Close()
 	j := &run{id: "r", thread: "t", assistant: "a", started: now() - 3500, changed: make(chan struct{})}
-	msg := M{"id": "a", "threadId": "t", "role": "assistant", "createdAt": j.started, "metadata": M{"generationRunId": "r", "bqNativePending": true}}
+	msg := M{
+		"id":        "a",
+		"threadId":  "t",
+		"role":      "assistant",
+		"createdAt": j.started,
+		"metadata":  M{"generationRunId": "r", "bqNativePending": true},
+	}
 	if err := putMessage(s.db, msg); err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +132,11 @@ data: [DONE]
 	}
 	meta := obj(saved["metadata"])
 	bq := obj(meta["bq"])
-	if meta["generationSettled"] != true || num(bq, "tokens") != 101 || num(bq, "input") != 200 || num(bq, "decodeTps") != 50 || num(bq, "decodeMs") != 2000 || int64(num(bq, "firstMs")) != int64(num(ev, "createdAt"))-j.started || int64(num(bq, "elapsed")) != j.ended-j.started {
+	if meta["generationSettled"] != true || num(bq, "tokens") != 101 || num(bq, "input") != 200 ||
+		num(bq, "decodeTps") != 50 ||
+		num(bq, "decodeMs") != 2000 ||
+		int64(num(bq, "firstMs")) != int64(num(ev, "createdAt"))-j.started ||
+		int64(num(bq, "elapsed")) != j.ended-j.started {
 		t.Fatal(saved, j.events)
 	}
 	if got := publicCompletion(M{"timings": M{"predicted_per_second": 50}}, "demo", true); got["timings"] != nil {
@@ -136,7 +157,11 @@ func TestChatStatsToolRounds(t *testing.T) {
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		n, ms, rate := 21, 1000, 20
-		delta, finish := M{"tool_calls": []M{{"index": 0, "id": "test", "function": M{"name": "web_search", "arguments": `{"query":"demo"}`}}}}, "tool_calls"
+		delta, finish := M{
+			"tool_calls": []M{
+				{"index": 0, "id": "test", "function": M{"name": "web_search", "arguments": `{"query":"demo"}`}},
+			},
+		}, "tool_calls"
 		if len(list(req["messages"])) > 1 {
 			n, ms, rate = 121, 2000, 60
 			delta, finish = M{"content": "done"}, "stop"
@@ -153,10 +178,18 @@ func TestChatStatsToolRounds(t *testing.T) {
 	defer mock.Close()
 	var got chatStats
 	summaries := 0
-	payload := M{"session_id": "synthetic", "stream": true, "enabled_tools": []any{"web_search"}, "messages": []any{M{"role": "user", "content": "demo"}}}
+	payload := M{
+		"session_id":    "synthetic",
+		"stream":        true,
+		"enabled_tools": []any{"web_search"},
+		"messages":      []any{M{"role": "user", "content": "demo"}},
+	}
 	_, usage, err := s.agentLoop(t.Context(), &server{base: mock.URL, tools: true}, payload, nil, func(chunk M) error {
 		if chunk["type"] == "tool_start" {
-			_, err := s.confirmTool("inference/tool-confirm", M{"session_id": "synthetic", "approval_id": chunk["approval_id"], "decision": "deny"})
+			_, err := s.confirmTool(
+				"inference/tool-confirm",
+				M{"session_id": "synthetic", "approval_id": chunk["approval_id"], "decision": "deny"},
+			)
 			return err
 		}
 		if chunk["type"] == "bq_tool_usage" {
@@ -165,7 +198,8 @@ func TestChatStatsToolRounds(t *testing.T) {
 		got.observe(chunk, "")
 		return nil
 	})
-	if err != nil || summaries != 2 || num(usage, "completion_tokens") != 142 || got.tokens != 142 || got.ms != 3000 || math.Abs(got.rate-140.0/3) > 1e-8 {
+	if err != nil || summaries != 2 || num(usage, "completion_tokens") != 142 || got.tokens != 142 || got.ms != 3000 ||
+		math.Abs(got.rate-140.0/3) > 1e-8 {
 		t.Fatal(err, usage, got, summaries)
 	}
 	for _, enabled := range []bool{false, true} {
@@ -174,5 +208,41 @@ func TestChatStatsToolRounds(t *testing.T) {
 		if err != nil || (req["stream_options"] != nil) != enabled || req["timings_per_token"] != nil {
 			t.Fatal(req, err)
 		}
+	}
+}
+
+func TestChatStatsPromptAndDraft(t *testing.T) {
+	var first, second, roundtrip chatStats
+	first.observe(
+		M{"timings": M{"prompt_n": 900, "prompt_ms": 1000, "draft_n": 10, "draft_n_accepted": 0, "predicted_n": 10}},
+		"llama.cpp",
+	)
+	second.observe(
+		M{
+			"timings": M{
+				"prompt_per_second": 1500,
+				"prompt_ms":         500,
+				"draft_n":           30,
+				"draft_n_accepted":  15,
+				"predicted_n":       12,
+			},
+		},
+		"llama.cpp",
+	)
+	combined := first.plus(second)
+	roundtrip.observe(combined.toolChunk("stop"), "llama.cpp")
+	saved := M{}
+	roundtrip.save(saved)
+	if saved["drafted"] != 40 || saved["accepted"] != 15 || saved["promptMs"] != 1500.0 || saved["promptTps"] != 1100.0 {
+		t.Fatal(saved)
+	}
+	var incomplete chatStats
+	incomplete.observe(
+		M{"timings": M{"draft_n": 2, "draft_n_accepted": 3, "prompt_ms": 0, "prompt_n": 1, "predicted_n": 12}},
+		"llama.cpp",
+	)
+	if incomplete.drafted != 0 || incomplete.promptRate != 0 || incomplete.plus(first).drafted != 0 ||
+		incomplete.plus(first).promptRate != 0 {
+		t.Fatal(incomplete)
 	}
 }

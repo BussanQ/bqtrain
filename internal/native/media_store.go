@@ -157,7 +157,8 @@ func writeMediaJSON(root *os.Root, name string, m M) error {
 // tEXt with ASCII-escaped JSON. We write uncompressed UTF-8 iTXt.
 func pngMediaSource(src io.Reader, meta M) (io.Reader, error) {
 	var header [33]byte
-	if _, err := io.ReadFull(src, header[:]); err != nil || string(header[:8]) != "\x89PNG\r\n\x1a\n" || string(header[8:16]) != "\x00\x00\x00\rIHDR" {
+	if _, err := io.ReadFull(src, header[:]); err != nil || string(header[:8]) != "\x89PNG\r\n\x1a\n" ||
+		string(header[8:16]) != "\x00\x00\x00\rIHDR" {
 		return nil, errors.New("图片必须为有效的 PNG 文件")
 	}
 	chunk := []byte("iTXtbqtrain\x00\x00\x00\x00\x00")
@@ -210,7 +211,8 @@ func readPNGMedia(src io.Reader) (M, error) {
 		}
 		checksum := crc32.Update(crc32.ChecksumIEEE(header[4:]), crc32.IEEETable, buf[:n])
 		var meta M
-		if binary.BigEndian.Uint32(buf[n:]) != checksum || json.Unmarshal(buf[len(prefix):n], &meta) != nil || meta == nil {
+		if binary.BigEndian.Uint32(buf[n:]) != checksum || json.Unmarshal(buf[len(prefix):n], &meta) != nil ||
+			meta == nil {
 			return nil, errMediaMissing
 		}
 		return meta, nil
@@ -359,6 +361,9 @@ func (s *Service) openMedia(kind, id string) (*os.File, M, error) {
 func (s *Service) saveMedia(ctx context.Context, kind string, meta M, src io.Reader) (M, error) {
 	s.media.files.Lock()
 	defer s.media.files.Unlock()
+	return s.saveMediaLocked(ctx, kind, meta, src)
+}
+func (s *Service) saveMediaLocked(ctx context.Context, kind string, meta M, src io.Reader) (M, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
@@ -413,6 +418,9 @@ func (s *Service) saveMedia(ctx context.Context, kind string, meta M, src io.Rea
 func (s *Service) deleteMedia(kind, id string) error {
 	s.media.files.Lock()
 	defer s.media.files.Unlock()
+	return s.deleteMediaLocked(kind, id)
+}
+func (s *Service) deleteMediaLocked(kind, id string) error {
 	dir, err := s.mediaRoot(kind, false)
 	if err != nil {
 		return errMediaMissing

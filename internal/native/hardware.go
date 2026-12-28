@@ -5,6 +5,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/cpu"
@@ -17,11 +18,12 @@ import (
 
 type monitor struct {
 	sync.Mutex
-	gpuAt  time.Time
-	gpus   []M
-	at     time.Time
-	totals map[string]uint64
-	procs  map[int]*process.Process
+	lastAPI atomic.Int64
+	gpuAt   time.Time
+	gpus    []M
+	at      time.Time
+	totals  map[string]uint64
+	procs   map[int]*process.Process
 }
 
 func gb(n uint64) float64 { return math.Round(float64(n)/(1<<30)*100) / 100 }
@@ -53,8 +55,8 @@ func (s *Service) system(p string, pid int) (any, error) {
 			"vram_utilization_pct": vm.UsedPercent,
 		})
 	}
-	if s.training.device == "cuda" {
-		backend = "cuda"
+	if isAccelerator(s.training.device) {
+		backend = s.training.device
 		if time.Since(mon.gpuAt) > 3*time.Second {
 			mon.gpus = s.training.liveCards(s.ctx)
 			mon.gpuAt = time.Now()
@@ -81,8 +83,15 @@ func (s *Service) system(p string, pid int) (any, error) {
 			usage = percent[0]
 		}
 		physical, _ := cpu.Counts(false)
+		out["last_api_at"] = s.monitor.lastAPI.Load()
+		out["sampled_at"] = now()
 		out["cpu"] = M{"usage_percent": usage, "physical_count": physical, "logical_count": runtime.NumCPU()}
-		ram := M{"total_gb": gb(vm.Total), "used_gb": gb(vm.Used), "available_gb": gb(vm.Available), "percent_used": vm.UsedPercent}
+		ram := M{
+			"total_gb":     gb(vm.Total),
+			"used_gb":      gb(vm.Used),
+			"available_gb": gb(vm.Available),
+			"percent_used": vm.UsedPercent,
+		}
 		if swap, e := mem.SwapMemory(); e == nil {
 			ram["swap_used_gb"] = gb(swap.Used)
 			ram["swap_total_gb"] = gb(swap.Total)
@@ -98,14 +107,14 @@ func (s *Service) system(p string, pid int) (any, error) {
 	if pid != 0 {
 		pids = append(pids, pid)
 	}
-	s.mu.Lock()
-	for _, srv := range s.models {
-		pids = append(pids, srv.pid)
-	}
-	s.mu.Unlock()
+
+	pids = s.monitorResidents(out, pids)
 	procs := map[int]*process.Process{}
 	data := []M{}
 	for _, id := range pids {
+		if id <= 0 || procs[id] != nil {
+			continue
+		}
 		pr := mon.procs[id]
 		if pr == nil {
 			pr, _ = process.NewProcess(int32(id))
@@ -149,4 +158,80 @@ func (s *Service) system(p string, pid int) (any, error) {
 	out["cpu"] = M{"name": name, "per_core_percent": cores}
 	out["process"] = M{"processes": data}
 	return out, nil
+}
+
+// Query each account separately, without holding any other Service.mu. The
+// owner can see that memory is in use elsewhere, never the other model's ID,
+// path, pid, engine, account or activity details.
+func (s *Service) monitorResidents(out M, pids []int) []int {
+	var grant apiGrant
+	allowed := true
+	if s.member != nil {
+		var err error
+		grant, err = s.member.grant()
+		allowed = err == nil
+	}
+	residents := []M{}
+	other := false
+	s.mu.Lock()
+	if job := s.loading; job != nil {
+		item := M{"phase": str(job.progress, "phase"), "fraction": job.progress["fraction"]}
+		if s.member == nil {
+			item["name"] = job.id
+		}
+		out["loading_model"] = item
+	}
+	for _, srv := range s.models {
+		if srv.privateHelper {
+			continue
+		}
+		if s.member != nil && (!allowed || !grant.allowsModel(srv.publicID(), srv.repo)) {
+			other = true
+			continue
+		}
+		pids = append(pids, srv.pid)
+		item := M{
+			"id":           srv.id,
+			"name":         srv.displayName(),
+			"engine":       srv.engine,
+			"pid":          srv.pid,
+			"active":       s.inUse(srv),
+			"stopping":     srv.stopping,
+			"estimated":    srv.estimated,
+			"context":      srv.ctx,
+			"instance":     srv.instance,
+			"quant":        srv.q,
+			"model_format": srv.format,
+			"api_loaded":   srv.apiLoaded,
+		}
+		if s.member != nil {
+			item["chat_id"] = srv.publicID()
+		}
+		residents = append(residents, item)
+	}
+	s.mu.Unlock()
+	host := s
+	if s.member != nil {
+		host = s.member.host
+	}
+	check := func(_, v any) bool {
+		instance := v.(*Service)
+		if instance == s {
+			return true
+		}
+		instance.mu.Lock()
+		for _, candidate := range instance.models {
+			if !candidate.privateHelper {
+				other = true
+				break
+			}
+		}
+		instance.mu.Unlock()
+		return !other
+	}
+	if check(nil, host) {
+		host.accountsOnline.Range(check)
+	}
+	out["models"], out["other_models_in_use"] = residents, other
+	return pids
 }

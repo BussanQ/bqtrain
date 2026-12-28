@@ -21,12 +21,25 @@ import (
 	"strings"
 	"time"
 
+	"bqtrain/internal/engines"
 	"bqtrain/internal/hostenv"
 
 	"github.com/shirou/gopsutil/v4/mem"
 )
 
 type server struct {
+	instance                                 string // load identity, distinct from the OS pid and the private inference key
+	apiLoaded                                bool
+	privateHelper                            bool
+	slots                                    *slotSession
+	memoryEstimate                           M
+	idleAfter                                *time.Duration
+	adapters                                 []residentAdapter
+	adapterVersion                           string
+	managed                                  *managedPlan
+	repo                                     string
+	textOptions                              M
+	compute                                  *computePool
 	splashAuto                               bool
 	splashTokenizer                          string
 	client                                   *http.Client
@@ -114,7 +127,27 @@ func (s *Service) resident(id string) *server {
 }
 
 func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m M) (any, error) {
-	if strings.HasPrefix(p, "inference/chat-runs") || p == "inference/chat/completions" || p == "/v1/chat/completions" || p == "inference/chat/count_tokens" || p == "inference/cancel" || p == "inference/active-generations" {
+	if p != "inference/load" || m["remember_launch"] != true || s.member != nil || !s.owner() ||
+		location(r.Context()).Remote {
+		return s.inferenceRequest(w, r, p, m)
+	}
+	model := str(m, "model_path")
+	if q := str(m, "gguf_variant"); q != "" {
+		model += ":" + q
+	}
+	tuning := launchTuning(m)
+	answer, e := s.inferenceRequest(w, r, p, m)
+	if e == nil && obj(answer)["status"] == "loaded" {
+		s.rememberLaunch(model, tuning)
+	}
+	return answer, e
+}
+
+func (s *Service) inferenceRequest(w http.ResponseWriter, r *http.Request, p string, m M) (any, error) {
+	if strings.HasPrefix(p, "inference/chat-runs") || p == "inference/chat/completions" || p == "/v1/chat/completions" ||
+		p == "inference/chat/count_tokens" ||
+		p == "inference/cancel" ||
+		p == "inference/active-generations" {
 		return s.chat(w, r, p, m)
 	}
 	if strings.HasPrefix(p, "picker/chat-template/") {
@@ -125,12 +158,19 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 	}
 	id, q := str(m, "model_path"), str(m, "gguf_variant")
 	switch p {
+	case "inference/adapters":
+		return s.adapterSettings(r, m)
+	case "inference/npu-models":
+		return s.npuModels(r)
+	case "inference/mlx-features":
+		return s.mlxFeatures(r, m)
 	case "inference/tool-confirm", "inference/tool-approval-status":
 		if strings.HasPrefix(str(m, "approval_id"), "bqa-") {
 			if r.Method != "POST" {
 				return nil, noAccess
 			}
-			return s.confirmTool(p, m)
+			client := location(r.Context())
+			return s.confirmToolSession(r.Context(), p, m, client.Desktop && !client.Remote)
 		}
 		// A desktop approval applies to one call. Never upgrade an approval
 		// into unrestricted session-wide access.
@@ -138,13 +178,33 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			return nil, errors.New("请逐次允许或拒绝工具调用")
 		}
 		return nil, pass
+	case "picker/capacity":
+		if r.Method != "GET" || s.member != nil || !s.owner() {
+			return nil, noAccess
+		}
+		capacity := s.pickerCapacity()
+		cached := []string{}
+		seen := map[string]bool{}
+		for _, w := range s.inventory() {
+			if !w.partial && w.repo != "" && !seen[w.repo] {
+				cached = append(cached, w.repo)
+				seen[w.repo] = true
+			}
+		}
+		capacity["cached"] = cached
+		return capacity, nil
 	case "inference/models", "inference/loaded-models", "/v1/models":
+		picker := p == "inference/models" && r.URL.Query().Get("picker") == "true" && s.member == nil
 		s.mu.Lock()
 		rows := []M{}
 		included := map[string]bool{}
 		for i, srv := range s.models {
 			row := srv.row()
 			row["primary"] = i == 0
+			if picker {
+				row["repo_id"] = srv.repo
+				row["memory"] = srv.memoryEstimate
+			}
 			rows = append(rows, row)
 			included[srv.file] = true
 		}
@@ -162,14 +222,31 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 				}
 				prefs, _ := resolveOverride(all, v.path, v.q, v.repo)
 				if !included[v.path] && !v.partial && (v.format != "gguf" || companion(v.path) == "") {
-					row := s.describeWith(v, M{"id": v.path, "display_name": name, "quant": v.q, "loaded": false, "task": "text-generation", "is_gguf": v.format == "gguf"}, prefs, global)
+					row := s.describeEntry(
+						v,
+						M{
+							"id":           v.path,
+							"display_name": name,
+							"quant":        v.q,
+							"loaded":       false,
+							"task":         "text-generation",
+							"is_gguf":      v.format == "gguf",
+						},
+						prefs,
+						global,
+						picker,
+					)
 					if obj(row["capabilities"])["can_chat"] != false {
 						rows = append(rows, row)
 					}
 				}
 			}
 		}
-		return M{"object": "list", "data": rows}, nil
+		out := M{"object": "list", "data": rows}
+		if picker {
+			out["capacity"] = s.pickerCapacity()
+		}
+		return out, nil
 	case "inference/status":
 		s.mu.Lock()
 		defer s.mu.Unlock()
@@ -217,10 +294,10 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			s.mu.Unlock()
 			return nil, errors.New("没有匹配的加载任务")
 		}
-		srv := s.resident(id)
-		if m["expected_pid"] != nil && (srv == nil || num(m, "expected_pid") != srv.pid) {
+		srv, err := s.unloadCandidate(id, m)
+		if err != nil {
 			s.mu.Unlock()
-			return nil, errors.New("进程已变化，请刷新后重试")
+			return nil, err
 		}
 		if srv != nil {
 			if s.inUse(srv) > 0 {
@@ -236,14 +313,28 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		return M{"status": "unloaded"}, nil
 	case "picker/validate-chat-template":
 		t := str(m, "template")
-		valid := len(t) < 1<<20 && strings.Count(t, "{{") == strings.Count(t, "}}") && strings.Count(t, "{%") == strings.Count(t, "%}") && strings.Contains(t, "messages")
+		valid := len(t) < 1<<20 && strings.Count(t, "{{") == strings.Count(t, "}}") &&
+			strings.Count(t, "{%") == strings.Count(t, "%}") &&
+			strings.Contains(t, "messages")
 		return M{"valid": valid, "error": "请检查模板分隔符和 messages 输入"}, nil
-	case "inference/engine-route", "inference/splash-preview", "inference/load", "inference/validate", "inference/estimate-memory", "picker/chat-template":
+	case "inference/engine-route",
+		"inference/splash-preview",
+		"inference/load",
+		"inference/validate",
+		"inference/estimate-memory",
+		"picker/chat-template":
 		if id == "" || r.Method != "POST" && p != "picker/chat-template" {
 			return nil, errors.New("未指定模型")
 		}
 		if !s.owner() || p == "inference/splash-preview" && m["engine"] != "splash" {
 			return nil, noAccess
+		}
+		if p == "inference/load" && str(m, "expected_gguf_stamp") != "" {
+			v, stamp, e := droppedGGUF([]string{id})
+			if e != nil || stamp != str(m, "expected_gguf_stamp") || v.path != id || q != "" && q != v.q {
+				return nil, errors.New("拖入的模型已变化，请重新选择")
+			}
+			delete(m, "expected_gguf_stamp")
 		}
 		if m["use_saved_settings"] == true || str(m, "engine") == "" {
 			v, _ := s.override(id, q)
@@ -254,6 +345,7 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 				v["cache_type_kv"] = v["kv_cache_dtype"]
 			}
 			delete(v, "splash_download")
+			delete(v, "engine_download")
 			delete(v, "load_request_id")
 			if str(m, "engine") == "" {
 				delete(m, "engine")
@@ -273,6 +365,9 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			return nil, errors.New("引擎偏好或模型已变化，请重新检查后加载")
 		}
 		m["engine"] = choice
+		if engines.Server(choice) {
+			return s.managedInference(r, p, id, q, m)
+		}
 		if choice == "splash" {
 			if p == "inference/load" {
 				return s.loadNative(r, id, q, m, nil)
@@ -309,10 +404,19 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			if err != nil {
 				return nil, err
 			}
-			return M{"valid": true, "engine": "splash", "context_length": window(info), "context_estimated": true, "is_gguf": v.format == "gguf", "is_vision": false, "warning": "预检通过。Splash 加载时校验张量和模板，并根据 Metal 预算确定可用上下文。"}, nil
+			return M{
+				"valid":             true,
+				"engine":            "splash",
+				"context_length":    window(info),
+				"context_estimated": true,
+				"is_gguf":           v.format == "gguf",
+				"is_vision":         false,
+				"warning":           "预检通过。Splash 加载时校验张量和模板，并根据 Metal 预算确定可用上下文。",
+			}, nil
 		}
 		checkpoint, known := s.checkpoint(id, q)
-		if (choice == "mlx-lm" || choice == "transformers") && known && checkpoint.supportsTextEngine(choice) && (m["is_lora"] != true || checkpoint.format == "adapter") {
+		if pythonEngine(choice) && known && checkpoint.supportsTextEngine(choice) &&
+			(m["is_lora"] != true || checkpoint.format == "adapter") {
 			if m["use_saved_settings"] == true {
 				m["n_parallel"] = 1
 			}
@@ -320,6 +424,13 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 				return s.loadNative(r, id, q, m, &checkpoint)
 			}
 			info, _ := checkpoint.metadata()
+			_, draft, optionErr := s.textOptions(choice, checkpoint, info, m)
+			if optionErr != nil {
+				return nil, optionErr
+			}
+			if draft != nil {
+				checkpoint.size += draft.size
+			}
 			if p == "picker/chat-template" {
 				return M{"chat_template": info["tokenizer.chat_template"]}, nil
 			}
@@ -329,25 +440,35 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 			if err := checkMLX(checkpoint, info, m); err != nil {
 				return nil, err
 			}
-			out := M{"valid": true, "engine": choice, "context_length": window(info), "context_estimated": num(info, "context_length") == 0}
+			out := M{
+				"valid":             true,
+				"engine":            choice,
+				"context_length":    window(info),
+				"context_estimated": num(info, "context_length") == 0,
+				"is_vision":         info["vision_config"] == true && m["disable_vision"] != true,
+			}
 			if choice == "transformers" {
-				if hostenv.Interpreter(s.root, s.cfg) == "" {
+				if s.TrainingPython() == "" {
 					out["warning"] = "请在运行环境中配置训练 Python"
 				}
-			} else if _, err := probeMLX(r.Context(), s.mlxPython()); err != nil {
+			} else if _, err := probeApple(r.Context(), s.mlxPython(), choice); err != nil {
 				out["warning"] = err.Error()
 			}
 			return out, nil
 		}
 		if choice == "transformers" {
-			return nil, errors.New("Transformers 需要本地 Safetensors 文本模型")
+			return nil, errors.New("Transformers 需要本地 Safetensors 模型")
+		}
+		if choice == "mlx-vlm" {
+			return nil, errors.New("MLX-VLM 需要本地视觉模型目录")
 		}
 		if choice == "mlx-lm" {
 			return nil, errors.New("独立 mlx-lm 需要本地 MLX 文本模型或兼容的 Safetensors 目录")
 		}
 		isRepo := validRepo(id)
 		_, localGGUF := s.find(id, q)
-		if !localGGUF && choice == "llama.cpp" && !gguf(id) && (known || !isRepo || q == "" && !strings.Contains(strings.ToLower(id), "gguf")) {
+		if !localGGUF && choice == "llama.cpp" && !gguf(id) &&
+			(known || !isRepo || q == "" && !strings.Contains(strings.ToLower(id), "gguf")) {
 			return nil, errors.New("llama.cpp 需要 GGUF 权重")
 		}
 		if !localGGUF && !gguf(id) && choice != "llama.cpp" {
@@ -380,7 +501,14 @@ func (s *Service) inference(w http.ResponseWriter, r *http.Request, p string, m 
 		if p == "inference/estimate-memory" {
 			return estimate(v, info, m), nil
 		}
-		return M{"valid": true, "engine": "llama.cpp", "is_gguf": true, "context_length": window(info), "context_estimated": num(info, "context_length") == 0, "is_vision": m["disable_vision"] != true && visionProjector(sidecar(v.path, "mmproj"))}, nil
+		return M{
+			"valid":             true,
+			"engine":            "llama.cpp",
+			"is_gguf":           true,
+			"context_length":    window(info),
+			"context_estimated": num(info, "context_length") == 0,
+			"is_vision":         m["disable_vision"] != true && visionProjector(sidecar(v.path, "mmproj")),
+		}, nil
 	}
 	return nil, pass
 }
@@ -408,6 +536,11 @@ func (s *Service) load(r *http.Request, id, q string, m M) (any, error) {
 func (s *Service) loadNative(r *http.Request, id, q string, m M, checkpoint *weight) (any, error) {
 	ctx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
+	release, err := s.compute.reserve(ctx, "load", false, false, cancel)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	stop := context.AfterFunc(r.Context(), cancel)
 	defer stop()
 	s.mu.Lock()
@@ -415,29 +548,44 @@ func (s *Service) loadNative(r *http.Request, id, q string, m M, checkpoint *wei
 		s.mu.Unlock()
 		return nil, errors.New("另一模型正在加载")
 	}
-	if expected := list(m["expected_resident"]); len(expected) == 2 && (len(s.models) != 1 || expected[0] != s.models[0].id || (expected[1] != s.models[0].q && !(expected[1] == nil && s.models[0].q == ""))) {
+	if expected := list(m["expected_resident"]); len(expected) == 2 &&
+		(len(s.models) != 1 || expected[0] != s.models[0].id || (expected[1] != s.models[0].q && !(expected[1] == nil && s.models[0].q == ""))) {
 		s.mu.Unlock()
 		return nil, errors.New("当前模型已变更，请刷新后重试")
 	}
 	engine := "llama.cpp"
-	if m["engine"] == "splash" {
+	if engines.Server(str(m, "engine")) {
+		engine = str(m, "engine")
+	} else if m["engine"] == "splash" {
 		engine = "splash"
 	} else if checkpoint != nil {
 		engine = "mlx-lm"
-		if m["engine"] == "transformers" {
-			engine = "transformers"
+		if m["engine"] == "mlx-vlm" || m["engine"] == "transformers" {
+			engine = str(m, "engine")
 		}
 	}
-	if current := s.resident(id); current != nil && engine == current.engine && (q == "" || current.q == q) && m["force_reload"] != true {
+	if current := s.resident(id); current != nil && engine == current.engine && (q == "" || current.q == q) &&
+		m["force_reload"] != true {
 		out := current.row()
 		out["status"] = "already_loaded"
 		s.mu.Unlock()
 		return out, nil
 	}
-	job := &loading{id: id, request: str(m, "load_request_id"), cancel: cancel, progress: M{"phase": "fit", "fraction": 0.02}}
+	job := &loading{
+		id:       id,
+		request:  str(m, "load_request_id"),
+		cancel:   cancel,
+		progress: M{"phase": "fit", "fraction": 0.02},
+	}
 	s.loading = job
 	s.mu.Unlock()
 	defer func() { s.mu.Lock(); s.loading = nil; s.mu.Unlock() }()
+	if engines.Server(engine) {
+		if checkpoint == nil {
+			return nil, noAccess
+		}
+		return s.loadManaged(ctx, job, id, q, m, *checkpoint)
+	}
 	if engine == "splash" {
 		return s.loadSplash(ctx, job, id, q, m)
 	}
@@ -455,25 +603,44 @@ func (s *Service) loadNative(r *http.Request, id, q string, m M, checkpoint *wei
 		if err := checkMLX(v, info, m); err != nil {
 			return nil, err
 		}
+		opts, draft, err := s.textOptions(engine, v, info, m)
+		if err != nil {
+			return nil, err
+		}
+		if draft != nil {
+			v.size += draft.size
+			v.parts = append(v.parts, draft.parts...)
+		}
 		py := s.mlxPython()
 		if engine == "transformers" {
-			py = hostenv.Interpreter(s.root, s.cfg)
+			py = s.TrainingPython()
 			if py == "" {
 				return nil, errors.New("请在运行环境中配置训练 Python")
 			}
-		} else if _, err := probeMLX(ctx, py); err != nil {
+		} else if _, err := probeApple(ctx, py, engine); err != nil {
 			return nil, err
 		}
 		srv := newResident(id, q, v, info, m)
 		srv.engine = engine
-		return s.activate(ctx, job, srv, py, []string{str(m, "chat_template_override")}, v, m)
+		srv.vision = opts["images"] == true
+		template := str(opts, "template")
+		if template == "" {
+			template = str(info, "tokenizer.chat_template")
+		}
+		srv.tools = s.cfg.Tools && templateTools(template)
+		srv.textOptions = opts
+		if draft != nil {
+			srv.memoryEstimate["draft_bytes"] = draft.size
+		}
+		return s.activate(ctx, job, srv, py, []string{encode(opts)}, v, m)
 	}
 	dir, _ := s.engineDir()
 	if dir == "" {
 		return nil, errors.New("请先在「推理引擎」中安装 llama.cpp 或指定 llama-server 目录")
 	}
 	v, found := s.find(id, q)
-	if (!found || v.partial || str(m, "engram_precision") != "" && engramPath(v.path, str(m, "engram_precision")) == "") && validRepo(id) {
+	if (!found || v.partial || str(m, "engram_precision") != "" && engramPath(v.path, str(m, "engram_precision")) == "") &&
+		validRepo(id) {
 		if m["task_local_only"] == true {
 			return nil, errors.New("定时任务仅允许加载已有权重")
 		}
@@ -546,14 +713,30 @@ func (s *Service) loadNative(r *http.Request, id, q string, m M, checkpoint *wei
 			return nil, errors.New("请先下载指定的 Engram 表")
 		}
 	}
-	args, e := s.arguments(srv, m)
+	options, lora, e := collectAdapters(srv, info, m)
 	if e != nil {
 		return nil, e
 	}
-	return s.activate(ctx, job, srv, dir, args, v, m)
+	args, e := s.llamaArguments(srv, options, hostenv.LlamaBackend(dir))
+	if e != nil {
+		return nil, e
+	}
+	return s.activate(ctx, job, srv, dir, append(args, lora...), v, m)
 }
 func newResident(id, q string, v weight, info, m M) *server {
-	srv := &server{id: id, q: q, file: v.path, format: v.format, dependencies: v.parts, ctx: num(m, "max_seq_length"), done: make(chan struct{}), key: randomID(), alias: "bq-" + randomID()}
+	srv := &server{
+		instance:     randomID(),
+		id:           id,
+		repo:         v.repo,
+		q:            q,
+		file:         v.path,
+		format:       v.format,
+		dependencies: v.parts,
+		ctx:          num(m, "max_seq_length"),
+		done:         make(chan struct{}),
+		key:          randomID(),
+		alias:        "bq-" + randomID(),
+	}
 	if srv.ctx == 0 {
 		srv.ctx = window(info)
 		srv.contextEstimated = num(info, "context_length") != srv.ctx
@@ -561,19 +744,45 @@ func newResident(id, q string, v weight, info, m M) *server {
 	if v.repo != "" && v.format != "gguf" {
 		srv.name = v.repo
 	}
+	if approved, ok := m["_registered"].(registeredName); ok {
+		srv.apiLoaded = true
+		if repo, ok := m["_registered_repo"].(registeredName); ok && validRepo(string(repo)) {
+			srv.repo = string(repo)
+		}
+		srv.name = string(approved)
+	}
 	if v.format == "gguf" {
 		if m["disable_vision"] != true {
 			srv.proj = sidecar(v.path, "mmproj")
 		}
 	}
-	srv.estimated = int64(num(estimate(v, info, m), "total_bytes"))
+	srv.memoryEstimate = estimate(v, info, m)
+	srv.estimated = int64(num(srv.memoryEstimate, "total_bytes"))
 	return srv
 }
-func (s *Service) activate(ctx context.Context, job *loading, srv *server, dir string, args []string, v weight, m M) (any, error) {
+
+func (s *Service) activate(
+	ctx context.Context,
+	job *loading,
+	srv *server,
+	dir string,
+	args []string,
+	v weight,
+	m M,
+) (any, error) {
+	if m["idle_seconds"] != nil {
+		if e := validateRange(m, "idle_seconds", 0, 604800, true); e != nil {
+			return nil, e
+		}
+		d := time.Duration(num(m, "idle_seconds")) * time.Second
+		srv.idleAfter = &d
+	}
 	mode := s.get("multi_model_mode", "off")
 	keep := m["alongside"] == true || mode == "always"
 	vm, vmErr := mem.VirtualMemory()
-	if srv.estimated <= 0 || vmErr == nil && uint64(srv.estimated) > vm.Total {
+	discrete := srv.managed != nil && (srv.managed.device == "cuda" || srv.managed.device == "rocm") &&
+		!engines.NPU(srv.engine)
+	if srv.estimated <= 0 || !discrete && vmErr == nil && uint64(srv.estimated) > vm.Total {
 		return nil, errors.New("模型预计内存超过物理内存，请缩短上下文或选择更小模型")
 	}
 	if mode == "fit" && !keep && vmErr == nil {
@@ -589,7 +798,8 @@ func (s *Service) activate(ctx context.Context, job *loading, srv *server, dir s
 			total += old.estimated
 		}
 	}
-	if vmErr == nil && total > srv.estimated && (uint64(total) > vm.Total || uint64(srv.estimated) > vm.Available) {
+	if !discrete && vmErr == nil && total > srv.estimated &&
+		(uint64(total) > vm.Total || uint64(srv.estimated) > vm.Available) {
 		s.mu.Unlock()
 		return nil, errors.New("并存内存不足，请先卸载其他模型或缩短上下文")
 	}
@@ -610,7 +820,7 @@ func (s *Service) activate(ctx context.Context, job *loading, srv *server, dir s
 	}
 	job.progress = M{"phase": "loading_weights", "fraction": 0.2, "file": v.path, "bytes_total": v.size}
 	for _, old := range evict {
-		old.stop()
+		s.retireWithSlots(old)
 	}
 	s.mu.Unlock()
 	for _, old := range evict {
@@ -663,7 +873,8 @@ var extras = map[string]int{
 	"--no-jinja":         0,
 }
 
-func (s *Service) arguments(srv *server, m M) ([]string, error) {
+func (s *Service) arguments(srv *server, m M) ([]string, error) { return s.llamaArguments(srv, m, "") }
+func (s *Service) llamaArguments(srv *server, m M, installed string) ([]string, error) {
 	if err := validateNumbers(m); err != nil {
 		return nil, err
 	}
@@ -718,10 +929,16 @@ func (s *Service) arguments(srv *server, m M) ([]string, error) {
 		add("--cache-type-k", t)
 		add("--cache-type-v", t)
 	}
-	if str(m, "load_mode") == "" && s.get("model_memory_keep_resident", false) == true && s.get("model_memory_no_ram_reserve", false) != true {
+	if str(m, "load_mode") == "" && s.get("model_memory_keep_resident", false) == true &&
+		s.get("model_memory_no_ram_reserve", false) != true {
 		add("--load-mode", "mmap+mlock")
 	}
-	cpuOnly := s.get("bq_llama_backend", "auto") == "cpu"
+	requested, _ := s.llamaRequest()
+	cpuOnly := requested == "cpu" || installed == "cpu"
+	if installed == "" && requested != "auto" {
+		installed = requested
+	}
+	prefix := llamaDevice(installed, s.training.device)
 	if cpuOnly {
 		add("--device", "none")
 		add("--gpu-layers", 0)
@@ -740,11 +957,7 @@ func (s *Service) arguments(srv *server, m M) ([]string, error) {
 			n := v.(float64) // validated by validateNumbers
 			t := strconv.FormatFloat(n, 'f', -1, 64)
 			if k == "gpu_ids" {
-				if runtime.GOOS == "darwin" {
-					t = "Metal" + t
-				} else {
-					t = "CUDA" + t
-				}
+				t = prefix + t
 			}
 			vals = append(vals, t)
 		}
@@ -756,7 +969,8 @@ func (s *Service) arguments(srv *server, m M) ([]string, error) {
 			add(flag, strings.Join(vals, ","))
 		}
 	}
-	if fraction, ok := s.get("vram_budget_fraction", nil).(float64); ok && fraction > 0 && fraction <= 1 && runtime.GOOS == "darwin" {
+	if fraction, ok := s.get("vram_budget_fraction", nil).(float64); ok && fraction > 0 && fraction <= 1 &&
+		runtime.GOOS == "darwin" {
 		if vm, e := mem.VirtualMemory(); e == nil {
 			add("--fit-target", int(float64(vm.Total>>20)*(1-fraction)))
 		}
@@ -822,9 +1036,25 @@ func (s *Service) arguments(srv *server, m M) ([]string, error) {
 	return a, nil
 }
 
-var loopback = &http.Client{Transport: &http.Transport{MaxIdleConnsPerHost: 8, IdleConnTimeout: 30 * time.Second}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+var loopback = &http.Client{
+	Transport:     &http.Transport{MaxIdleConnsPerHost: 8, IdleConnTimeout: 30 * time.Second},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 func (srv *server) do(ctx context.Context, path string, body M) (*http.Response, error) {
+	if path == "/v1/chat/completions" && body != nil {
+		srv.slots.observe(ctx)
+	}
+	if pythonEngine(srv.engine) && path == "/v1/chat/completions" && body != nil {
+		format := str(obj(body["response_format"]), "type")
+		if body["tools"] != nil || format == "json_object" || format == "json_schema" {
+			return srv.workerCompletion(ctx, body)
+		}
+	}
+	return srv.doRaw(ctx, path, body)
+}
+
+func (srv *server) doRaw(ctx context.Context, path string, body M) (*http.Response, error) {
 	method := "GET"
 	var data io.Reader
 	if body != nil {
@@ -832,6 +1062,13 @@ func (srv *server) do(ctx context.Context, path string, body M) (*http.Response,
 		if srv.engine == "splash" {
 			var err error
 			body, err = srv.splashPayload(body)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if srv.managed != nil && path == "/v1/chat/completions" {
+			var err error
+			body, err = srv.managedPayload(body)
 			if err != nil {
 				return nil, err
 			}
@@ -848,22 +1085,33 @@ func (srv *server) do(ctx context.Context, path string, body M) (*http.Response,
 	}
 	req.Header.Set("Authorization", "Bearer "+srv.key)
 	req.Header.Set("Content-Type", "application/json")
-	if srv.client != nil {
-		return srv.client.Do(req)
+	client := srv.client
+	if client == nil {
+		client = loopback
 	}
-	return loopback.Do(req)
-}
-
-type logTail struct{ last string }
-
-func (t *logTail) Write(b []byte) (int, error) {
-	if line := hostenv.SafeLine(string(b)); line != "" {
-		t.last = line
+	if srv.compute == nil {
+		return client.Do(req)
 	}
-	return len(b), nil
+	reqCtx, cancel := context.WithCancel(ctx)
+	release, err := srv.compute.reserve(reqCtx, "inference", false, false, cancel)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+	res, err := client.Do(req.WithContext(reqCtx))
+	if err != nil {
+		release()
+		cancel()
+		return nil, err
+	}
+	res.Body = &reservedBody{ReadCloser: res.Body, release: func() { cancel(); release() }}
+	return res, nil
 }
 
 func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []string) error {
+	if srv.managed != nil {
+		return s.spawnManaged(ctx, srv)
+	}
 	lifetime, cancel := context.WithCancel(s.ctx)
 	srv.cancel = cancel
 	var cmd *exec.Cmd
@@ -888,11 +1136,15 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 		if runtime.GOOS == "windows" {
 			bin += ".exe"
 		}
+		args = s.slotArgs(srv, join(dir, bin), args)
 		cmd = exec.CommandContext(lifetime, join(dir, bin), append(args, "--host", "127.0.0.1", "--port", strconv.Itoa(port))...)
-		if srv.engine == "mlx-lm" || srv.engine == "transformers" {
+		if pythonEngine(srv.engine) {
 			cmd = exec.CommandContext(lifetime, dir, "-IB", "-c", inferenceWorker, srv.file, srv.alias, strconv.Itoa(srv.ctx), strconv.Itoa(port), srv.engine)
 			cmd.Stdin = strings.NewReader(args[0])
-			cmd.Env = append(mlxEnv(), "BQ_MODEL_KEY="+srv.key)
+			cmd.Env = append(mlxEnv(), "BQ_MODEL_KEY="+srv.key, "UNSLOTH_DISABLE_STATISTICS=1")
+			if mask := str(srv.textOptions, "devices"); mask != "" {
+				cmd.Env = append(cmd.Env, acceleratorMask(str(srv.textOptions, "device_type"), mask)...)
+			}
 		} else {
 			cmd.Dir = dir
 			for _, v := range os.Environ() {
@@ -906,9 +1158,12 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 		}
 		listener.Close()
 	}
-	tail := &logTail{}
-	cmd.Stdout = tail
-	cmd.Stderr = tail
+	output := s.engineLog(srv)
+	if srv.privateHelper {
+		output.sink = nil
+	}
+	cmd.Stdout = output
+	cmd.Stderr = cmd.Stdout
 	cmd.WaitDelay = time.Second
 	if srv.splashAuto {
 		if err := s.trustedSplash(dir, true); err != nil {
@@ -927,12 +1182,12 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 	go func() {
 		defer s.wg.Done()
 		err := cmd.Wait()
+		output.flush()
 		unexpected := lifetime.Err() == nil
 		if srv.engine == "splash" {
 			if unexpected {
 				_ = cmd.Cancel()
 			}
-			tail.last = strings.ReplaceAll(tail.last, srv.key, "[hidden]")
 		}
 		cancel()
 		cleanup()
@@ -941,7 +1196,7 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 		close(srv.done)
 		s.mu.Unlock()
 		if unexpected {
-			s.log(fmt.Sprintf("%s 异常退出 %v %s", srv.engine, err, tail.last))
+			s.log(fmt.Sprintf("%s 异常退出 %v %s", srv.engine, err, output.message()))
 		}
 	}()
 	ready, stop := context.WithTimeout(ctx, 8*time.Minute)
@@ -955,7 +1210,7 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 			<-srv.done
 			return ready.Err()
 		case <-srv.done:
-			return fmt.Errorf("%s 启动失败 %s", srv.engine, tail.last)
+			return fmt.Errorf("%s 启动失败 %s", srv.engine, output.message())
 		case <-ticker.C:
 			probe, done := context.WithTimeout(ready, time.Second)
 			healthy := false
@@ -990,13 +1245,24 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 			}
 			done()
 			if healthy {
+				if len(srv.adapters) > 0 {
+					if e := srv.applyAdapters(ready, srv.adapters); e != nil {
+						cancel()
+						<-srv.done
+						return e
+					}
+				}
+				s.transferSlots(ready, srv, false)
 				s.mu.Lock()
 				if lifetime.Err() == nil && ready.Err() == nil {
 					srv.lastUsed = time.Now()
 					if srv.engine == "splash" {
 						s.wg.Go(func() { s.monitorSplash(lifetime, srv) })
 					}
-					s.models = append([]*server{srv}, s.models...)
+					if !srv.privateHelper {
+						srv.compute = s.compute
+						s.models = append([]*server{srv}, s.models...)
+					}
 					s.mu.Unlock()
 					return nil
 				}
@@ -1004,4 +1270,24 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 			}
 		}
 	}
+}
+
+// Caller holds s.mu. Multiple variants of one repository can be resident.
+// Match the requested instance before stopping anything, including a reload
+// which happens to reuse the same pid.
+func (s *Service) unloadCandidate(id string, m M) (*server, error) {
+	if m["expected_pid"] == nil && m["expected_instance"] == nil {
+		return s.resident(id), nil
+	}
+	pid, instance := num(m, "expected_pid"), str(m, "expected_instance")
+	for _, srv := range s.models {
+		if srv.stopping || !srv.matches(id) || pid <= 0 || srv.pid != pid {
+			continue
+		}
+		if m["expected_instance"] != nil && (instance == "" || instance != srv.instance) {
+			continue
+		}
+		return srv, nil
+	}
+	return nil, errors.New("进程已变化，请刷新后重试")
 }

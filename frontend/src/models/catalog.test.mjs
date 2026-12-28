@@ -11,7 +11,7 @@ import {
   transferEndpoints,
   transferVariant,
 } from './catalog.ts'
-import { launchBody, memoryQuote, readLaunch, storedPreferences } from './launch.ts'
+import { launchBody, memoryQuote, readLaunch, storedPreferences, adapterRows, changeAdapter } from './launch.ts'
 
 test('repository parsing accepts Hub pages and rejects local paths, credentials and invalid IDs', () => {
   assert.equal(repoId('https://huggingface.co/datasets/org/repo/tree/main'), 'org/repo')
@@ -72,7 +72,10 @@ test('cache inventory stays scoped to a physical copy and keeps opaque load IDs'
 test('training receives the cached checkpoint path, updates retain the repository cache root', () => {
   const root = '/cache/hub/models--org--demo'
   const path = root + '/snapshots/deadbeef/4-bit'
-  const [row] = mergeInventory([], [{ repo_id: 'org/demo', path, load_id: path, cache_path: root, model_format: 'mlx' }])
+  const [row] = mergeInventory(
+    [],
+    [{ repo_id: 'org/demo', path, load_id: path, cache_path: root, model_format: 'mlx' }]
+  )
   assert.equal(row.path, path)
   assert.equal(row.cache_path, root)
   assert.equal(row.model_format, 'mlx')
@@ -168,13 +171,21 @@ test('invalid GPU placement and batch settings fail before being submitted', () 
 })
 
 test('Splash allows automatic draft matching and isolates runtime flags across engine changes', () => {
-  const prefs = readLaunch({ engine: 'splash', llama_extra_args: ['--seed', '1'], chat_template_override: 'custom' })
+  const prefs = readLaunch({
+    engine: 'splash',
+    llama_extra_args: ['--seed', '1'],
+    chat_template_override: 'custom',
+  })
   assert.equal(launchBody(prefs).splash_draft, '')
   assert.equal(storedPreferences(launchBody(prefs), { splash_draft: '/manual' }, 'target').splash_draft, '')
   Object.assign(prefs, { splash_draft: '/draft', splash_memory_gib: 24, max_seq_length: 4096, n_parallel: 2 })
   const body = launchBody(prefs)
   assert.deepEqual(body, {
-    engine: 'splash', splash_draft: '/draft', splash_memory_gib: 24, max_seq_length: 4096, n_parallel: 2,
+    engine: 'splash',
+    splash_draft: '/draft',
+    splash_memory_gib: 24,
+    max_seq_length: 4096,
+    n_parallel: 2,
   })
   const saved = storedPreferences(body, { unrelated: true }, 'target')
   assert.equal(saved.unrelated, true)
@@ -183,4 +194,77 @@ test('Splash allows automatic draft matching and isolates runtime flags across e
   assert.equal('splash_draft' in launchBody(prefs), false)
   assert.equal('splash_memory_gib' in launchBody(prefs), false)
   assert.deepEqual(launchBody(prefs).llama_extra_args, ['--seed', '1'])
+})
+
+test('managed engines keep device and runtime flags scoped to a single engine', () => {
+  const options = readLaunch({
+    engine: 'vllm',
+    gpu_ids: [1, 0],
+    engine_precision: 'fp8',
+    engine_parallelism: 'data',
+    engine_kv_cache_dtype: 'fp8',
+    engine_seed: 0,
+    engine_gpu_memory_utilization: 0.7,
+    engine_mtp: 'on',
+    engine_parallel_requests: 4,
+    npu_img_pre_resize: 0,
+    npu_power_mode: 'balanced',
+    npu_family: 'qwen3vl',
+    llama_extra_args: ['--lora', 'a.gguf'],
+    tensor_split: [8, 4],
+    max_seq_length: 8192,
+  })
+  const v = launchBody(options)
+  assert.deepEqual(v.gpu_ids, [1, 0])
+  assert.equal(v.engine_parallelism, 'data')
+  assert.equal(v.engine_seed, 0)
+  for (const key of ['engine_mtp', 'npu_power_mode', 'llama_extra_args', 'tensor_split'])
+    assert.equal(key in v, false)
+  const s = launchBody({ ...options, engine: 'strata' })
+  assert.equal(s.engine_mtp, 'on')
+  assert.equal(s.engine_precision, undefined)
+  const f = launchBody({ ...options, engine: 'flm' })
+  assert.equal(f.npu_img_pre_resize, 0)
+  assert.equal(f.npu_family, 'qwen3vl')
+  assert.equal(f.engine_seed, undefined)
+  assert.equal(f.gpu_ids, undefined)
+  assert.equal(launchBody({ ...options, engine: 'lemonade' }).npu_power_mode, undefined)
+})
+
+test('GGUF adapter edits preserve other adapters and raw tuning parameters', () => {
+  const raw = '--seed\n71\n--lora\n/model a.gguf\n--lora-scaled\n/blue.gguf\n-0.25\n--top-k\n37'
+  const { rows } = adapterRows(raw)
+  assert.deepEqual(
+    rows.map((r) => r.scale),
+    [1, -0.25]
+  )
+  const next = changeAdapter(raw, rows[0].index, 0)
+  const after = adapterRows(next)
+  assert.deepEqual(
+    after.rows.map((r) => r.scale),
+    [0, -0.25]
+  )
+  assert.equal(
+    changeAdapter(next, after.rows[1].index),
+    '--seed\n71\n--lora-scaled\n/model a.gguf\n0\n--top-k\n37'
+  )
+})
+
+test('device order preserves tensor weights, resets invalid pairs and roundtrips through load settings', async () => {
+  const { readDeviceLayout, updateDeviceLayout } = await import('./launchDevices.ts')
+  const read = (v) => readDeviceLayout(v.ids, v.shares)
+  let next = updateDeviceLayout([], { select: 2 })
+  next = updateDeviceLayout(read(next), { select: 0 })
+  next = updateDeviceLayout(read(next), { id: 2, weight: 3 })
+  assert.deepEqual(next, { ids: '2, 0', shares: '3, 1' })
+  next = updateDeviceLayout(read(next), { move: 0, offset: -1 })
+  assert.deepEqual(next, { ids: '0, 2', shares: '1, 3' })
+  const settings = launchBody({ ...readLaunch(), gpu_ids: next.ids, tensor_split: next.shares })
+  assert.deepEqual(settings.gpu_ids, [0, 2])
+  assert.deepEqual(settings.tensor_split, [1, 3])
+  assert.equal(updateDeviceLayout(read(next), { select: 0 }).shares, '')
+  assert.equal(updateDeviceLayout(read(next), { reset: true }).shares, '')
+  assert.equal(readDeviceLayout('0,0', '1,2'), undefined)
+  assert.equal(readDeviceLayout('0,1', '1'), undefined)
+  assert.equal(readDeviceLayout('0,1', '-1,1'), undefined)
 })

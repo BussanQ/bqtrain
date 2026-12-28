@@ -13,7 +13,8 @@ type bounds struct{ min, max int64 }
 // Mirror the numeric fields in LoadRequest and ModelLauncher. JSON numbers
 // arrive as float64. Reject fractional values before converting to decimal.
 var loadLimits = map[string]bounds{
-	"n_ctx": {0, 1 << 24}, "max_seq_length": {0, 1 << 24}, "n_parallel": {1, 64},
+	"idle_seconds": {0, 604800},
+	"n_ctx":        {0, 1 << 24}, "max_seq_length": {0, 1 << 24}, "n_parallel": {1, 64},
 	"n_batch": {1, 65536}, "n_ubatch": {1, 65536}, "ctx_checkpoints": {0, 256},
 	"cache_ram": {-1, 1048576}, "reasoning_budget": {-1, math.MaxInt32},
 	"spec_draft_n_max": {1, 16}, "engine_seed": {0, math.MaxInt32},
@@ -74,7 +75,10 @@ func validateNumbers(m M) error {
 var extraInts = map[string]bounds{
 	"--seed": {-1, math.MaxUint32}, "--threads": {-1, math.MaxInt32}, "-t": {-1, math.MaxInt32},
 	"--threads-batch": {-1, math.MaxInt32}, "--prio": {-1, 3}, "--top-k": {0, math.MaxInt32},
-	"--batch-size": {1, 65536}, "--ubatch-size": {1, 65536}, "--cache-reuse": {0, math.MaxInt32}, "--main-gpu": {0, math.MaxInt32},
+	"--batch-size": {
+		1,
+		65536,
+	}, "--ubatch-size": {1, 65536}, "--cache-reuse": {0, math.MaxInt32}, "--main-gpu": {0, math.MaxInt32},
 }
 
 // Parse values according to their flag. A dash is never accepted as a new

@@ -11,8 +11,10 @@ export interface LaunchPreferences {
   engine_gpu_memory_utilization?: number
   engine_mtp: string
   engine_parallel_requests?: number
+  idle_seconds?: number
   max_seq_length: number
   cache_type_kv: string
+  text_precision: string
   load_in_4bit: boolean
   mlx_preserve_dtype: boolean
   mlx_kv_quant: string
@@ -21,6 +23,7 @@ export interface LaunchPreferences {
   mlx_fast_verify: boolean
   mlx_ple_offload: string | number
   mlx_expert_offload: string | number
+  npu_family: string
   npu_power_mode: string
   npu_prefill_chunk_len?: number
   npu_img_pre_resize?: number
@@ -59,8 +62,10 @@ export function readLaunch(source: Dict = {}): LaunchPreferences {
     engine_gpu_memory_utilization: undefined,
     engine_mtp: 'auto',
     engine_parallel_requests: undefined,
+    idle_seconds: undefined,
     max_seq_length: 0,
     cache_type_kv: '',
+    text_precision: 'stored',
     load_in_4bit: true,
     mlx_preserve_dtype: false,
     mlx_kv_quant: 'auto',
@@ -69,6 +74,7 @@ export function readLaunch(source: Dict = {}): LaunchPreferences {
     mlx_fast_verify: false,
     mlx_ple_offload: 'auto',
     mlx_expert_offload: 'auto',
+    npu_family: '',
     npu_power_mode: '',
     npu_prefill_chunk_len: undefined,
     npu_img_pre_resize: undefined,
@@ -123,8 +129,40 @@ export function launchBody(prefs: LaunchPreferences): Dict {
       splash_draft: draft,
       splash_memory_gib: prefs.splash_memory_gib || undefined,
       max_seq_length: prefs.max_seq_length,
+      ...(typeof prefs.idle_seconds === 'number' ? { idle_seconds: prefs.idle_seconds } : {}),
       n_parallel: prefs.n_parallel || undefined,
     }
+  }
+  if (['vllm', 'sglang', 'strata', 'exllamav3', 'lemonade', 'flm'].includes(prefs.engine)) {
+    const body: Dict = {
+      engine: prefs.engine,
+      max_seq_length: prefs.max_seq_length,
+      disable_vision: prefs.disable_vision,
+    }
+    if (typeof prefs.idle_seconds === 'number') body.idle_seconds = prefs.idle_seconds
+    let keys: (keyof LaunchPreferences)[] = []
+    switch (prefs.engine) {
+      case 'flm':
+        keys = ['npu_family', 'npu_power_mode', 'npu_prefill_chunk_len', 'npu_img_pre_resize']
+        break
+      case 'strata':
+        keys = ['engine_mtp', 'engine_parallel_requests']
+        break
+      case 'vllm':
+      case 'sglang':
+        keys = [
+          'engine_precision',
+          'engine_seed',
+          'engine_parallelism',
+          'engine_gpu_memory_utilization',
+          'engine_kv_cache_dtype',
+        ]
+        break
+    }
+    if (!['flm', 'lemonade'].includes(prefs.engine) && prefs.gpu_ids.trim())
+      body.gpu_ids = numbers(prefs.gpu_ids, true)
+    for (const key of keys) if (prefs[key] != null && prefs[key] !== '') body[key] = prefs[key]
+    return body
   }
   const body: Dict = Object.fromEntries(Object.entries(prefs).filter(([, value]) => value !== '' && value != null))
   delete body.splash_draft
@@ -183,4 +221,29 @@ export function storedPreferences(body: Dict, source: Dict, modelId: string) {
 }
 export function memoryQuote(body: Dict) {
   return { ...body, n_ctx: body.max_seq_length || 0, selected_gpu_ids: body.gpu_ids }
+}
+
+export function adapterRows(raw: string) {
+  const lines = raw
+    .split(/\r?\n/)
+    .map((v) => v.trim())
+    .filter(Boolean)
+  const rows: { path: string; scale: number; index: number; length: number }[] = []
+  for (let n = 0; n < lines.length; n++) {
+    if (lines[n] !== '--lora' && lines[n] !== '--lora-scaled') continue
+    const length = lines[n] === '--lora' ? 2 : 3
+    if (n + length > lines.length) continue
+    const scale = length === 2 ? 1 : Number(lines[n + 2])
+    if (!Number.isFinite(scale)) continue
+    rows.push({ path: lines[n + 1], scale, index: n, length })
+    n += length - 1
+  }
+  return { lines, rows }
+}
+export function changeAdapter(raw: string, index: number, scale?: number) {
+  const { lines, rows } = adapterRows(raw)
+  const row = rows.find((r) => r.index === index)
+  if (!row || (scale !== undefined && !Number.isFinite(scale))) return raw
+  lines.splice(index, row.length, ...(scale === undefined ? [] : ['--lora-scaled', row.path, String(scale)]))
+  return lines.join('\n')
 }

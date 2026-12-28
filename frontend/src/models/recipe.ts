@@ -1,3 +1,4 @@
+import { label as translateUI } from '../words.ts'
 // Data Designer supports provider-specific and plugin-specific fields. Keep them
 // through edits even when a particular control is absent from the form.
 export type Config = Record<string, any>
@@ -84,7 +85,7 @@ export const columnKinds: Record<string, string> = {
   'llm-structured': '结构化提取',
   'llm-code': '代码生成',
   'llm-judge': '模型评分',
-  validation: '代码校验',
+  validation: '内容校验',
   embedding: '向量嵌入',
   image: '图像生成',
 }
@@ -445,11 +446,11 @@ export function recipeGraph(payload: RecipePayload, usePositions = true) {
       0,
       'seed',
       '种子数据',
-      sourceNames[source.seed_type] || source.seed_type,
+      translateUI(sourceNames[source.seed_type] || source.seed_type),
       seed.join(' · ') || source.path || '配置数据来源'
     )
   recipe.model_configs.forEach((m, i) =>
-    add('model', i, m.alias, '模型', m.alias, m.model === 'local' ? '当前本地模型' : m.model)
+    add('model', i, m.alias, '模型', m.alias, m.model === 'local' ? translateUI('当前本地模型') : m.model)
   )
   const names = [...seed, ...recipe.columns.map((c) => c.name)]
   const inputs = (c: Config) => [...new Set(dependencies(c, names).map((id) => (seed.includes(id) ? 'seed' : id)))]
@@ -457,7 +458,7 @@ export function recipeGraph(payload: RecipePayload, usePositions = true) {
     const refs = inputs(c)
     if (c.model_alias) refs.push(c.model_alias)
     const summary = c.sampler_type
-      ? (samplerNames[c.sampler_type] || c.sampler_type) +
+      ? translateUI(samplerNames[c.sampler_type] || c.sampler_type) +
         (Array.isArray(c.params?.values) ? ' · ' + c.params.values.join('、') : '')
       : c.expr || c.prompt || c.target_column || c.target_columns?.join?.('、') || c.column_type
     add('column', i, c.name, columnKinds[c.column_type] || c.column_type, c.name, summary, refs, c.drop)
@@ -469,7 +470,7 @@ export function recipeGraph(payload: RecipePayload, usePositions = true) {
       p.name,
       '后处理',
       p.name,
-      p.processor_type === 'drop_columns' ? '移除列' : '转换结构',
+      translateUI(p.processor_type === 'drop_columns' ? '移除列' : '转换结构'),
       inputs(p)
     )
   )

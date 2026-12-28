@@ -305,6 +305,10 @@ func (s *Service) inspectExport(r *http.Request, path string) (M, error) {
 			path = base
 		}
 		cfg = configAt(join(path, "config.json"))
+		if layaCheckpoint(path) {
+			cfg = configAt(join(path, "encoder", "config.json"))
+			decision = M{"layout": "laya", "adapter": false}
+		}
 		if cfg == nil && ac == nil {
 			return nil, errors.New("未找到模型或适配器配置")
 		}
@@ -336,4 +340,40 @@ func (s *Service) inspectExport(r *http.Request, path string) (M, error) {
 		"n_group":     first("n_group", "num_expert_group"),
 		"topk_group":  first("topk_group", "top_k_group"),
 	}, nil
+}
+
+func layaCheckpoint(dir string) bool {
+	if !filepath.IsAbs(dir) || !nonemptyWeight(join(dir, "rl_agent_config.json")) ||
+		!nonemptyWeight(join(dir, "model.safetensors")) {
+		return false
+	}
+	for _, name := range []string{"encoder", "tokenizer"} {
+		st, err := os.Lstat(join(dir, name))
+		if err != nil || !st.IsDir() {
+			return false
+		}
+	}
+	return nonemptyWeight(join(dir, "encoder", "config.json")) && nonemptyWeight(join(dir, "tokenizer", "tokenizer.json"))
+}
+
+func copyLayaConfig(ctx context.Context, source, dest string) ([]string, error) {
+	if !layaCheckpoint(source) {
+		return nil, errors.New("Laya 模型缺少编码器或分词器")
+	}
+	var files []string
+	for _, name := range []string{"rl_agent_config.json", "encoder/config.json", "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json", "tokenizer/vocab.txt", "tokenizer/special_tokens_map.json", "tokenizer/added_tokens.json", "tokenizer/vocab.json", "tokenizer/merges.txt", "tokenizer/tokenizer.model", "tokenizer/spiece.model"} {
+		src := join(source, filepath.FromSlash(name))
+		if !nonemptyWeight(src) {
+			continue
+		}
+		dir := filepath.Dir(join(dest, filepath.FromSlash(name)))
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
+		if err := copyExportFile(ctx, src, dir); err != nil {
+			return nil, err
+		}
+		files = append(files, name)
+	}
+	return files, nil
 }

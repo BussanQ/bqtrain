@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import { fileActions } from '../chat/resourceMenu'
+import { openPicture } from '../chat/pictures'
+import { label as translateUI } from '../words'
+import { browserMode, user } from '../web'
 import { computed, ref, watch } from 'vue'
 import {
   ArrowUp,
@@ -33,6 +37,7 @@ import {
   download,
   nativeOwner,
   navigate,
+  route,
   notify,
   pick,
   upload,
@@ -96,6 +101,7 @@ const { loading, reload, error } = useLoad(async () => {
 const tabs: Record<string, string> = {
   all: '全部资源',
   favorite: '收藏',
+  uploaded: '已上传文件',
   doc: '文档',
   image: '图片',
   audio: '音频',
@@ -157,7 +163,8 @@ const visible = computed(() =>
   items.value
     .filter((item) => {
       if (scope.value === 'favorite' && !item.favorite) return false
-      if (!['all', 'favorite'].includes(scope.value) && kind(item) !== scope.value) return false
+      if (scope.value === 'uploaded' && !['uploaded', 'upload'].includes(item.source)) return false
+      if (!['all', 'favorite', 'uploaded'].includes(scope.value) && kind(item) !== scope.value) return false
       if (filter.value) return (item.name + ' ' + item.fileName).toLowerCase().includes(filter.value.toLowerCase())
       return scope.value !== 'all' || (item.folderId || null) === dir.value
     })
@@ -370,6 +377,17 @@ function moveLocation(place: any, reset = false) {
   })
 }
 watch(scope, () => (dir.value = null), { flush: 'sync' })
+watch(
+  () => route.key,
+  () => {
+    if (route.page === 'library' && route.params.scope === 'uploaded') {
+      scope.value = 'uploaded'
+      filter.value = ''
+      dir.value = null
+    }
+  },
+  { immediate: true }
+)
 </script>
 <template>
   <div class="space page lib" @dragover.prevent="drag = true" @dragleave.self="drag = false" @drop.prevent="drop">
@@ -379,7 +397,9 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
         <p>{{ items.length }} 项资源 · 磁盘可用 {{ bytes(disk?.freeBytes) }}</p>
       </div>
       <div class="tools">
-        <button class="icon" @click="perform(locations)" title="存储位置"><HardDrive :size="17" /></button>
+        <button v-if="user?.owner !== false" class="icon" @click="perform(locations)" title="存储位置">
+          <HardDrive :size="17" />
+        </button>
         <button class="secondary" @click="navigate('knowledge')">
           <BookOpenText :size="15" />
           知识库
@@ -398,7 +418,7 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
     </div>
     <nav class="tabs-row">
       <button v-for="(label, k) in tabs" :key="k" :class="{ active: k === scope }" @click="scope = k">
-        {{ label }}
+        {{ translateUI(label) }}
       </button>
     </nav>
     <div class="tools">
@@ -420,7 +440,7 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
     </div>
     <div v-if="error" class="failure">{{ error }}</div>
     <p v-if="unavailable.length" class="failure">
-      暂时无法读取{{ unavailable.map((key) => source[key] || key).join('、') }}。请检查存储位置。
+      暂时无法读取{{ unavailable.map((key) => translateUI(source[key] || key)).join('、') }}。请检查存储位置。
     </p>
     <div class="grid3 spaced" v-if="subfolders.length">
       <div class="folder between" v-for="f in subfolders" :key="f.id">
@@ -445,7 +465,20 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
         <tbody>
           <tr v-for="it in visible" :key="it.id" @dblclick="preview(it)">
             <td>
-              <button class="item" @click="preview(it)" :title="it.name">
+              <button
+                class="item"
+                @contextmenu="
+                  fileActions($event, {
+                    name: it.fileName,
+                    size: it.sizeBytes,
+                    url: path(it),
+                    contentType: it.contentType,
+                    preview: () => void preview(it),
+                  })
+                "
+                @click="preview(it)"
+                :title="it.name"
+              >
                 <img
                   v-if="kind(it) === 'image'"
                   :src="blobURL(base + '/items/thumbnail?id=' + esc(it.id))"
@@ -457,7 +490,7 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
               </button>
             </td>
             <td>
-              <span class="badge">{{ source[it.source] || it.source }}</span>
+              <span class="badge">{{ translateUI(source[it.source] || it.source) }}</span>
             </td>
             <td>{{ bytes(it.sizeBytes) }}</td>
             <td class="hint">{{ date(it.updatedAt) }}</td>
@@ -554,7 +587,7 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
             管理模型
           </button>
           <button
-            v-if="(!nativeOwner() || chosen.source !== 'attachment')"
+            v-if="!browserMode && (!nativeOwner() || chosen.source !== 'attachment')"
             @click="perform(() => api(base + '/items/reveal', { id: chosen!.id }))"
           >
             <FolderOpen :size="15" />
@@ -588,7 +621,20 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
         <p v-if="previewLoading" class="hint">正在读取文件…</p>
         <div v-else-if="previewError" class="callout">{{ previewError }}</div>
         <template v-else-if="media">
-          <img class="preview" v-if="kind(chosen) === 'image'" :src="media" alt="资源预览" />
+          <img
+            class="preview"
+            v-if="kind(chosen) === 'image'"
+            :src="media"
+            alt="资源预览"
+            :data-path="path(chosen)"
+            :data-name="chosen.fileName"
+            data-picture
+            tabindex="0"
+            role="button"
+            @click="openPicture($event)"
+            @keydown.enter="openPicture($event)"
+            @keydown.space="openPicture($event)"
+          />
           <video v-else-if="kind(chosen) === 'video'" controls :src="media" class="preview" />
           <audio v-else controls :src="media" />
         </template>
@@ -622,18 +668,11 @@ watch(scope, () => (dir.value = null), { flush: 'sync' })
           <button
             class="icon"
             title="打开目录"
-
             @click="perform(() => api(base + '/locations/reveal', { key: p.key }))"
           >
             <FolderOpen :size="16" />
           </button>
-          <button
-            class="icon"
-            title="移动"
-            v-if="p.movable"
-            @click="moveLocation(p)"
-            :disabled="busy"
-          >
+          <button class="icon" title="移动" v-if="p.movable" @click="moveLocation(p)" :disabled="busy">
             <Pencil :size="15" />
           </button>
           <button v-if="p.custom && p.movable" @click="moveLocation(p, true)" :disabled="busy">恢复默认</button>

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, ref } from 'vue'
 import { Blend, Plus, Settings2, SlidersHorizontal } from 'lucide-vue-next'
 import {
@@ -14,7 +15,9 @@ import {
 import { variantProblem } from './resources'
 import Alignment from './Alignment.vue'
 import Numbers from './Numbers.vue'
-const props = defineProps<{ form: TrainForm; device: string }>()
+import StepGuidance from './StepGuidance.vue'
+const props = defineProps<{ form: TrainForm; device: string; rows?: number; parallel: number }>()
+defineEmits<{ inspect: [] }>()
 const f = computed(() => props.form)
 const p = computed(() => f.value.p)
 const mlx = computed(() => props.device === 'mlx' && !rl.value && f.value.mode === 'text')
@@ -128,6 +131,7 @@ function add() {
         仅计算回答部分损失
       </label>
     </div>
+    <StepGuidance :form="form" :rows="rows" :parallel="parallel" @inspect="$emit('inspect')" />
     <details class="ft-detail">
       <summary>梯度裁剪、优化器参数与正则化</summary>
       <div class="ft-grid">
@@ -193,11 +197,11 @@ function add() {
         v-for="(label, key) in variants"
         :key="key"
         :disabled="!!variantProblem(f, device, key)"
-        :title="variantProblem(f, device, key)"
+        :title="translateUI(variantProblem(f, device, key) || '')"
         :class="{ active: f.variant === key }"
         @click="f.variant = key"
       >
-        {{ label }}
+        {{ translateUI(label) }}
       </button>
     </div>
     <Numbers

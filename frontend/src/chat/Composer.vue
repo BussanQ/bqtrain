@@ -1,9 +1,12 @@
 <script setup lang="ts">
+import QuoteList from './QuoteList.vue'
+import { label as translateUI } from '../words'
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import {
   ArrowUp,
+  ListPlus,
+  CornerDownRight,
   Square,
-  Paperclip,
   Mic,
   X,
   Brain,
@@ -14,45 +17,121 @@ import {
   Code2,
   AudioLines,
   ScanText,
-  Plus,
-  Library,
   Bot,
-  Terminal,
   ArrowRightLeft,
   MessageSquareText,
   Database,
-  Volume2,
   LoaderCircle,
   MessagesSquare,
 } from 'lucide-vue-next'
-import { nativeOwner, navigate, notify } from '../api'
+import { nativeOwner, navigate, notify, external, alertError } from '../api'
+import { useCommands, shortcutKeys, stroke, displayKey } from '../shortcuts'
+import { spelling, checkSpelling, locale } from '../language'
+import { sendIntent } from '../keyNames'
+import { pastedMarkdown } from './paste'
+import Markdown from './Markdown.vue'
+import { prefs } from '../preferences'
+import { openPanel } from './browser'
+import type { ActionId } from './composerMenu'
+import ComposerMenu from './ComposerMenu.vue'
+import LibraryPicker from './LibraryPicker.vue'
+import { chatDisplay } from './conversation'
+import PromptEnhance from './PromptEnhance.vue'
+import PromptQueue from './PromptQueue.vue'
+import SkillPicker from './SkillPicker.vue'
 import ProjectContext from './ProjectContext.vue'
+import ProjectAttachments from './ProjectAttachments.vue'
+import Dialog from './Dialog.vue'
+import ComputerSettings from '../workspace/ComputerSettings.vue'
+import { browserMode } from '../web'
+import { Monitor, OctagonX } from 'lucide-vue-next'
+import { openPicture } from './pictures'
 import { attachmentDescription, attachmentURL } from './attachments'
-import { useRecorder } from './recorder'
+import { voiceOptions } from './voiceOptions'
 import { useDictation } from './dictation'
 import type { Chat } from './useChat'
 
 const { chat } = defineProps<{ chat: Chat }>()
+function inspectDraft(event: Event) {
+  openPicture(event, (id) => {
+    const at = chat.attachments.findIndex((item) => item.id === id && item.type === 'image')
+    if (at >= 0) chat.attachments.splice(at, 1)
+  })
+}
+const contextStats = computed(() => {
+  const lane = chat.primary
+  const stats =
+    chatDisplay.realtime && lane.job?.metrics?.input
+      ? lane.job.metrics
+      : chat.turns[0]
+          ?.slice()
+          .reverse()
+          .find((m) => m.role === 'assistant' && m.id !== lane.job?.messageId && !!m.metadata?.bq?.input)?.metadata
+          ?.bq
+  const used = chat.tokenCount ?? (stats?.input ? stats.input + (stats.tokens || 0) : 0)
+  const total = lane.model?.context || 0
+  return { used, total, fraction: total ? Math.min(1, used / total) : 0 }
+})
 const field = ref<HTMLTextAreaElement>()
+const picker = ref<InstanceType<typeof SkillPicker>>()
+const caret = ref(0)
+function moveCaret() {
+  caret.value = field.value?.selectionStart ?? 0
+}
+function insertSkill(text: string, position: number) {
+  chat.draft = text
+  caret.value = position
+  void nextTick(() => {
+    field.value?.focus()
+    field.value?.setSelectionRange(position, position)
+  })
+}
 const files = ref<HTMLInputElement>()
-const open = ref(false)
+const menu = ref<InstanceType<typeof ComposerMenu>>()
+const enhance = ref<InstanceType<typeof PromptEnhance>>()
+const library = ref(false)
 const projectContext = ref(false)
+const projectFiles = ref(false)
+const windowsPanel = ref(false)
 const sceneCount = ref(1)
 const multiple = computed(
   () => chat.cast && chat.cast.members.length > 1 && chat.cast.scene.settings?.replyOrder !== 'manual'
 )
-const holder = ref<HTMLElement>()
-const { toggle, recording, seconds, requesting, cancel } = useRecorder((file) => chat.attach([file]))
-const { running: dictating, needsEngine, transcribe, cancel: stopDictation } = useDictation(chat)
+const {
+  toggle,
+  recording,
+  seconds,
+  requesting,
+  cancel,
+  partial,
+  running: dictating,
+  needsEngine,
+  transcribe,
+} = useDictation(chat)
 const hasAudio = computed(() => chat.attachments.some((file) => file.content.some((p) => p.type === 'audio')))
 const sendable = computed(
-  () => chat.idle && !recording.value && !chat.models.loading && !!(chat.draft.trim() || chat.attachments.length)
+  () =>
+    chat.idle && !recording.value && !chat.models.loading && !!(chat.outgoing.trim() || chat.attachments.length)
+)
+const queueable = computed(
+  () =>
+    chat.active &&
+    chat.promptQueue.canAdd &&
+    !chat.pendingFiles &&
+    !recording.value &&
+    !chat.preparing &&
+    !!(chat.outgoing.trim() || chat.attachments.length)
 )
 const scopeName = computed(() => {
   const s = chat.settings.ragSource
   return s.type === 'kb' ? chat.kb.find((b) => b.id === s.kbId)?.name || '知识库' : '对话文档'
 })
 const placeholder = computed(() => {
+  if (chat.active && chat.promptQueue.available) {
+    const keys = shortcutKeys('sendMessage')
+    const key = keys[0] === 'Enter' && prefs.sendMode === 'always' ? 'Mod+Enter' : keys[0]
+    return (key ? displayKey(key) : '点击按钮') + (prefs.queuePrompts ? ' 排队' : ' 打断并发送')
+  }
   if (chat.research) return '描述你想深入研究的问题…'
   if (chat.compare) return '向两个模型发送同一个问题…'
   if (chat.editing) return '修改消息后发送，新回复将保留为分支…'
@@ -80,11 +159,56 @@ watch(
   () => [chat.draft, chat.hasChat],
   () => nextTick(resize)
 )
+const previewText = ref('')
+watch(
+  () => (prefs.draftPreview ? chat.outgoing : ''),
+  (text, _, clear) => {
+    const timer = setTimeout(() => (previewText.value = text.slice(0, 30000)), 160)
+    clear(() => clearTimeout(timer))
+  },
+  { immediate: true }
+)
+let plainUntil = 0
+useCommands((id, e) => {
+  if (chat.panel || !chat.online) return false
+  switch (id) {
+    case 'startDictation':
+      if (!e.isTrusted || requesting.value || chat.research) return false
+      void toggle()
+      break
+    case 'attachFiles':
+      chooseFiles()
+      break
+    case 'openComposerMenu':
+      menu.value?.toggle()
+      break
+    case 'queueMessage':
+    case 'steerMessage':
+      if (queueable.value) void chat.enqueue(id === 'steerMessage')
+      break
+    default:
+      return false
+  }
+  return true
+})
 function keydown(e: KeyboardEvent) {
   if (e.isComposing || e.keyCode === 229) return
-  if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
+  if (picker.value?.key(e)) return
+  const combo = stroke(e)
+  if (combo === 'Mod+Shift+V') plainUntil = Date.now() + 450
+  const intent = sendIntent(
+    combo,
+    shortcutKeys('sendMessage'),
+    chat.draft,
+    prefs.sendMode,
+    chat.active,
+    prefs.queuePrompts
+  )
+  if (intent) {
     e.preventDefault()
-    if (!e.repeat && sendable.value) void chat.send()
+    if (e.repeat) return
+    if (queueable.value && intent !== 'send') void chat.enqueue(intent === 'steer')
+    else if (sendable.value && intent === 'send') void chat.send()
   }
   if (e.key === 'Escape' && chat.editing) chat.cancelEdit()
 }
@@ -95,6 +219,33 @@ function addFiles(e: Event) {
 }
 function paste(e: ClipboardEvent) {
   const incoming = Array.from(e.clipboardData?.files || [])
+  const html = e.clipboardData?.getData('text/html')
+  if (!incoming.length && Date.now() > plainUntil && field.value) {
+    const value = prefs.richPaste && html ? pastedMarkdown(html) : ''
+    const content = value || e.clipboardData?.getData('text/plain') || ''
+    if (
+      chatDisplay.pastedTextThreshold > 0 &&
+      !chat.research &&
+      chat.online &&
+      chat.attachments.length < 12 &&
+      content.length >= chatDisplay.pastedTextThreshold &&
+      content.length <= 500000 &&
+      content.trim() &&
+      Array.from(content).length >= chatDisplay.pastedTextThreshold
+    ) {
+      e.preventDefault()
+      void chat.attach([new File([content], 'paste-' + Date.now() + '.txt', { type: 'text/plain' })])
+      return
+    }
+    if (value) {
+      const input = field.value
+      e.preventDefault()
+      input.setRangeText(value, input.selectionStart, input.selectionEnd, 'end')
+      chat.draft = input.value
+      moveCaret()
+    }
+    return
+  }
   if (!incoming.length) return
   e.preventDefault()
   void chat.attach(incoming)
@@ -113,16 +264,106 @@ function toggleResearch() {
   chat.focus()
 }
 function chooseFiles() {
-  open.value = false
+  menu.value?.close()
   files.value?.click()
 }
-function maybeClose(e: FocusEvent) {
-  if (!holder.value?.contains(e.relatedTarget as Node)) open.value = false
+function insertCommand(name: string) {
+  const input = field.value
+  if (!input) return
+  const pos = input.selectionStart
+  const pre = input.value.slice(0, pos)
+  const command = (pre && !/\s$/.test(pre) ? ' ' : '') + '@' + name + ' '
+  input.setRangeText(command, pos, input.selectionEnd, 'end')
+  insertSkill(input.value, pos + command.length)
+}
+function menuAction(id: ActionId) {
+  switch (id) {
+    case 'files':
+      chooseFiles()
+      break
+    case 'library':
+      library.value = true
+      break
+    case 'projectFiles':
+      projectFiles.value = true
+      break
+    case 'context':
+      projectContext.value = true
+      break
+    case 'computer':
+      windowsPanel.value = true
+      break
+    case 'prompts':
+      chat.show('prompts')
+      break
+    case 'assistant':
+      chat.show('assistants')
+      break
+    case 'rag':
+    case 'tools':
+      chat.show('settings', 'tools')
+      break
+    case 'code':
+      chat.toggleTool('codeToolsEnabled')
+      break
+    case 'fetch':
+      chat.toggleTool('urlFetchToolsEnabled')
+      break
+    case 'web':
+      chat.toggleTool('webFetchToolsEnabled')
+      break
+    case 'research':
+      toggleResearch()
+      break
+    case 'audio':
+    case 'image':
+      navigate('media', { type: id })
+      break
+    case 'browser':
+      void openPanel()
+      break
+    case 'connectors':
+      navigate('connectors')
+      break
+    case 'manageSkills':
+      navigate('skills')
+      break
+    case 'improve':
+      void enhance.value?.show()
+      break
+    case 'compare':
+      void chat.toggleCompare()
+      break
+    case 'export':
+      chat.show('export')
+      break
+    case 'memory':
+      navigate('settings', { tab: 'memory' })
+      break
+    case 'settings':
+      navigate('settings', { tab: 'chat', section: 'menu' })
+      break
+  }
 }
 </script>
 
 <template>
   <div class="composer">
+    <Dialog
+      v-if="windowsPanel && !browserMode && nativeOwner()"
+      title="电脑操作"
+      :width="580"
+      @close="windowsPanel = false"
+    >
+      <ComputerSettings :chat="chat" @close="windowsPanel = false" />
+    </Dialog>
+    <p v-if="chat.primary.model?.provider?.provider_type === 'openai_codex'" class="row hint">
+      正在使用 ChatGPT 套餐
+      <button @click="external('https://chatgpt.com/settings/usage').catch(alertError)">管理用量</button>
+    </p>
+    <PromptQueue :chat="chat" />
+    <LibraryPicker v-if="library" :chat="chat" @close="library = false" />
+    <ProjectAttachments v-if="projectFiles && chat.projectId" :chat="chat" @close="projectFiles = false" />
     <ProjectContext
       v-if="projectContext && nativeOwner() && chat.projectId"
       :chat="chat"
@@ -147,7 +388,7 @@ function maybeClose(e: FocusEvent) {
       <button
         v-if="!chat.sceneRemaining"
         class="secondary"
-        :disabled="!chat.idle || !!chat.draft.trim() || !!chat.attachments.length || recording"
+        :disabled="!chat.idle || !!chat.outgoing.trim() || !!chat.attachments.length || recording"
         @click="chat.continueScene(multiple ? sceneCount : 1)"
       >
         <MessagesSquare :size="14" />
@@ -159,20 +400,41 @@ function maybeClose(e: FocusEvent) {
       </button>
     </div>
     <div class="compose-box" :class="{ streaming: chat.active }">
+      <div v-if="chat.projectId && chat.attachments.length" class="line">
+        <button type="button" @click="projectFiles = true">
+          {{
+            (chat.settings.projectAttachments ?? chat.options.projectAttachments)
+              ? '将共享到当前项目'
+              : '仅附加到本对话'
+          }}
+        </button>
+      </div>
       <div v-if="chat.editing" class="line">
         <span>编辑为新分支</span>
         <button class="icon" aria-label="取消编辑" @click="chat.cancelEdit"><X :size="14" /></button>
       </div>
-      <div v-if="chat.attachments.length || chat.pendingFiles" class="attached">
+      <QuoteList v-if="chat.quotes.length" :chat="chat" />
+      <div v-if="chat.attachments.length || chat.pendingFiles" class="attached" data-picture-set>
         <div v-for="(file, i) in chat.attachments" :key="file.id" class="asset">
-          <img v-if="file.type === 'image' && attachmentURL(file)" :src="attachmentURL(file)" alt="" />
+          <img
+            v-if="file.type === 'image' && attachmentURL(file)"
+            :src="attachmentURL(file)"
+            :alt="file.name"
+            :data-draft="file.id"
+            data-picture
+            tabindex="0"
+            role="button"
+            @click="inspectDraft($event)"
+            @keydown.enter="inspectDraft($event)"
+            @keydown.space="inspectDraft($event)"
+          />
           <AudioLines v-else-if="file.contentType.startsWith('audio/')" :size="20" />
           <FileText v-else :size="20" />
           <div>
             <b class="truncate" :title="file.name">{{ file.name }}</b>
             <small>{{ attachmentDescription(file) }}</small>
           </div>
-          <button v-if="dictating === file.id" class="convert" @click="stopDictation">
+          <button v-if="dictating === file.id" class="convert" @click="cancel">
             <LoaderCircle class="spinning" :size="13" />
             停止转写
           </button>
@@ -212,16 +474,38 @@ function maybeClose(e: FocusEvent) {
       <div v-if="recording" class="recording row">
         <AudioLines :size="18" />
         录音中 {{ Math.floor(seconds / 60) }}:{{ String(seconds % 60).padStart(2, '0') }}
+        <span v-if="partial" class="truncate">{{ partial }}</span>
         <button @click="cancel">取消</button>
         <button class="secondary" @click="toggle">完成录音</button>
       </div>
+      <div v-if="prefs.draftPreview && !recording && chat.outgoing.trim() && previewText" class="draft-preview">
+        <div class="between">
+          <small>草稿预览{{ chat.outgoing.length > 30000 ? ' · 前 30000 个字符' : '' }}</small>
+          <button class="icon" title="关闭草稿预览" @click="prefs.draftPreview = false"><X :size="14" /></button>
+        </div>
+        <Markdown :text="previewText" />
+      </div>
+      <SkillPicker
+        v-if="nativeOwner() && !recording && !chat.research && !chat.temporary && !chat.cast && !chat.projectGrant"
+        ref="picker"
+        :project="chat.projectId"
+        :text="chat.draft"
+        :caret="caret"
+        @select="insertSkill"
+      />
       <textarea
         v-show="!recording"
+        @input="moveCaret"
+        @select="moveCaret"
+        @click="moveCaret"
+        @keyup="moveCaret"
         ref="field"
         v-model="chat.draft"
-        :placeholder="placeholder"
+        :placeholder="translateUI(placeholder)"
         :class="{ 'first-message': !chat.hasChat }"
         rows="1"
+        :lang="spelling || locale"
+        :spellcheck="checkSpelling"
         aria-label="消息内容"
         :disabled="chat.preparing"
         @paste="paste"
@@ -229,6 +513,8 @@ function maybeClose(e: FocusEvent) {
       />
       <div
         v-if="
+          chat.computerGrant ||
+          chat.computerActive ||
           chat.projectGrant ||
           chat.settings.ragEnabled ||
           (chat.settings.mcpEnabledForChat && chat.settings.toolsEnabled) ||
@@ -237,6 +523,25 @@ function maybeClose(e: FocusEvent) {
         "
         class="modes"
       >
+        <button
+          v-if="chat.computerGrant"
+          :disabled="chat.preparing"
+          @click="chat.revokeWindow"
+          title="撤销窗口授权"
+        >
+          <Monitor :size="14" />
+          本轮窗口 · {{ chat.computerGrant.name }} · {{ chat.computerGrant.input ? '逐次确认' : '仅查看' }}
+          <X :size="13" />
+        </button>
+        <button
+          v-if="chat.computerActive"
+          @click="chat.emergencyStop"
+          class="danger"
+          title="撤销授权并停止所有电脑操作"
+        >
+          <OctagonX :size="15" />
+          紧急停止电脑操作
+        </button>
         <button
           v-if="chat.projectGrant"
           :disabled="chat.busy"
@@ -271,55 +576,7 @@ function maybeClose(e: FocusEvent) {
       </div>
       <div class="toolbar">
         <input ref="files" type="file" multiple hidden @change="addFiles" />
-        <div ref="holder" class="popup-holder" @focusout="maybeClose" @keydown.esc.stop="open = false">
-          <button
-            class="icon add"
-            title="添加附件和工具"
-            aria-label="添加附件和工具"
-            :disabled="!chat.online"
-            :aria-expanded="open"
-            @click="open = !open"
-          >
-            <Plus :size="19" />
-          </button>
-          <div v-if="open" class="menu" @mousedown.prevent @click="open = false">
-            <button @click="chooseFiles">
-              <Paperclip :size="16" />
-              添加图片和文件
-            </button>
-            <button v-if="nativeOwner() && chat.projectId" :disabled="!chat.idle" @click="projectContext = true">
-              <BookOpen :size="16" />
-              本轮项目资料
-            </button>
-            <button @click="chat.show('settings', 'tools')">
-              <Library :size="16" />
-              关联知识库
-            </button>
-            <button @click="chat.show('prompts')">
-              <BookOpen :size="16" />
-              提示词库
-            </button>
-            <button @click="chat.show('assistants')">
-              <Bot :size="16" />
-              选择助手
-            </button>
-            <button
-              :class="{ enabled: chat.settings.toolsEnabled && chat.settings.codeToolsEnabled }"
-              @click="chat.toggleTool('codeToolsEnabled')"
-            >
-              <Terminal :size="16" />
-              代码工具
-            </button>
-            <button :class="{ enabled: chat.research }" @click="toggleResearch">
-              <FlaskConical :size="16" />
-              深入研究
-            </button>
-            <button @click="navigate('media', { type: 'audio' })">
-              <Volume2 :size="16" />
-              音频转写与合成
-            </button>
-          </div>
-        </div>
+        <ComposerMenu ref="menu" :chat="chat" :recording="recording" @choose="menuAction" @skill="insertCommand" />
         <button
           title="切换深度思考，实际支持取决于模型"
           :class="{ enabled: chat.settings.reasoningEnabled }"
@@ -330,6 +587,7 @@ function maybeClose(e: FocusEvent) {
           思考
         </button>
         <button
+          v-if="!chat.temporary"
           title="网页搜索与读取"
           :class="{ enabled: chat.settings.toolsEnabled && chat.settings.webFetchToolsEnabled }"
           :aria-pressed="chat.settings.toolsEnabled && chat.settings.webFetchToolsEnabled"
@@ -346,26 +604,48 @@ function maybeClose(e: FocusEvent) {
           <Code2 :size="16" />
           代码
         </button>
+        <button
+          class="enabled"
+          v-if="chat.settings.toolsEnabled && chat.settings.urlFetchToolsEnabled"
+          @click="chat.toggleTool('urlFetchToolsEnabled')"
+          title="关闭网页读取"
+        >
+          读取网页
+        </button>
+        <PromptEnhance ref="enhance" v-if="!recording && !chat.projectGrant" :chat="chat" />
         <div class="space"></div>
         <button
-          v-if="chat.hasChat && chat.primary.model && !chat.primary.model.provider"
+          v-if="chat.primary.model && prefs.contextDisplay"
           class="count"
-          title="用当前模型计算输入 token 数"
+          title="上下文用量与压缩"
           :disabled="chat.busy"
           @click="chat.countTokens"
         >
           <ScanText :size="16" />
-          {{ chat.tokenCount != null ? chat.tokenCount.toLocaleString() : '' }}
+          <span v-if="contextStats.used" class="usage-meter">
+            {{ contextStats.used.toLocaleString() }}
+            <span v-if="contextStats.total">/ {{ contextStats.total.toLocaleString() }}</span>
+            <i v-if="contextStats.total" :style="{ width: 100 * contextStats.fraction + '%' }"></i>
+          </span>
         </button>
         <button
           class="icon"
-          title="录制语音附件"
-          aria-label="录制语音附件"
+          :title="voiceOptions.dictate ? '语音听写' : '录制语音附件'"
+          :aria-label="voiceOptions.dictate ? '语音听写' : '录制语音附件'"
           :class="{ enabled: recording }"
           :disabled="!chat.online || requesting || chat.research"
           @click="toggle"
         >
           <Mic :size="17" />
+        </button>
+        <button
+          v-if="queueable"
+          class="icon primary send"
+          :title="prefs.queuePrompts ? '加入待发队列' : '打断并优先发送'"
+          @click="chat.enqueue(!prefs.queuePrompts)"
+        >
+          <ListPlus v-if="prefs.queuePrompts" :size="17" />
+          <CornerDownRight v-else :size="17" />
         </button>
         <button
           v-if="chat.active"
@@ -380,7 +660,11 @@ function maybeClose(e: FocusEvent) {
           v-else
           class="icon primary send"
           aria-label="发送"
-          title="发送 (Enter)"
+          :title="
+            shortcutKeys('sendMessage').length
+              ? '发送 (' + displayKey(shortcutKeys('sendMessage')[0]) + ')'
+              : '发送'
+          "
           :disabled="!sendable"
           @click="chat.send()"
         >
@@ -398,11 +682,11 @@ function maybeClose(e: FocusEvent) {
         <Bot :size="15" />
         助手与角色
       </button>
-      <button v-if="!chat.compare" :class="{ enabled: chat.research }" @click="toggleResearch">
+      <button v-if="!chat.compare && !chat.temporary" :class="{ enabled: chat.research }" @click="toggleResearch">
         <FlaskConical :size="15" />
         深入研究
       </button>
-      <button v-else @click="chat.toggleCompare()">
+      <button v-else-if="chat.compare" @click="chat.toggleCompare()">
         <ArrowRightLeft :size="15" />
         退出对比
       </button>
@@ -421,6 +705,40 @@ function maybeClose(e: FocusEvent) {
 </template>
 
 <style scoped>
+.usage-meter {
+  font-size: 11px;
+  line-height: 1.6;
+  position: relative;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.usage-meter i {
+  position: absolute;
+  height: 2px;
+  left: 0;
+  bottom: 0;
+  background: var(--accent);
+  border-radius: 4px;
+}
+@container (max-width:770px) {
+  .usage-meter span {
+    display: none;
+  }
+}
+.draft-preview {
+  max-height: min(25vh, 240px);
+  overflow: auto;
+  padding: 8px 14px 12px;
+  margin: 0 0 6px;
+  border-bottom: 1px solid var(--border);
+}
+.draft-preview small {
+  color: var(--muted);
+}
+.draft-preview :deep(.markdown) {
+  font-size: 13px;
+}
+
 .autoplay {
   display: flex;
   align-items: center;
@@ -536,31 +854,6 @@ textarea::placeholder {
 }
 .toolbar .send:disabled {
   opacity: 0.46;
-}
-.popup-holder {
-  position: relative;
-}
-.menu {
-  position: absolute;
-  bottom: calc(100% + 9px);
-  z-index: 6;
-  left: 0;
-  min-width: 184px;
-  border: 1px solid var(--border);
-  padding: 5px;
-  border-radius: 12px;
-  background: var(--surface);
-  box-shadow: var(--shadow);
-  max-height: min(305px, 48dvh);
-  overflow-y: auto;
-}
-.toolbar .menu button:not(.icon) {
-  display: flex;
-  width: 100%;
-  justify-content: flex-start;
-  color: var(--text);
-  gap: 9px;
-  padding: 9px 10px;
 }
 .toolbar button.enabled,
 .shortcuts button.enabled,

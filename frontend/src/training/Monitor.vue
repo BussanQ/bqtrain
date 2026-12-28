@@ -1,5 +1,7 @@
 <script setup lang="ts">
-import { computed, defineAsyncComponent, nextTick, ref, watch } from 'vue'
+import { label as translateUI } from '../words'
+import { diagnostic } from '../words'
+import { computed, defineAsyncComponent, nextTick, ref, watch, onBeforeUnmount, shallowRef } from 'vue'
 import {
   Activity,
   ArrowLeft,
@@ -13,17 +15,71 @@ import {
   Terminal,
   X,
 } from 'lucide-vue-next'
-import { navigate, saveText } from '../api'
-import { duration, fmt, metrics, pct, phases, size } from './metrics'
+import { api, navigate, saveText } from '../api'
+import { duration, fmt, metrics, pct, phases, size, type MetricMap, type Series } from './metrics'
+import { combineMetrics } from './curve'
 import type { useTraining } from './session'
 import type { UnwrapNestedRefs } from 'vue'
 import DevicePanel from './DevicePanel.vue'
 import { modes } from './resources'
 import Samples from './Samples.vue'
+import ActiveSummary from './ActiveSummary.vue'
+import OffloadPanel from './OffloadPanel.vue'
 
 const props = defineProps<{ s: UnwrapNestedRefs<ReturnType<typeof useTraining>> }>()
 const Trend = defineAsyncComponent(() => import('./Trend.vue'))
-const chart = computed(() => metrics(props.s.snapshot?.metric_history, props.s.point))
+const chartPrefix = shallowRef<{ job: string; through: number; data: MetricMap }>()
+const loadingHistory = ref(false),
+  olderError = ref(false)
+let request: AbortController | undefined
+onBeforeUnmount(() => request?.abort())
+async function older() {
+  const s = props.s
+  const tail = s.snapshot?.metric_history
+  const job = s.job
+  if (!tail?.truncated || !job || loadingHistory.value) return
+  if (chartPrefix.value?.job === job && chartPrefix.value.through >= (tail.first_step || 0)) return
+  const controller = new AbortController()
+  request = controller
+  loadingHistory.value = true
+  olderError.value = false
+  try {
+    const endpoint =
+      '/api/train/' + (s.monitorMedia ? 'diffusion/' : '') + 'runs/' + encodeURIComponent(job) + '?metrics_only=1'
+    const full = await api<Series>(endpoint, undefined, 'GET', {}, controller.signal)
+    if (controller.signal.aborted || job !== props.s.job) return
+    chartPrefix.value = { job, through: full.last_step || 0, data: metrics(full) }
+  } catch {
+    if (!controller.signal.aborted) olderError.value = true
+  } finally {
+    if (request === controller) loadingHistory.value = false
+  }
+}
+watch(
+  () => props.s.job,
+  () => {
+    request?.abort()
+    request = undefined
+    chartPrefix.value = undefined
+    loadingHistory.value = olderError.value = false
+  }
+)
+watch(
+  [
+    () => props.s.job,
+    () => props.s.snapshot?.metric_history?.first_step,
+    () => props.s.snapshot?.metric_history?.truncated,
+  ],
+  () => {
+    if (!olderError.value) void older()
+  },
+  { immediate: true }
+)
+const chart = computed(() => {
+  const tail = metrics(props.s.snapshot?.metric_history, props.s.point)
+  const head = chartPrefix.value
+  return head && head.job === props.s.job ? combineMetrics(head.data, tail) : tail
+})
 const error = computed(() =>
   props.s.llm?.error && !props.s.monitorMedia
     ? props.s.llm.error
@@ -34,6 +90,22 @@ const error = computed(() =>
 const step = computed(() => props.s.point?.step || 0)
 const total = computed(() => props.s.point?.total_steps || 0)
 const percent = computed(() => pct(step.value, total.value))
+const preparing = computed(
+  () =>
+    props.s.active &&
+    ['preparing', 'starting', 'queued', 'loading_model', 'loading_dataset', 'configuring', 'pending'].includes(
+      props.s.phase || ''
+    )
+)
+const transfer = computed(() => (preparing.value ? props.s.point?.transfer : undefined))
+const halfway = computed(
+  () =>
+    !props.s.point?.drafter &&
+    props.s.active &&
+    percent.value >= 50 &&
+    percent.value < 100 &&
+    (props.s.point?.initial_step || 0) * 2 < total.value
+)
 const peaks = computed(() => props.s.point?.memory_peaks || props.s.snapshot?.memory_peaks)
 const output = computed(() => props.s.point?.output_dir)
 const elapsed = computed(() =>
@@ -81,15 +153,54 @@ function exportRun() {
             <LoaderCircle v-if="s.active" class="ft-spin" :size="19" />
             <CircleAlert v-else-if="error" :size="19" />
             <Check v-else :size="19" />
-            {{ phases[s.phase || ''] || s.phase || '准备中' }}
+            {{ translateUI(phases[s.phase || ''] || s.phase || '准备中') }}
           </h2>
           <span class="ft-note">
             {{ s.monitorMedia ? '图像与视频' : '模型微调' }} ·
             {{ s.point?.backend?.toUpperCase() || s.device.toUpperCase() }} · {{ s.job }}
           </span>
         </div>
-        <p v-if="error" class="ft-error">{{ error }}</p>
-        <p v-else class="ft-note">{{ s.snapshot?.message }}</p>
+        <p v-if="error" class="ft-error">{{ diagnostic(error) }}</p>
+        <p v-else class="ft-note">{{ diagnostic(s.snapshot?.message || '') }}</p>
+        <div v-if="preparing" class="ft-info">
+          <div class="ft-split">
+            <span>
+              模型权重 ·
+              {{
+                s.phase === 'loading_dataset'
+                  ? '已加载'
+                  : s.phase === 'loading_model'
+                    ? transfer
+                      ? '下载中'
+                      : '加载中'
+                    : '等待中'
+              }}
+            </span>
+            <span>
+              训练数据 ·
+              {{
+                s.point?.streaming
+                  ? '流式读取'
+                  : s.phase === 'loading_dataset'
+                    ? transfer
+                      ? '下载中'
+                      : '准备中'
+                    : '等待中'
+              }}
+            </span>
+          </div>
+          <template v-if="transfer">
+            <progress :max="transfer.bytes_total" :value="transfer.bytes_done" />
+            <div>
+              当前文件 {{ size(transfer.bytes_done) }} / {{ size(transfer.bytes_total) }} ·
+              {{ size(transfer.bytes_per_second) }}/s · 预计剩余 {{ duration(transfer.eta_seconds) }}
+            </div>
+          </template>
+          <button class="ft-link" @click="navigate('runs', s.job ? { run: s.job } : {})">
+            隐藏并查看记录，训练继续运行
+          </button>
+        </div>
+        <p v-if="halfway" class="ft-note" role="status">已完成一半以上的训练步数。</p>
         <div v-if="s.monitorMedia && s.media?.download_progress" class="ft-info">
           {{ s.media.download_progress.label }} · {{ size(s.media.download_progress.bytes_done) }} /
           {{ size(s.media.download_progress.bytes_total) }}
@@ -99,7 +210,7 @@ function exportRun() {
           {{ s.media.model_load_progress.total }}
         </div>
         <div v-if="!s.monitorMedia && s.llm?.warnings?.length" class="ft-warn">
-          <p v-for="w in s.llm.warnings" :key="w">{{ w }}</p>
+          <p v-for="w in s.llm.warnings" :key="w">{{ diagnostic(w) }}</p>
         </div>
         <div class="ft-info ft-column" v-if="s.point?.drafter">
           <div class="ft-split">
@@ -107,7 +218,7 @@ function exportRun() {
             <span>损失 {{ fmt(s.point.drafter.loss) }}</span>
           </div>
           <div class="ft-row">
-            <span>{{ phases[s.point.drafter.status] || s.point.drafter.status }}</span>
+            <span>{{ translateUI(phases[s.point.drafter.status] || s.point.drafter.status) }}</span>
             <span v-if="s.point.drafter.total_steps">
               {{ fmt(s.point.drafter.step) }} / {{ fmt(s.point.drafter.total_steps) }} 步
             </span>
@@ -137,11 +248,12 @@ function exportRun() {
         </div>
         <div class="values">
           <div v-for="[label, value] in values" :key="label">
-            <small>{{ label }}</small>
+            <small>{{ translateUI(label) }}</small>
             <strong>{{ value }}</strong>
           </div>
         </div>
         <div class="ft-wrap ft-note">
+          <span v-if="s.point?.steps_per_second">{{ fmt(s.point.steps_per_second, 3) }} 步/秒</span>
           <span v-if="s.point?.epoch != null">轮次 {{ fmt(s.point.epoch, 3) }}</span>
           <span v-if="s.point?.num_tokens">Token {{ fmt(s.point.num_tokens) }}</span>
           <span v-if="s.point?.grad_norm != null">梯度范数 {{ fmt(s.point.grad_norm, 4) }}</span>
@@ -151,7 +263,21 @@ function exportRun() {
           </span>
         </div>
       </section>
-      <Trend :data="chart" :name="s.job || 'metrics'" />
+      <OffloadPanel
+        v-if="!s.monitorMedia && s.active && s.offload?.active && s.offload.job_id === s.job"
+        :report="s.offload"
+      />
+      <div class="ft-warn" v-if="olderError">
+        未能读取完整记录，当前只显示最近的指标。
+        <button class="ft-link" @click="older()">重试</button>
+      </div>
+      <Trend
+        :data="chart"
+        :name="s.job || 'metrics'"
+        :evaluation="s.monitorMedia ? undefined : Number(s.point?.eval_steps || 0)"
+        :loading-history="loadingHistory"
+        :incomplete="olderError"
+      />
       <Samples v-if="s.monitorMedia && s.media?.samples.length" :samples="s.media.samples" :id="s.media.job_id" />
       <section class="panel ft-column">
         <div class="ft-split">
@@ -178,7 +304,7 @@ function exportRun() {
           任务操作
         </h3>
         <template v-if="s.active">
-          <template v-if="s.llm?.start_request_state === 'pending' || s.pendingID">
+          <template v-if="s.snapshot?.start_request_state === 'pending' || s.pendingID">
             <button class="secondary ft-fill" :disabled="!!s.stopping" @click="s.stop(false)">
               <X :size="15" />
               取消启动
@@ -222,6 +348,7 @@ function exportRun() {
           {{ output }}
         </p>
       </section>
+      <ActiveSummary v-if="s.job" :job="s.job" :media="s.monitorMedia" :active="s.active" />
       <DevicePanel
         :hardware="s.hardware"
         :device="s.device"
@@ -243,14 +370,17 @@ function exportRun() {
         <h3>设备分配</h3>
         <dl class="ft-values">
           <dt>策略</dt>
-          <dd>{{ modes[s.llm.parallel.mode] || s.llm.parallel.mode }} {{ s.llm.parallel.distributed_backend }}</dd>
+          <dd>
+            {{ translateUI(modes[s.llm.parallel.mode] || s.llm.parallel.mode) }}
+            {{ s.llm.parallel.distributed_backend }}
+          </dd>
           <dt>计算进程</dt>
           <dd>{{ s.llm.parallel.world_size }}</dd>
           <template v-if="s.llm.parallel.gpu_ids?.length">
             <dt>显卡</dt>
             <dd>GPU {{ s.llm.parallel.gpu_ids.join('、') }}</dd>
           </template>
-          <template v-if="s.active && s.offload?.active">
+          <template v-if="s.active && !s.monitorMedia && s.offload?.active && s.offload.job_id === s.job">
             <dt>卸载层数</dt>
             <dd>{{ s.offload.layers }}</dd>
             <dt>优化器卸载</dt>
@@ -262,6 +392,11 @@ function exportRun() {
   </div>
 </template>
 <style scoped>
+progress {
+  width: 100%;
+  height: 8px;
+  accent-color: var(--accent);
+}
 .ft button.ft-link.reset {
   color: var(--muted);
   font-size: 12px;

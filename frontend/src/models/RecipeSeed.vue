@@ -1,8 +1,13 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, onMounted, ref } from 'vue'
 import { Check, FileText, LoaderCircle, RefreshCw, Trash2, Upload, X } from 'lucide-vue-next'
 import { api, confirmAction, nativeOwner, notify, pick, upload } from '../api'
 import CatalogDialog from './CatalogDialog.vue'
+import DocumentOptions from '../workspace/DocumentOptions.vue'
+const ocr = ref(false),
+  ocrLanguage = ref(''),
+  visionModel = ref('')
 import RecipeJson from './RecipeJson.vue'
 import SamplesTable from './SamplesTable.vue'
 import { errorText, repoId, size, type Format, type LocalDataset, type Sample } from './catalog'
@@ -54,6 +59,24 @@ const subset = ref<string>(ui.seed_subset || '')
 const split = ref<string>(ui.seed_split || 'train')
 const rows = ref<Sample[]>([])
 const fields = ref<string[]>([...(ui.seed_columns || [])])
+const githubFields = [
+  'item_type',
+  'repo',
+  'number',
+  'title',
+  'body',
+  'state',
+  'author',
+  'created_at',
+  'closed_at',
+  'url',
+  'labels',
+  'comments',
+]
+const seedDrop = props.payload.recipe.processors.find(
+  (p) => p.name === 'drop_seed_columns' && p.processor_type === 'drop_columns'
+)
+const omitted = ref<string[]>(Array.isArray(seedDrop?.column_names) ? [...seedDrop.column_names] : [])
 const total = ref<number>()
 const error = ref('')
 const notice = ref('')
@@ -95,7 +118,11 @@ function change(value: string) {
   config.value.source = { seed_type: value, ...defaults[value] }
   reset()
   if (value === 'unstructured') fields.value = ['chunk_text', 'source_file']
-  if (value === 'github_repo') checkToken()
+  omitted.value = []
+  if (value === 'github_repo') {
+    fields.value = githubFields
+    void checkToken()
+  }
 }
 async function chooseSeed() {
   try {
@@ -196,6 +223,12 @@ async function addFiles(input: HTMLInputElement) {
         )
           break
         data.set('block_id', blockId)
+        data.set('ocr', String(ocr.value))
+        data.set('ocr_language', ocrLanguage.value)
+        if (visionModel.value) {
+          data.set('caption', 'true')
+          data.set('vision_model', visionModel.value)
+        }
         const res = await upload<Doc>(prefix + '/seed/upload-unstructured-file', data)
         if (res.status !== 'ok') throw Error(res.error || '文档解析失败')
         newlyUploaded.add(res.file_id)
@@ -253,7 +286,11 @@ async function remove() {
 function apply() {
   if (!form.value?.reportValidity() || !hasSource.value) return
   if (kind.value === 'local') source.value.path = seedPath(source.value.path.trim())
-  const update: Config = { seed_source_type: kind.value, seed_columns: fields.value }
+  const update: Config = {
+    seed_source_type: kind.value,
+    seed_columns: fields.value,
+    seed_drop_columns: omitted.value.filter((c) => !fields.value.length || fields.value.includes(c)),
+  }
   if (kind.value === 'hf')
     Object.assign(update, { seed_dataset_name: dataset.value, seed_split: split.value, seed_subset: subset.value })
   if (docType.value && docs.value.length)
@@ -263,7 +300,10 @@ function apply() {
 }
 onMounted(() => {
   getLocal()
-  if (kind.value === 'github_repo') checkToken()
+  if (kind.value === 'github_repo') {
+    fields.value = githubFields
+    void checkToken()
+  }
 })
 </script>
 <template>
@@ -278,7 +318,7 @@ onMounted(() => {
           :key="k"
           @click="kind !== k && change(k)"
         >
-          {{ label }}
+          {{ translateUI(label) }}
         </button>
       </div>
       <div v-if="kind === 'local'" class="stack">
@@ -335,6 +375,7 @@ onMounted(() => {
         </p>
       </template>
       <template v-else-if="docType">
+        <DocumentOptions v-model:ocr="ocr" v-model:language="ocrLanguage" v-model:model="visionModel" />
         <div class="fields">
           <label class="field">
             分块长度
@@ -390,7 +431,7 @@ onMounted(() => {
             class="check"
           >
             <input v-model="source.item_types" type="checkbox" :value="k" />
-            {{ label }}
+            {{ translateUI(label) }}
           </label>
           <label class="check">
             <input v-model="source.include_comments" type="checkbox" />
@@ -407,7 +448,7 @@ onMounted(() => {
             <input required type="number" min="0" max="200" v-model.number="source.max_comments_per_item" />
           </label>
         </div>
-        <p class="hint">启动任务时才会访问 GitHub。{{ notice }}</p>
+        <p class="hint">启动任务时才会访问 GitHub。{{ translateUI(notice) }}</p>
       </template>
       <RecipeJson v-else label="数据来源" v-model="config.source" />
       <p v-if="kind === 'local' && nativeOwner()" class="hint">
@@ -450,11 +491,25 @@ onMounted(() => {
         </button>
         <span v-if="total != null" class="hint">共 {{ total.toLocaleString() }} 行</span>
       </div>
-      <div v-if="error" class="error-box">{{ error }}</div>
+      <div v-if="error" class="error-box">{{ translateUI(error) }}</div>
       <SamplesTable v-if="rows.length" :rows="rows" :columns="fields" />
       <div v-else-if="fields.length" class="wrap-row">
         <span v-for="c in fields" :key="c" class="pill">{{ c }}</span>
       </div>
+      <details v-if="fields.length">
+        <summary>从最终数据移除种子列 · 已选 {{ omitted.length }}</summary>
+        <p class="hint">这些列仍可用于模板、校验和结构转换。此处修改会同步到后处理。</p>
+        <div class="wrap-row">
+          <label v-for="key in fields" :key="key" class="check">
+            <input v-model="omitted" type="checkbox" :value="key" />
+            {{ key }}
+          </label>
+        </div>
+        <div class="wrap-row">
+          <button type="button" @click="omitted = [...fields]">全部移除</button>
+          <button type="button" @click="omitted = []">全部保留</button>
+        </div>
+      </details>
       <div class="fields selection">
         <label class="field">
           采样方式

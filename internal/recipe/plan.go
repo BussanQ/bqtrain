@@ -25,6 +25,7 @@ type Column struct {
 	Name, Kind                     string
 	Config, Provider, Model, Tools Map
 	Schema                         *jsonschema.Schema
+	check                          *formatCheck
 	refs                           map[string]bool
 	expression, prompt, system     template
 	sample                         sampler
@@ -42,8 +43,10 @@ type processor struct {
 }
 
 type Output struct {
-	Row       Map
-	Artifacts map[string]Map
+	Checks     map[string]bool
+	FilteredBy string
+	Row        Map
+	Artifacts  map[string]Map
 }
 type Call struct {
 	Column         *Column
@@ -277,6 +280,9 @@ type offlineSchema struct{}
 func (offlineSchema) Load(string) (any, error) {
 	return nil, errors.New("请将引用的 JSON Schema 一并放入配方")
 }
+
+// CompileLocalSchema checks a schema without resolving files or network URLs.
+func CompileLocalSchema(v any) (*jsonschema.Schema, error) { return compileSchema(v) }
 func compileSchema(v any) (*jsonschema.Schema, error) {
 	if len(object(v)) == 0 {
 		return nil, errors.New("请提供有效的 JSON Schema")
@@ -319,12 +325,15 @@ func (c *Column) compile() error {
 		if get(m, "expr") == "" {
 			return errors.New("表达式不能为空")
 		}
-		if !slices.Contains([]string{"", "str", "string", "int", "int64", "bool", "float", "float64", "json", "list", "dict"}, get(m, "dtype")) {
+		if !slices.Contains(
+			[]string{"", "str", "string", "int", "int64", "bool", "float", "float64", "json", "list", "dict"},
+			get(m, "dtype"),
+		) {
 			return errors.New("表达式的结果类型无效")
 		}
 		c.expression, err = parseTemplate(get(m, "expr"), c.refs)
 	case "validation":
-		if len(array(m["target_columns"])) == 0 {
+		if len(array(m["target_columns"])) == 0 || len(array(m["target_columns"])) > 128 {
 			return errors.New("请选择待校验列")
 		}
 		for _, v := range array(m["target_columns"]) {
@@ -336,11 +345,8 @@ func (c *Column) compile() error {
 		}
 		params := object(m["validator_params"])
 		switch get(m, "validator_type") {
-		case "code":
-			lang := get(params, "code_lang")
-			if lang != "python" && lang != "sql" && !strings.HasPrefix(lang, "sql:") {
-				return errors.New("本机语法检查支持 Python 和 SQL")
-			}
+		case "code", "json", "markdown", "local_callable":
+			c.check, err = compileCheck(m)
 		case "remote":
 			if get(params, "endpoint_url") == "" {
 				return errors.New("请填写远程校验器地址")
@@ -429,8 +435,8 @@ func (c *Column) evaluate(ctx context.Context, row Map, invoke Invoke) (any, Map
 		v, err := convert(text, get(c.Config, "dtype"))
 		return v, nil, err
 	case "validation":
-		if c.Config["validator_type"] == "code" {
-			return validateCode(c.Config, row), nil, nil
+		if c.check != nil {
+			return c.check.validate(ctx, c.Config, row), nil, ctx.Err()
 		}
 	}
 	if invoke == nil {
@@ -464,6 +470,17 @@ func (p *Plan) Generate(ctx context.Context, seed Map, invoke Invoke) (result Ou
 		value, extra, e := c.evaluate(ctx, row, invoke)
 		if e != nil {
 			return Output{}, fmt.Errorf("%s：%w", col, e)
+		}
+		if c.Kind == "validation" {
+			if result.Checks == nil {
+				result.Checks = map[string]bool{}
+			}
+			valid := object(value)["is_valid"] == true
+			result.Checks[c.Name] = valid
+			if !valid && c.Config["filter_invalid"] == true {
+				result.FilteredBy = c.Name
+				return result, nil
+			}
 		}
 		row[col] = value
 		maps.Copy(row, extra)

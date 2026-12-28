@@ -15,18 +15,15 @@ import (
 
 const providerKey = "provider_api_key"
 
-var providerPresets = []struct{ kind, name, base string }{
-	{"openai", "OpenAI", "https://api.openai.com/v1"},
-	{"deepseek", "DeepSeek", "https://api.deepseek.com/v1"},
-	{"qwen", "通义千问", "https://dashscope.aliyuncs.com/compatible-mode/v1"},
-	{"ollama", "Ollama", "http://localhost:11434/v1"},
-	{"custom", "自定义兼容接口", ""},
-}
-
 func nativeProvider(kind, api string) bool {
+	if app := delegated(kind); app.kind != "" {
+		return api == "" || app.protocol == api
+	}
 	for _, p := range providerPresets {
 		if p.kind == kind {
-			return api == "chat_completions" || api == "responses" || api == ""
+			return api == "systemone" && (kind == "custom" || kind == "liquid") || api == "chat_completions" ||
+				api == "responses" ||
+				api == ""
 		}
 	}
 	return false
@@ -42,8 +39,9 @@ func ownerSchema(db *sql.DB) error {
 		return e
 	}
 	for table, cols := range map[string][]string{
-		"chat_threads": {"sleep_until INTEGER", "modified_at INTEGER", "settings_json TEXT", "forked_from_thread_id TEXT", "model_gguf_variant TEXT", "scheduled_task_id TEXT"},
+		"chat_threads": {"sleep_until INTEGER", "modified_at INTEGER", "settings_json TEXT", "forked_from_thread_id TEXT", "forked_from_message_id TEXT", "fork_boundary_message_id TEXT", "model_gguf_variant TEXT", "scheduled_task_id TEXT"},
 		"llm_providers": {
+			"bq_oauth_client_id TEXT NOT NULL DEFAULT ''", "bq_model_card_json TEXT NOT NULL DEFAULT '{}'",
 			"models_json TEXT NOT NULL DEFAULT '[]'", "manual_models_json TEXT NOT NULL DEFAULT '[]'",
 			"image_models_json TEXT NOT NULL DEFAULT '[]'", "available_image_models_json TEXT NOT NULL DEFAULT '[]'",
 			"video_models_json TEXT NOT NULL DEFAULT '[]'", "available_video_models_json TEXT NOT NULL DEFAULT '[]'",
@@ -67,6 +65,9 @@ func ownerSchema(db *sql.DB) error {
 			}
 		}
 	}
+	if _, e = tx.Exec(forkSchema); e != nil {
+		return e
+	}
 	// Keep existing triggers on upgraded workspaces.
 	if _, e = tx.Exec(`CREATE TRIGGER IF NOT EXISTS chat_message_wakes_thread AFTER INSERT ON chat_messages
  WHEN NEW.role='user' BEGIN
@@ -78,9 +79,17 @@ func ownerSchema(db *sql.DB) error {
 	return tx.Commit()
 }
 
-const providerSelect = `SELECT id,provider_type,display_name,base_url,is_enabled,created_at,updated_at,models_json,manual_models_json,available_models_json,image_models_json,available_image_models_json,video_models_json,available_video_models_json,api_type,max_output_tokens,first_token_timeout_minutes,auto_compact_percent,compaction_mode,reasoning_config_json,extra_headers_json,shared,request_usage,remote_tools_only,EXISTS(SELECT 1 FROM credential_secrets WHERE credential_kind='provider_api_key' AND scope_id=llm_providers.id) has_api_key FROM llm_providers`
+const providerSelect = `SELECT id,provider_type,display_name,bq_oauth_client_id AS oauth_client_id,bq_model_card_json AS model_info_json,EXISTS(SELECT 1 FROM credential_secrets WHERE credential_kind='provider_oauth_grant' AND scope_id=llm_providers.id) as signed_in,base_url,is_enabled,created_at,updated_at,models_json,manual_models_json,available_models_json,image_models_json,available_image_models_json,video_models_json,available_video_models_json,api_type,max_output_tokens,first_token_timeout_minutes,auto_compact_percent,compaction_mode,reasoning_config_json,extra_headers_json,shared,request_usage,remote_tools_only,EXISTS(SELECT 1 FROM credential_secrets WHERE credential_kind='provider_api_key' AND scope_id=llm_providers.id) has_api_key FROM llm_providers`
 
-var providerModelFields = []string{"models", "manual_models", "available_models", "image_models", "available_image_models", "video_models", "available_video_models"}
+var providerModelFields = []string{
+	"models",
+	"manual_models",
+	"available_models",
+	"image_models",
+	"available_image_models",
+	"video_models",
+	"available_video_models",
+}
 
 func providerRows(db reader, suffix string, args ...any) ([]M, error) {
 	ps, e := rows(db, providerSelect+suffix, args...)
@@ -88,6 +97,16 @@ func providerRows(db reader, suffix string, args ...any) ([]M, error) {
 		p["shared"] = num(p, "shared") == 1
 		p["has_api_key"] = num(p, "has_api_key") == 1
 		p["auth_kind"] = "api_key"
+		if app := delegated(str(p, "provider_type")); app.kind != "" {
+			p["auth_kind"], p["local_account"], p["auth_status"] = app.auth, true, "disconnected"
+			if app.kind == "claude_agent" {
+				p["auth_status"] = "unchecked"
+			} else if num(p, "signed_in") == 1 {
+				p["auth_status"] = "connected"
+			}
+			p["native"] = true
+		}
+		delete(p, "signed_in")
 		p["native"] = nativeProvider(str(p, "provider_type"), str(p, "api_type"))
 		p["extra_headers"] = obj(p["extra_headers"])
 		for _, k := range providerModelFields {
@@ -111,15 +130,16 @@ func providerByID(db reader, id string) (M, error) {
 }
 
 func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
+	if path == "pricing" && r.Method == "GET" {
+		return s.providerPrices()
+	}
 	if path == "public-key" && r.Method == "GET" {
 		return s.credentials.public()
 	}
 	if r.Method == "GET" && (path == "registry" || path == "") {
 		var out []M
 		if path == "registry" {
-			for _, p := range providerPresets {
-				out = append(out, M{"provider_type": p.kind, "display_name": p.name, "base_url": p.base, "model_ids_editable": true, "base_url_editable": true, "auth_kind": "api_key", "default_models": []string{}, "native": true})
-			}
+			out = s.providerRegistry(r)
 		} else {
 			var e error
 			out, e = providerRows(s.db, " ORDER BY created_at,id")
@@ -127,13 +147,20 @@ func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
 				return nil, e
 			}
 		}
+		if location(r.Context()).Remote || s.member != nil {
+			out = slices.DeleteFunc(out, func(p M) bool { return p["local_account"] == true })
+		}
 		for _, p := range out {
+			if p["provider_type"] == "claude_agent" && path == "" && s.developer.claudeDisabled.Load() {
+				p["auth_status"] = "disconnected"
+				p["available_but_off"] = true
+			}
 			publicProvider(p)
 		}
 		return out, nil
 	}
 	if strings.Contains(path, "/") {
-		return nil, pass
+		return s.providerAction(r, path, m)
 	}
 	if m["api_key"] != nil {
 		return nil, invalidCredential
@@ -148,7 +175,18 @@ func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
 		return nil, e
 	}
 	defer tx.Rollback()
-	p := M{"api_type": "chat_completions", "provider_type": m["provider_type"], "is_enabled": true, "compaction_mode": "summary"}
+	p := M{
+		"api_type":        "chat_completions",
+		"provider_type":   m["provider_type"],
+		"is_enabled":      true,
+		"compaction_mode": "summary",
+	}
+	if app := delegated(str(p, "provider_type")); app.kind != "" {
+		p["base_url"], p["api_type"] = app.base, app.protocol
+	}
+	if p["provider_type"] == "liquid" {
+		p["api_type"] = "systemone"
+	}
 	for _, k := range providerModelFields {
 		p[k] = []any{}
 	}
@@ -157,15 +195,22 @@ func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
 		if e != nil {
 			return nil, e
 		}
-		if p["native"] != true && !(p["provider_type"] == "custom" && (m["api_type"] == "chat_completions" || m["api_type"] == "responses")) {
+		if p["native"] != true &&
+			!(p["provider_type"] == "custom" && (m["api_type"] == "chat_completions" || m["api_type"] == "responses")) {
 			return nil, pass
+		}
+		if p["local_account"] == true && (location(r.Context()).Remote || s.member != nil) {
+			return nil, noAccess
 		}
 		if !probe {
 			switch r.Method {
 			case "GET":
 				return publicProvider(p), nil
 			case "DELETE":
-				if _, e = tx.Exec("DELETE FROM credential_secrets WHERE credential_kind=? AND scope_id=?", providerKey, id); e != nil {
+				if p["local_account"] == true && p["auth_status"] == "connected" && p["provider_type"] != "claude_agent" {
+					return nil, errors.New("请先退出此账户并撤销授权")
+				}
+				if _, e = tx.Exec("DELETE FROM credential_secrets WHERE credential_kind IN (?,?,?) AND scope_id=?", providerKey, providerGrantKind, providerIdentityKind, id); e != nil {
 					return nil, e
 				}
 				if _, e = tx.Exec("DELETE FROM llm_providers WHERE id=?", id); e != nil {
@@ -192,13 +237,45 @@ func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
 		return nil, errors.New("提供商已停用")
 	}
 	oldURL := str(p, "base_url")
+	app := delegated(str(p, "provider_type"))
+	if app.kind != "" {
+		if s.member != nil || location(r.Context()).Remote {
+			return nil, noAccess
+		}
+		if app.kind == "claude_agent" && s.developer.claudeDisabled.Load() &&
+			(id == "" || probe || m["is_enabled"] == true) {
+			return nil, noAccess
+		}
+		if client, ok := m["oauth_client_id"].(string); ok && app.kind == "github_copilot" {
+			if p["auth_status"] == "connected" && client != str(p, "oauth_client_id") {
+				return nil, errors.New("请在更换 OAuth 应用前退出账户")
+			}
+			p["oauth_client_id"] = strings.TrimSpace(client)
+		}
+	}
+	if app.kind != "" && app.kind != "claude_agent" {
+		if supplied, ok := m["available_models"]; ok && encode(supplied) != encode(p["available_models"]) {
+			return nil, errors.New("请先从账户同步模型列表")
+		}
+		for _, model := range list(m["models"]) {
+			if _, ok := model.(string); !ok || !slices.Contains(list(p["available_models"]), model) {
+				return nil, noAccess
+			}
+		}
+	}
 	for _, k := range append([]string{"display_name", "base_url", "api_type", "is_enabled", "extra_headers", "reasoning_config", "max_output_tokens", "first_token_timeout_minutes", "auto_compact_percent", "compaction_mode", "request_usage", "remote_tools_only", "shared"}, providerModelFields...) {
 		if v, ok := m[k]; ok {
 			p[k] = v
 		}
 	}
+	if app.kind != "" {
+		if e = validateDelegatedProvider(p, app, m); e != nil {
+			return nil, e
+		}
+	}
 	if !nativeProvider(str(p, "provider_type"), str(p, "api_type")) {
-		if nativeProvider(str(p, "provider_type"), "") && !(p["provider_type"] == "custom" && p["api_type"] == "systemone") {
+		if nativeProvider(str(p, "provider_type"), "") &&
+			!(p["provider_type"] == "custom" && p["api_type"] == "systemone") {
 			return nil, errors.New("请求协议无效")
 		}
 		return nil, pass
@@ -210,8 +287,13 @@ func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
 			}
 		}
 	}
-	if id != "" && strings.TrimRight(oldURL, "/") != strings.TrimRight(str(p, "base_url"), "/") && m["extra_headers"] == nil {
+	if id != "" && strings.TrimRight(oldURL, "/") != strings.TrimRight(str(p, "base_url"), "/") &&
+		m["extra_headers"] == nil {
 		p["extra_headers"] = M{}
+	}
+	if s.member != nil && !allowedMemberProvider(p) &&
+		obj(s.member.host.get(clientPolicyKey, nil))["managed_urls"] != true {
+		return nil, noAccess
 	}
 	if e = validateProvider(p); e != nil {
 		return nil, e
@@ -242,7 +324,10 @@ func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
-		con := connection{p, key}
+		con, authErr := s.providerConnection(ctx, p, key)
+		if authErr != nil {
+			return nil, authErr
+		}
 		if path == "models" {
 			if m["include_media_models"] == true {
 				return con.providerCatalog(ctx)
@@ -251,7 +336,15 @@ func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
 		}
 		if model := strings.TrimSpace(str(m, "model_id")); model != "" {
 			var res *http.Response
-			res, e = con.complete(ctx, M{"model": model, "messages": []any{M{"role": "user", "content": "Hi"}}, "max_tokens": 16, "stream": false})
+			res, e = con.complete(
+				ctx,
+				M{
+					"model":      model,
+					"messages":   []any{M{"role": "user", "content": "Hi"}},
+					"max_tokens": 16,
+					"stream":     false,
+				},
+			)
 			if e == nil {
 				res.Body.Close()
 			}
@@ -278,7 +371,8 @@ func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
 		return nil, invalidCredential
 	}
 	timestamp := time.Now().UTC().Format(time.RFC3339Nano)
-	_, e = tx.Exec(`INSERT INTO llm_providers(
+	_, e = tx.Exec(
+		`INSERT INTO llm_providers(
  id, provider_type, display_name, base_url, api_type, is_enabled, models_json, manual_models_json,
  available_models_json, image_models_json, available_image_models_json, video_models_json, available_video_models_json,
  extra_headers_json, reasoning_config_json, max_output_tokens,
@@ -294,14 +388,42 @@ func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
  max_output_tokens=excluded.max_output_tokens,first_token_timeout_minutes=excluded.first_token_timeout_minutes,
  auto_compact_percent=excluded.auto_compact_percent,compaction_mode=excluded.compaction_mode,
  request_usage=excluded.request_usage,remote_tools_only=excluded.remote_tools_only,shared=excluded.shared,updated_at=excluded.updated_at`,
-		id, p["provider_type"], p["display_name"], p["base_url"], p["api_type"], p["is_enabled"] == true,
-		encode(p["models"]), encode(p["manual_models"]), encode(p["available_models"]),
-		encode(p["image_models"]), encode(p["available_image_models"]), encode(p["video_models"]), encode(p["available_video_models"]),
+		id,
+		p["provider_type"],
+		p["display_name"],
+		p["base_url"],
+		p["api_type"],
+		p["is_enabled"] == true,
+		encode(p["models"]),
+		encode(p["manual_models"]),
+		encode(p["available_models"]),
+		encode(
+			p["image_models"],
+		),
+		encode(p["available_image_models"]),
+		encode(p["video_models"]),
+		encode(p["available_video_models"]),
 		encode(p["extra_headers"]),
-		encode(p["reasoning_config"]), p["max_output_tokens"], p["first_token_timeout_minutes"], p["auto_compact_percent"],
-		p["compaction_mode"], p["request_usage"] == true, p["remote_tools_only"] == true, p["shared"] == true, timestamp, timestamp)
+		encode(
+			p["reasoning_config"],
+		),
+		p["max_output_tokens"],
+		p["first_token_timeout_minutes"],
+		p["auto_compact_percent"],
+		p["compaction_mode"],
+		p["request_usage"] == true,
+		p["remote_tools_only"] == true,
+		p["shared"] == true,
+		timestamp,
+		timestamp,
+	)
 	if e != nil {
 		return nil, e
+	}
+	if app.kind == "github_copilot" {
+		if _, e = tx.Exec("UPDATE llm_providers SET bq_oauth_client_id=? WHERE id=?", str(p, "oauth_client_id"), id); e != nil {
+			return nil, e
+		}
 	}
 	p, e = providerByID(tx, id)
 	if e != nil {
@@ -319,11 +441,15 @@ var headerName = regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")
 func validateProvider(p M) error {
 	base := strings.TrimRight(strings.TrimSpace(str(p, "base_url")), "/")
 	u, e := url.Parse(base)
-	if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || strings.ContainsAny(base, "#\\") || u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback() || net.ParseIP(u.Hostname()).IsPrivate())) {
+	if e != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
+		strings.ContainsAny(base, "#\\") ||
+		u.Scheme != "https" &&
+			!(u.Scheme == "http" && (u.Hostname() == "localhost" || net.ParseIP(u.Hostname()).IsLoopback() || net.ParseIP(u.Hostname()).IsPrivate())) {
 		return errors.New("请使用 HTTPS 或本机、内网 HTTP 地址，不含凭据、查询参数或片段")
 	}
 	p["base_url"] = base
-	if p["api_type"] != "chat_completions" && p["api_type"] != "responses" {
+	if p["api_type"] != "chat_completions" && p["api_type"] != "responses" &&
+		!(p["api_type"] == "systemone" && (p["provider_type"] == "custom" || p["provider_type"] == "liquid")) {
 		return errors.New("请求协议无效")
 	}
 	for _, k := range []string{"is_enabled", "shared", "remote_tools_only", "request_usage"} {
@@ -365,7 +491,12 @@ func validateProvider(p M) error {
 	if p["reasoning_config"] != nil {
 		r := obj(p["reasoning_config"])
 		_, ok := r["enabled"].(bool)
-		if !ok || len(r) != 2 || !slices.Contains([]string{"thinking", "reasoning", "reasoning_effort", "chat_template_kwargs.enable_thinking"}, str(r, "style")) || r["enabled"] == true && p["api_type"] != "chat_completions" {
+		if !ok || len(r) != 2 ||
+			!slices.Contains(
+				[]string{"thinking", "reasoning", "reasoning_effort", "chat_template_kwargs.enable_thinking"},
+				str(r, "style"),
+			) ||
+			r["enabled"] == true && p["api_type"] != "chat_completions" {
 			return errors.New("此思考参数仅支持 Chat Completions")
 		}
 	}
@@ -389,7 +520,18 @@ func validateProvider(p M) error {
 func reservedHeader(name string) bool {
 	low := strings.ToLower(strings.ReplaceAll(name, "_", "-"))
 	switch low {
-	case "host", "content-type", "content-length", "connection", "transfer-encoding", "te", "trailer", "upgrade", "keep-alive", "cookie", "set-cookie", "forwarded":
+	case "host",
+		"content-type",
+		"content-length",
+		"connection",
+		"transfer-encoding",
+		"te",
+		"trailer",
+		"upgrade",
+		"keep-alive",
+		"cookie",
+		"set-cookie",
+		"forwarded":
 		return true
 	}
 	for _, word := range []string{"authorization", "api-key", "apikey", "token", "secret", "password", "x-forwarded-"} {

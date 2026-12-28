@@ -2,6 +2,7 @@ package native
 
 import (
 	"errors"
+	"fmt"
 	"maps"
 	"path/filepath"
 	"slices"
@@ -20,14 +21,134 @@ type splashFamily struct {
 }
 
 var splashFamilies = []splashFamily{
-	{"Qwen3.8-27B", "incoai/Qwen3.8-27B-DFlash2", "qwen35", "qwen3_5_text", 5120, 64, 248320, 262144, 24, 4, 256, 3848819135, 248070, "[5,19,33,47,61]"},
-	{"Qwen3.6-35B-A3B", "incoai/Qwen3.6-35B-A3B-DFlash2", "qwen35moe", "qwen3_5_moe_text", 2048, 40, 248320, 262144, 16, 2, 256, 1052514747, 248077, "[1,6,11,16,22,27,32,37]"},
-	{"Qwen3.5-122B-A10B / Ornith", "incoai/Ornith-1.5-122B-DFlash2", "qwen35moe", "qwen3_5_moe_text", 3072, 48, 248320, 262144, 32, 2, 256, 1860576060, 248077, "[1,7,14,20,26,32,39,45]"},
-	{"Qwen3.8-Flash-Next", "incoai/Qwen3.8-Flash-Next-DFlash2", "qwen4exp", "qwen4_exp_text", 2560, 48, 248320, 262144, 24, 2, 256, 1206141244, 248077, "[5,15,25,35,45]"},
-	{"Qwen4-35B-A3B", "incoai/Qwen4-35B-A3B-DFlash2", "qwen4exp", "qwen4_exp_text", 2048, 40, 248320, 1048576, 16, 2, 256, 790328400, 248077, "[19,23,27,31,35]"},
-	{"Flint", "incoai/Flint-DFlash2", "flint", "flint", 2048, 49, 150144, 262144, 32, 4, 128, 805138758, 150019, "[5,15,26,36,46]"},
-	{"Inkling-2-Mini", "incoai/Inkling-2-Mini-DFlash2", "inkling2_loop", "inkling2_loop_text", 2304, 24, 201024, 1048576, 24, 8, 128, 989976927, 200056, "[5,23,41,48]"},
-	{"Muse-Glimmer-1.5-30B", "meta-models/Muse-Glimmer-1.5-30B-assistant", "muse-glimmer", "muse_glimmer_text", 6656, 52, 202048, 1048576, 32, 2, 128, 5544329597, 201818, "[1,13,25,37,49]"},
+	{
+		"Qwen3.8-27B",
+		"incoai/Qwen3.8-27B-DFlash2",
+		"qwen35",
+		"qwen3_5_text",
+		5120,
+		64,
+		248320,
+		262144,
+		24,
+		4,
+		256,
+		3848819135,
+		248070,
+		"[5,19,33,47,61]",
+	},
+	{
+		"Qwen3.6-35B-A3B",
+		"incoai/Qwen3.6-35B-A3B-DFlash2",
+		"qwen35moe",
+		"qwen3_5_moe_text",
+		2048,
+		40,
+		248320,
+		262144,
+		16,
+		2,
+		256,
+		1052514747,
+		248077,
+		"[1,6,11,16,22,27,32,37]",
+	},
+	{
+		"Qwen3.5-122B-A10B / Ornith",
+		"incoai/Ornith-1.5-122B-DFlash2",
+		"qwen35moe",
+		"qwen3_5_moe_text",
+		3072,
+		48,
+		248320,
+		262144,
+		32,
+		2,
+		256,
+		1860576060,
+		248077,
+		"[1,7,14,20,26,32,39,45]",
+	},
+	{
+		"Qwen3.8-Flash-Next",
+		"incoai/Qwen3.8-Flash-Next-DFlash2",
+		"qwen4exp",
+		"qwen4_exp_text",
+		2560,
+		48,
+		248320,
+		262144,
+		24,
+		2,
+		256,
+		1206141244,
+		248077,
+		"[5,15,25,35,45]",
+	},
+	{
+		"Qwen4-35B-A3B",
+		"incoai/Qwen4-35B-A3B-DFlash2",
+		"qwen4exp",
+		"qwen4_exp_text",
+		2048,
+		40,
+		248320,
+		1048576,
+		16,
+		2,
+		256,
+		790328400,
+		248077,
+		"[19,23,27,31,35]",
+	},
+	{
+		"Flint",
+		"incoai/Flint-DFlash2",
+		"flint",
+		"flint",
+		2048,
+		49,
+		150144,
+		262144,
+		32,
+		4,
+		128,
+		805138758,
+		150019,
+		"[5,15,26,36,46]",
+	},
+	{
+		"Inkling-2-Mini",
+		"incoai/Inkling-2-Mini-DFlash2",
+		"inkling2_loop",
+		"inkling2_loop_text",
+		2304,
+		24,
+		201024,
+		1048576,
+		24,
+		8,
+		128,
+		989976927,
+		200056,
+		"[5,23,41,48]",
+	},
+	{
+		"Muse-Glimmer-1.5-30B",
+		"meta-models/Muse-Glimmer-1.5-30B-assistant",
+		"muse-glimmer",
+		"muse_glimmer_text",
+		6656,
+		52,
+		202048,
+		1048576,
+		32,
+		2,
+		128,
+		5544329597,
+		201818,
+		"[1,13,25,37,49]",
+	},
 }
 
 const oldQwen4Draft = "RadixArk/Qwen4-35B-A3B-Dflash2"
@@ -67,7 +188,15 @@ func matchSplash(v weight, info M) (splashFamily, error) {
 			}
 			vocab = g["vocab_size"]
 		}
-		fields = M{"hidden_size": g["embedding_length"], "num_hidden_layers": layers, "vocab_size": vocab, "max_position_embeddings": g["context_length"], "num_attention_heads": g["attention.head_count"], "num_key_value_heads": g["attention.head_count_kv"], "head_dim": g["attention.key_length"]}
+		fields = M{
+			"hidden_size":             g["embedding_length"],
+			"num_hidden_layers":       layers,
+			"vocab_size":              vocab,
+			"max_position_embeddings": g["context_length"],
+			"num_attention_heads":     g["attention.head_count"],
+			"num_key_value_heads":     g["attention.head_count_kv"],
+			"head_dim":                g["attention.key_length"],
+		}
 	} else {
 		cfg := configAt(join(v.path, "config.json"))
 		text := obj(cfg["text_config"])
@@ -101,7 +230,11 @@ func matchSplash(v weight, info M) (splashFamily, error) {
 		}
 		if arch == wanted && splashNumber(fields, "hidden_size", f.width) &&
 			splashNumber(fields, "num_hidden_layers", f.layers) && splashNumber(fields, "vocab_size", f.vocab) &&
-			splashNumber(fields, "max_position_embeddings", f.window) && splashNumber(fields, "num_attention_heads", f.heads) &&
+			splashNumber(
+				fields,
+				"max_position_embeddings",
+				f.window,
+			) && splashNumber(fields, "num_attention_heads", f.heads) &&
 			splashNumber(fields, "num_key_value_heads", f.kv) && splashNumber(fields, "head_dim", f.dim) {
 			return f, nil
 		}
@@ -123,12 +256,16 @@ func (f splashFamily) validateConfig(cfg M, official bool) error {
 	if cfg["model_file"] != nil || !slices.Equal(list(cfg["architectures"]), []any{"DFlash2DraftModel"}) ||
 		!splashNumber(cfg, "hidden_size", f.width) || !splashNumber(cfg, "vocab_size", f.vocab) ||
 		!splashNumber(cfg, "num_attention_heads", heads) || !splashNumber(cfg, "num_key_value_heads", kv) ||
-		!splashNumber(cfg, "head_dim", 128) || cfg["is_causal"] != causal || num(cfg, "num_hidden_layers") <= 0 || num(cfg, "num_hidden_layers") > 64 ||
+		!splashNumber(
+			cfg,
+			"head_dim",
+			128,
+		) || cfg["is_causal"] != causal || num(cfg, "num_hidden_layers") <= 0 || num(cfg, "num_hidden_layers") > 64 ||
 		len(list(flash["target_layer_ids"])) == 0 ||
 		official && (!splashNumber(flash, "mask_token_id", f.mask) || encode(flash["target_layer_ids"]) != f.targetIDs) ||
 		cfg["num_target_layers"] != nil && !splashNumber(cfg, "num_target_layers", layers) ||
 		flash["num_target_layers"] != nil && !splashNumber(flash, "num_target_layers", layers) {
-		return errors.New("DFlash2 草稿配置与 " + f.name + " 不匹配")
+		return fmt.Errorf("DFlash2 草稿配置与 %s 不匹配", f.name)
 	}
 	return nil
 }

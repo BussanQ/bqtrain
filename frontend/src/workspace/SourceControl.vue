@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, ref } from 'vue'
 import {
   ArrowDownToLine,
@@ -10,8 +11,10 @@ import {
   RefreshCw,
   Undo2,
 } from 'lucide-vue-next'
-import { api, confirmAction, nativeOwner, navigate, notify } from '../api'
+import { api, confirmAction, nativeOwner, navigate, notify, external, copy } from '../api'
 import { esc, date, useAction, useLoad } from './common'
+import DiffViewer from './DiffViewer.vue'
+import DraftModel from '../chat/DraftModel.vue'
 import Blank from './Blank.vue'
 import Sheet from './Sheet.vue'
 const props = defineProps<{ path: string }>()
@@ -46,6 +49,15 @@ const branch = ref(''),
   diff = ref<any>(),
   file = ref(''),
   sha = ref('')
+const omitSpaces = ref(false),
+  filter = ref(''),
+  draft = ref<{ text: string; excluded: number; truncated: boolean }>()
+const visibleChanges = computed(
+  () =>
+    data.value?.changes.filter((c) =>
+      (c.path + ' ' + (c.oldPath || '')).toLowerCase().includes(filter.value.toLowerCase())
+    ) || []
+)
 const branchList = ref<any[]>([]),
   log = ref<any>({ commits: [] }),
   query = ref(''),
@@ -107,11 +119,68 @@ async function showCommit(id: string) {
   sha.value = id
   await loadChanges()
 }
-async function showDiff(c: Change) {
+function writeDraft(includeDiff = false) {
+  perform(async () => {
+    draft.value = await api(git + '/draft', { head: state.value.head, paths: pathSet.value, includeDiff })
+    panel.value = 'draft'
+  })
+}
+function commitThenPush() {
+  perform(async () => {
+    const target = state.value
+    const branch = target.branch as string
+    if (
+      !(await confirmAction(
+        '将选中的 ' +
+          selected.value.length +
+          ' 个文件提交到 ' +
+          branch +
+          ' 并准备推送。推送前会再次确认。\n' +
+          message.value
+      ))
+    )
+      return
+    await api(git + '/commit', { message: message.value.trim(), paths: pathSet.value, head: target.head })
+    message.value = ''
+    await reload()
+    const current = state.value
+    if (
+      current.branch !== branch ||
+      current.remoteUrl !== target.remoteUrl ||
+      !current.head ||
+      target.head === current.head
+    ) {
+      notify('已提交，分支或远程状态已改变，请检查后手动推送。', 'info')
+      return
+    }
+    if (
+      !(await confirmAction(
+        '已提交 ' +
+          current.head.slice(0, 10) +
+          '。确认推送分支 ' +
+          current.branch +
+          ' 到 ' +
+          current.remoteUrl +
+          '？'
+      ))
+    )
+      return
+    try {
+      await api(git + '/push', { branch, head: current.head, url: current.remoteUrl })
+      notify('提交已推送')
+    } catch {
+      throw new Error('本地已提交，推送未完成。请检查远程状态。')
+    } finally {
+      await reload()
+    }
+  })
+}
+async function showDiff(c: Change, ignore = false) {
+  omitSpaces.value = ignore
   const base = sha.value
     ? git + '/commits/' + esc(sha.value) + '/diff?'
     : props.path + '/changes/diff?scope=' + scope.value + '&'
-  const r = await api(base + 'path=' + esc(c.path))
+  const r = await api(base + 'ignore_space=' + ignore + '&path=' + esc(c.path))
   file.value = c.path
   diff.value = r
   panel.value = 'diff'
@@ -175,6 +244,14 @@ function move(b: any) {
         </span>
         <div class="fill" />
         <template v-if="state.remote">
+          <button
+            v-if="state.reviewURL"
+            :disabled="!state.published"
+            :title="state.published ? '打开代码托管平台的合并请求表单' : '请先推送分支并获取远端状态'"
+            @click="external(state.reviewURL)"
+          >
+            创建合并请求
+          </button>
           <button :disabled="!canChange" @click="change('fetch', undefined, '从远端获取最新引用')">获取</button>
           <button
             :disabled="!canChange || !state.branch"
@@ -220,6 +297,8 @@ function move(b: any) {
           <option value="branch">分支变更</option>
           <option value="history">提交历史</option>
         </select>
+        <input v-if="scope !== 'history' || sha" v-model.trim="filter" type="search" placeholder="筛选变更文件" />
+        <button v-if="state.head" @click="copy(state.head)">复制提交 ID</button>
         <template v-if="scope === 'history'">
           <button v-if="sha" @click="sha = ''">
             <History :size="14" />
@@ -308,7 +387,7 @@ function move(b: any) {
               丢弃选中变更
             </button>
           </div>
-          <div class="between" v-for="c in data.changes" :key="c.path">
+          <div class="between" v-for="c in visibleChanges" :key="c.path">
             <input
               v-if="local"
               type="checkbox"
@@ -322,11 +401,23 @@ function move(b: any) {
             </button>
             <span v-if="c.added != null" class="positive mono">+{{ c.added }}</span>
             <span v-if="c.removed != null" class="danger mono">−{{ c.removed }}</span>
-            <span class="badge">{{ changeNames[c.status] || c.status }}</span>
+            <span class="badge">{{ translateUI(changeNames[c.status] || c.status) }}</span>
           </div>
           <p v-if="data.truncated" class="hint">只显示部分文件</p>
         </div>
         <div class="stack panel" v-if="local">
+          <div class="between">
+            <button class="secondary" :disabled="!canChange || !pathSet.length" @click="writeDraft()">
+              起草提交说明
+            </button>
+            <button
+              v-if="state.remote && state.branch"
+              :disabled="!canChange || !pathSet.length || !message.trim() || !state.identity"
+              @click="commitThenPush"
+            >
+              提交并推送
+            </button>
+          </div>
           <textarea rows="3" v-model="message" placeholder="用中文说明本次提交的修改"></textarea>
           <div class="end">
             <button v-if="!state.identity" :disabled="!canChange" @click="panel = 'identity'">设置提交身份</button>
@@ -349,13 +440,34 @@ function move(b: any) {
       </template>
       <Blank v-else :loading="loading" title="没有待显示的变更" :icon="GitBranch" />
     </template>
-    <Sheet v-if="panel === 'diff'" :width="820" :title="file" @close="panel = ''">
-      <pre
-        class="code"
-        v-if="diff.diff"
-      ><span v-for="(l,i) in diff.diff.split('\n')" :key="i" :class="{positive:l.startsWith('+'),danger:l.startsWith('-')}">{{l}}<br></span></pre>
-      <p v-else>{{ diff.binary ? '二进制文件' : '没有文本变更' }}</p>
-      <p class="hint" v-if="diff.truncated">内容过长，仅显示部分变更。</p>
+    <Sheet v-if="panel === 'diff'" :width="1080" :title="file" @close="panel = ''">
+      <DiffViewer
+        :patch="diff"
+        :ignore="omitSpaces"
+        @whitespace="(v) => perform(() => showDiff({ path: file, status: '' }, v))"
+      />
+    </Sheet>
+    <Sheet v-if="panel === 'draft' && draft" :width="680" title="起草提交说明" @close="panel = ''">
+      <div class="stack">
+        <p>仅将下方文本交给选中的模型。默认仅包含文件名和状态。请先检查内容，移除敏感文本。</p>
+        <div class="tools">
+          <button @click="writeDraft()">只看文件名</button>
+          <button @click="writeDraft(true)">包括文本差异</button>
+          <span class="hint">已排除 {{ draft.excluded }} 项{{ draft.truncated ? '，差异已截断' : '' }}</span>
+        </div>
+        <textarea aria-label="用于起草的变更" class="mono" rows="12" v-model="draft.text"></textarea>
+        <DraftModel
+          kind="commit"
+          :text="draft.text"
+          label="起草中文说明"
+          @done="
+            (result) => {
+              message = result.text.trim()
+              panel = ''
+            }
+          "
+        />
+      </div>
     </Sheet>
     <Sheet v-if="panel === 'identity'" title="当前仓库的 Git 身份" :busy="busy" @close="panel = ''">
       <form

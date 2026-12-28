@@ -30,7 +30,7 @@ func (s *Service) mediaProviders() ([]M, error) {
 		}
 		c := connection{config: p}
 		out = append(out, M{
-			"id": p["id"], "display_name": p["display_name"], "provider_type": p["provider_type"], "api_type": p["api_type"],
+			"id": p["id"], "updated_at": p["updated_at"], "display_name": p["display_name"], "provider_type": p["provider_type"], "api_type": p["api_type"],
 			"native": true, "is_enabled": true, "loopback": c.mediaLoopback(),
 			"models":       p["models"],
 			"image_models": p["image_models"], "video_models": p["video_models"],
@@ -63,7 +63,10 @@ func (c *connection) mediaLoopback() bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-var mediaLocalClient = &http.Client{Transport: &http.Transport{Proxy: nil, IdleConnTimeout: time.Minute}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+var mediaLocalClient = &http.Client{
+	Transport:     &http.Transport{Proxy: nil, IdleConnTimeout: time.Minute},
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 
 type mediaProviderError struct {
 	status int
@@ -142,7 +145,8 @@ func (c *connection) mediaJSONResponse(res *http.Response, limit int64) (M, erro
 		return nil, err
 	}
 	var value M
-	if json.Unmarshal(b, &value) != nil || value == nil || value["error"] != nil || c.key != "" && bytes.Contains(b, []byte(c.key)) {
+	if json.Unmarshal(b, &value) != nil || value == nil || value["error"] != nil ||
+		c.key != "" && bytes.Contains(b, []byte(c.key)) {
 		return nil, badReply
 	}
 	return value, nil
@@ -371,7 +375,9 @@ func (c *connection) generateVideo(ctx context.Context, m M, dir string, progres
 		}
 		files = append(files, img)
 	}
-	if m["last_frame"] != nil || m["continuation_video"] != nil || m["reference_videos"] != nil || m["reference_audios"] != nil || m["reference_images"] != nil {
+	if m["last_frame"] != nil || m["continuation_video"] != nil || m["reference_videos"] != nil ||
+		m["reference_audios"] != nil ||
+		m["reference_images"] != nil {
 		return "", errors.New("当前在线视频接口仅支持首帧参考图")
 	}
 	res, err := c.mediaForm(ctx, "/videos", form, files...)

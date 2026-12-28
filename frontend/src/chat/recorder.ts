@@ -1,4 +1,5 @@
 import { onBeforeUnmount, onDeactivated, ref } from 'vue'
+import { inputDevice } from './voiceOptions'
 import { alertError, notify } from '../api'
 
 export function useRecorder(consume: (file: File) => Promise<void> | void) {
@@ -33,7 +34,9 @@ export function useRecorder(consume: (file: File) => Promise<void> | void) {
     const token = ++epoch
     requesting.value = true
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: inputDevice.value ? { deviceId: { exact: inputDevice.value } } : true,
+      })
       if (token !== epoch) {
         stream.getTracks().forEach((t) => t.stop())
         return
@@ -59,6 +62,12 @@ export function useRecorder(consume: (file: File) => Promise<void> | void) {
           alertError(e)
         }
       }
+      for (const track of tracks)
+        track.onended = () => {
+          if (epoch !== token || recorder !== capture) return
+          end()
+          notify('麦克风已断开，录音已结束。', 'info')
+        }
       capture.start()
       recording.value = true
       seconds.value = 0
@@ -67,7 +76,12 @@ export function useRecorder(consume: (file: File) => Promise<void> | void) {
       }, 1000)
     } catch {
       end(true)
-      notify('无法访问麦克风，请检查系统权限或选择音频文件。', 'error')
+      notify(
+        inputDevice.value
+          ? '所选麦克风不可用，请在语音设置中重新选择或检查权限。'
+          : '无法访问麦克风，请检查系统权限或选择音频文件。',
+        'error'
+      )
     } finally {
       requesting.value = false
     }

@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"maps"
 	"net/http"
@@ -68,7 +69,7 @@ func taskSchema(db *sql.DB) error {
 		return e
 	}
 	for table, fields := range map[string][]taskField{
-		"scheduled_tasks":     append([]taskField{{"", "web_search", "INTEGER NOT NULL DEFAULT 0", nil}}, taskFields...),
+		"scheduled_tasks":     append([]taskField{{"", "bq_owned", "INTEGER NOT NULL DEFAULT 0", nil}, {"", "web_search", "INTEGER NOT NULL DEFAULT 0", nil}}, taskFields...),
 		"scheduled_task_runs": {{"", "allow_model_load", "INTEGER NOT NULL DEFAULT 0", nil}},
 		"chat_threads":        {{"", "scheduled_task_id", "TEXT", nil}},
 	} {
@@ -84,10 +85,16 @@ func taskSchema(db *sql.DB) error {
 				return e
 			}
 			switch f.col {
+			case "bq_owned":
+				// Claim exactly the records managed by earlier versions, once. A
+				// foreign profile with the same display name must not become runnable.
+				_, e = tx.Exec(
+					"UPDATE scheduled_tasks SET owner_subject='bqtrain', bq_owned=1 WHERE owner_subject='unsloth'",
+				)
 			case "tools_json":
-				_, e = tx.Exec(`UPDATE scheduled_tasks SET tools_json='["web_search"]' WHERE web_search=1`)
+				_, e = tx.Exec(`UPDATE scheduled_tasks SET tools_json='["web_search"]' WHERE bq_owned=1 AND web_search=1`)
 			case "max_run_minutes":
-				_, e = tx.Exec("UPDATE scheduled_tasks SET max_run_minutes=360")
+				_, e = tx.Exec("UPDATE scheduled_tasks SET max_run_minutes=360 WHERE bq_owned=1")
 			}
 			if e != nil {
 				return e
@@ -155,7 +162,8 @@ func (s *Service) taskRequirements(db reader, t M) M {
 		result["blockedReason"] = reason
 	}
 	if usesAgent(t) {
-		if err := taskPermission(db, t); err != nil && !(err == grantNeeded && t["id"] == nil && t["authorizeTools"] == true) {
+		if err := s.taskPermission(db, t); err != nil &&
+			!(err == grantNeeded && t["id"] == nil && t["authorizeTools"] == true) {
 			result["blockedReason"] = err.Error()
 		}
 	}
@@ -166,7 +174,10 @@ func (s *Service) taskRequirements(db reader, t M) M {
 }
 
 func taskActivity(tx *sql.Tx, q string) (M, error) {
-	state, e := one(tx, `SELECT (SELECT COUNT(*) FROM scheduled_task_runs WHERE task_id IN (SELECT id FROM scheduled_tasks WHERE owner_subject='unsloth') AND `+activeRun+`) activeRuns,MIN(next_run_at) nextRunAt FROM scheduled_tasks WHERE enabled=1 AND owner_subject='unsloth'`)
+	state, e := one(
+		tx,
+		`SELECT (SELECT COUNT(*) FROM scheduled_task_runs WHERE task_id IN (SELECT id FROM scheduled_tasks WHERE owner_subject='bqtrain' AND bq_owned=1) AND `+activeRun+`) activeRuns,MIN(next_run_at) nextRunAt FROM scheduled_tasks WHERE enabled=1 AND owner_subject='bqtrain' AND bq_owned=1`,
+	)
 	if e != nil {
 		return nil, e
 	}
@@ -176,7 +187,11 @@ func taskActivity(tx *sql.Tx, q string) (M, error) {
 		if e != nil || since < 0 {
 			return nil, errors.New("无效的时间游标")
 		}
-		runs, e := rows(tx, taskRuns+",t.title taskTitle,t.notify taskNotify,t.model taskModel"+runTable+`JOIN scheduled_tasks t ON t.id=r.task_id WHERE t.owner_subject='unsloth' AND r.finished_at>=? ORDER BY r.finished_at,r.rowid LIMIT 201`, since)
+		runs, e := rows(
+			tx,
+			taskRuns+",t.title taskTitle,t.notify taskNotify,t.model taskModel"+runTable+`JOIN scheduled_tasks t ON t.id=r.task_id WHERE t.owner_subject='bqtrain' AND t.bq_owned=1 AND r.finished_at>=? ORDER BY r.finished_at,r.rowid LIMIT 201`,
+			since,
+		)
 		if e != nil {
 			return nil, e
 		}
@@ -264,7 +279,7 @@ func saveTask(tx *sql.Tx, t, changes M, create bool) error {
 	timing := create
 	for k, v := range changes {
 		if !slices.ContainsFunc(taskFields, func(f taskField) bool { return f.key == k }) {
-			return errors.New("不支持的任务字段 " + k)
+			return fmt.Errorf("不支持的任务字段 %s", k)
 		}
 		if v == nil && !slices.Contains([]string{"threadId", "projectId", "model", "skills", "reasoningEffort"}, k) {
 			if create {
@@ -306,7 +321,15 @@ func saveTask(tx *sql.Tx, t, changes M, create bool) error {
 		values = append(values, val)
 	}
 	if create {
-		_, e := tx.Exec("INSERT INTO scheduled_tasks(id,owner_subject,created_at,"+strings.Join(cols, ",")+") VALUES(?,'unsloth',?"+strings.Repeat(",?", len(cols))+")", append([]any{t["id"], now()}, values...)...)
+		_, e := tx.Exec(
+			"INSERT INTO scheduled_tasks(id,owner_subject,bq_owned,created_at,"+strings.Join(
+				cols,
+				",",
+			)+") VALUES(?,'bqtrain',1,?"+strings.Repeat(
+				",?",
+				len(cols),
+			)+")",
+			append([]any{t["id"], now()}, values...)...)
 		return e
 	}
 	_, e := tx.Exec("UPDATE scheduled_tasks SET "+strings.Join(cols, "=?,")+"=? WHERE id=?", append(values, t["id"])...)
@@ -369,7 +392,8 @@ func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string)
 		return true
 	}
 	if r.Method != "GET" {
-		if strings.HasSuffix(path, "/cancel") || r.Method == "DELETE" || r.Method == "PATCH" && (len(payload) > 1 || payload["enabled"] == nil) {
+		if strings.HasSuffix(path, "/cancel") || r.Method == "DELETE" ||
+			r.Method == "PATCH" && (len(payload) > 1 || payload["enabled"] == nil) {
 			s.cancelTask(strings.TrimSuffix(strings.TrimPrefix(path, "/"), "/cancel"))
 		}
 		s.scheduler.signal()
@@ -383,7 +407,12 @@ func (s *Service) tasksHTTP(w http.ResponseWriter, r *http.Request, path string)
 func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload M) (int, any, error) {
 	method := r.Method
 	if tid, ok := strings.CutSuffix(strings.TrimPrefix(path, "/"), "/cancel"); ok && method == "POST" {
-		result, e := tx.Exec("UPDATE scheduled_task_runs SET status='failed',error_code='cancelled',error='用户已取消',finished_at=? WHERE task_id=? AND (status='queued' OR (status='running' AND worker_id=?)) AND task_id IN (SELECT id FROM scheduled_tasks WHERE owner_subject='unsloth' AND bq_native_tools=1)", now(), tid, s.scheduler.worker)
+		result, e := tx.Exec(
+			"UPDATE scheduled_task_runs SET status='failed',error_code='cancelled',error='用户已取消',finished_at=? WHERE task_id=? AND (status='queued' OR (status='running' AND worker_id=?)) AND task_id IN (SELECT id FROM scheduled_tasks WHERE owner_subject='bqtrain' AND bq_owned=1 AND bq_native_tools=1)",
+			now(),
+			tid,
+			s.scheduler.worker,
+		)
 		if e != nil {
 			return 500, nil, e
 		}
@@ -394,13 +423,16 @@ func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload 
 	}
 	if path == "/runs" && method == "GET" {
 		a, e := taskActivity(tx, r.URL.Query().Get("since"))
+		if cursor := r.URL.Query().Get("training_cursor"); e == nil && cursor != "" {
+			e = appendTrainingActivity(tx, a, cursor)
+		}
 		if e != nil {
 			return 400, nil, e
 		}
 		return 200, a, nil
 	}
 	if path == "" && method == "GET" {
-		tasks, e := taskRows(tx, "WHERE owner_subject='unsloth' ORDER BY created_at DESC,rowid DESC")
+		tasks, e := taskRows(tx, "WHERE owner_subject='bqtrain' AND bq_owned=1 ORDER BY created_at DESC,rowid DESC")
 		if e != nil {
 			return 500, nil, e
 		}
@@ -416,7 +448,7 @@ func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload 
 	t := M{}
 	if create {
 		var count int
-		if e := tx.QueryRow("SELECT COUNT(*) FROM scheduled_tasks").Scan(&count); e != nil {
+		if e := tx.QueryRow("SELECT COUNT(*) FROM scheduled_tasks WHERE owner_subject='bqtrain' AND bq_owned=1").Scan(&count); e != nil {
 			return 500, nil, e
 		}
 		if count >= 100 {
@@ -428,7 +460,7 @@ func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload 
 			t[f.key] = f.initial
 		}
 	} else {
-		items, e := taskRows(tx, "WHERE owner_subject='unsloth' AND id=?", id)
+		items, e := taskRows(tx, "WHERE owner_subject='bqtrain' AND bq_owned=1 AND id=?", id)
 		if e != nil {
 			return 500, nil, e
 		}
@@ -446,7 +478,7 @@ func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload 
 			if !s.cfg.Tools {
 				return 403, nil, noAccess
 			}
-			if err := taskPermission(tx, t); err != nil {
+			if err := s.taskPermission(tx, t); err != nil {
 				return 403, nil, err
 			}
 		}
@@ -466,7 +498,13 @@ func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload 
 			return 409, nil, errors.New("该任务已排队或正在执行")
 		}
 		runID := randomID()
-		_, e := tx.Exec("INSERT INTO scheduled_task_runs(id,task_id,source,status,created_at,allow_model_load) VALUES(?,?,'manual','queued',?,?)", runID, id, now(), payload["loadModel"] == true)
+		_, e := tx.Exec(
+			"INSERT INTO scheduled_task_runs(id,task_id,source,status,created_at,allow_model_load) VALUES(?,?,'manual','queued',?,?)",
+			runID,
+			id,
+			now(),
+			payload["loadModel"] == true,
+		)
 		if e != nil {
 			return 500, nil, e
 		}
@@ -478,13 +516,13 @@ func (s *Service) taskRequest(tx *sql.Tx, r *http.Request, path string, payload 
 		_, e := tx.Exec("DELETE FROM scheduled_tasks WHERE id=?", id)
 		return 204, nil, e
 	case create || method == "PATCH":
-		if err := applyGrant(tx, t, payload); err != nil {
+		if err := s.applyGrant(tx, t, payload); err != nil {
 			return 422, nil, err
 		}
 		if e := saveTask(tx, t, payload, create); e != nil {
 			return 422, nil, e
 		}
-		items, e := taskRows(tx, "WHERE owner_subject='unsloth' AND id=?", id)
+		items, e := taskRows(tx, "WHERE owner_subject='bqtrain' AND bq_owned=1 AND id=?", id)
 		if e != nil {
 			return 500, nil, e
 		}

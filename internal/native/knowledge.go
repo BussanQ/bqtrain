@@ -9,7 +9,6 @@ import (
 	"io"
 	"math"
 	"net/http"
-	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -51,28 +50,6 @@ func decodeKnowledgeFile(ctx context.Context, name string, r io.Reader) (knowled
 		return knowledgeFile{}, bad
 	}
 	return knowledgeFile{name, text, raw}, nil
-}
-
-func readDocument(r *http.Request) (knowledgeFile, error) {
-	r.Body = http.MaxBytesReader(nil, r.Body, 9<<20)
-	reader, e := r.MultipartReader()
-	if e != nil {
-		return knowledgeFile{}, errors.New("请选择文档")
-	}
-	for {
-		part, e := reader.NextPart()
-		if e != nil {
-			return knowledgeFile{}, errors.New("请选择文档")
-		}
-		if part.FormName() != "file" {
-			continue
-		}
-		name := filepath.Base(part.FileName())
-		if !workspaceBaseName(name) {
-			return knowledgeFile{}, errors.New("文件名无效")
-		}
-		return decodeKnowledgeFile(r.Context(), name, part)
-	}
 }
 
 // Random indexing: each chunk has a deterministic sparse signed context.
@@ -181,7 +158,11 @@ func embed(tokens []string, contexts map[string]string) vector {
 	return v
 }
 func reindex(ctx context.Context, tx *sql.Tx, scope string) error {
-	chunks, e := rows(tx, "SELECT c.id,content FROM bq_chunks c JOIN bq_documents d ON d.id=c.doc WHERE d.scope=? LIMIT 2049", scope)
+	chunks, e := rows(
+		tx,
+		"SELECT c.id,content FROM bq_chunks c JOIN bq_documents d ON d.id=c.doc WHERE d.scope=? LIMIT 2049",
+		scope,
+	)
 	if e != nil {
 		return e
 	}
@@ -254,7 +235,9 @@ func (s *Service) retrieve(ctx context.Context, m M, budget int) ([]M, error) {
 	if query == "" || len(query) > 4096 || len(scopes) == 0 {
 		return nil, errors.New("请指定检索范围并输入有效的问题")
 	}
-	if id := str(m, "project_id"); id != "" && str(m, "kb_id") == "" {
+	if id := str(m, "kb_id"); id != "" {
+		s.syncDueSources(ctx, "knowledge-bases/"+id)
+	} else if id := str(m, "project_id"); id != "" {
 		s.syncDueProjectLinks(ctx, id)
 	}
 	tokens := terms(query)
@@ -280,9 +263,11 @@ func (s *Service) retrieve(ctx context.Context, m M, budget int) ([]M, error) {
 	}
 	defer tx.Rollback()
 	hits := []M{}
-	if project, thread := str(m, "project_id"), str(m, "thread_id"); project != "" && thread != "" && str(m, "kb_id") == "" {
+	if project, thread := str(m, "project_id"), str(m, "thread_id"); project != "" && thread != "" &&
+		str(m, "kb_id") == "" {
 		var linked bool
-		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM chat_threads WHERE id=? AND project_id=?)", thread, project).Scan(&linked); e != nil || !linked {
+		if e = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM chat_threads WHERE id=? AND project_id=?)", thread, project).Scan(&linked); e != nil ||
+			!linked {
 			return nil, errors.New("对话已不属于该项目，请刷新后重新选择检索范围")
 		}
 	}
@@ -293,7 +278,8 @@ func (s *Service) retrieve(ctx context.Context, m M, budget int) ([]M, error) {
 		contexts := map[string]string{}
 		for _, token := range tokens {
 			var docs string
-			e = tx.QueryRowContext(ctx, "SELECT postings FROM bq_terms WHERE scope=? AND term=?", scope, token).Scan(&docs)
+			e = tx.QueryRowContext(ctx, "SELECT postings FROM bq_terms WHERE scope=? AND term=?", scope, token).
+				Scan(&docs)
 			if e != nil && e != sql.ErrNoRows {
 				return nil, e
 			}
@@ -381,11 +367,25 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 	parts := strings.Split(path, "/")
 	method := r.Method
 	switch path {
-	case "linked-folders":
-		if r.URL.Query().Get("scope_type") == "project" {
-			return s.projectLinks(ctx, r.URL.Query().Get("scope_id"))
+	case "ocr":
+		return s.ocrHTTP(r)
+	case "server-source-folders":
+		folders := []M{}
+		for _, folder := range s.sourceFolders() {
+			delete(folder, "path")
+			folders = append(folders, folder)
 		}
-		return M{"linkedFolders": []M{}}, nil
+		slices.SortFunc(
+			folders,
+			func(a, b M) int { return strings.Compare(str(a, "displayName"), str(b, "displayName")) },
+		)
+		return M{"folders": folders}, nil
+	case "linked-folders":
+		kind := "knowledge-bases/"
+		if r.URL.Query().Get("scope_type") == "project" {
+			kind = "projects/"
+		}
+		return s.sourceList(ctx, kind+r.URL.Query().Get("scope_id"))
 	case "reembed", "reembed/cancel":
 		return s.reembed(r, path)
 	case "search":
@@ -396,18 +396,24 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 		hits, e := s.retrieve(ctx, m, budget)
 		return M{"results": hits}, e
 	case "extract-text":
-		doc, e := readDocument(r)
+		doc, e := s.readDocument(r)
 		return M{"text": doc.text, "truncated": false}, e
 	case "knowledge-bases":
 		if method == "GET" {
-			books, e := rows(s.db, `SELECT k.*,count(d.id) documentCount,count(d.id) indexedCount FROM bq_books k LEFT JOIN bq_documents d ON d.scope='knowledge-bases/'||k.id GROUP BY k.id ORDER BY k.createdAt DESC`)
+			books, e := rows(
+				s.db,
+				`SELECT k.*,count(d.id) documentCount,count(d.id) indexedCount FROM bq_books k LEFT JOIN bq_documents d ON d.scope='knowledge-bases/'||k.id GROUP BY k.id ORDER BY k.createdAt DESC`,
+			)
 			return M{"ragAvailable": true, "native": true, "knowledgeBases": books}, e
 		}
 	}
-	if len(parts) == 3 && parts[0] == "projects" && parts[2] == "linked-folders" && method == "POST" {
-		return s.addProjectLink(ctx, parts[1], m)
+	if len(parts) == 3 && (parts[0] == "projects" || parts[0] == "knowledge-bases") &&
+		(parts[2] == "linked-folders" || parts[2] == "server-linked-folders") &&
+		method == "POST" {
+		return s.addSourceLink(ctx, parts[0], parts[1], m)
 	}
-	if len(parts) >= 2 && parts[0] == "linked-folders" && strings.HasPrefix(parts[1], "bqf-") {
+	if len(parts) >= 2 && parts[0] == "linked-folders" &&
+		(strings.HasPrefix(parts[1], "bqf-") || strings.HasPrefix(parts[1], "bqfb-")) {
 		return s.projectLinkAction(ctx, method, parts, m)
 	}
 	if len(parts) == 3 && parts[0] == "documents" && parts[2] == "file-url" && method == "GET" {
@@ -415,11 +421,12 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 	}
 	var doc knowledgeFile
 	var e error
-	if len(parts) == 3 && parts[0] == "projects" && parts[2] == "documents" && method == "GET" {
-		s.syncDueProjectLinks(ctx, parts[1])
+	if len(parts) == 3 && (parts[0] == "projects" || parts[0] == "knowledge-bases") && parts[2] == "documents" &&
+		method == "GET" {
+		s.syncDueSources(ctx, parts[0]+"/"+parts[1])
 	}
 	if len(parts) == 3 && parts[2] == "documents" && method == "POST" {
-		doc, e = readDocument(r)
+		doc, e = s.readDocument(r)
 		if e != nil {
 			return nil, e
 		}
@@ -460,7 +467,7 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 			}
 		case "documents":
 			var linked bool
-			if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM bq_project_sources WHERE doc=? AND link IS NOT NULL)", parts[1]).Scan(&linked); e != nil {
+			if e = tx.QueryRow("SELECT EXISTS(SELECT 1 FROM bq_project_sources WHERE doc=? AND COALESCE(link,book_link) IS NOT NULL)", parts[1]).Scan(&linked); e != nil {
 				return nil, e
 			}
 			if linked {
@@ -494,7 +501,11 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 	}
 	field := map[string]string{"knowledge-bases": "kbId", "threads": "threadId", "projects": "projectId"}[parts[0]]
 	if method == "GET" {
-		docs, e := rows(tx, "SELECT d.id,filename,createdAt,count(c.id) numChunks,'completed' status,s.link IS NOT NULL managed,s.doc IS NOT NULL downloadable FROM bq_documents d JOIN bq_chunks c ON c.doc=d.id LEFT JOIN bq_project_sources s ON s.doc=d.id WHERE scope=? GROUP BY d.id ORDER BY createdAt DESC", scope)
+		docs, e := rows(
+			tx,
+			"SELECT d.id,filename,createdAt,count(c.id) numChunks,'completed' status,COALESCE(s.link,s.book_link) IS NOT NULL managed,s.doc IS NOT NULL downloadable FROM bq_documents d JOIN bq_chunks c ON c.doc=d.id LEFT JOIN bq_project_sources s ON s.doc=d.id WHERE scope=? GROUP BY d.id ORDER BY createdAt DESC",
+			scope,
+		)
 		for _, doc := range docs {
 			doc[field] = parts[1]
 			doc["managed"] = num(doc, "managed") == 1
@@ -509,7 +520,7 @@ func (s *Service) knowledge(r *http.Request, path string, m M) (any, error) {
 	if e != nil {
 		return nil, e
 	}
-	if parts[0] == "projects" {
+	if parts[0] == "projects" || parts[0] == "knowledge-bases" {
 		if _, e = tx.Exec("INSERT INTO bq_project_sources(doc,original) VALUES(?,?)", id, doc.raw); e != nil {
 			return nil, e
 		}

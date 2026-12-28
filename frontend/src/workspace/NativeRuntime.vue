@@ -3,8 +3,11 @@ import { pendingEngineWrites, trackEngineWrite } from '../models/engineChoice'
 import { ref, onMounted, onBeforeUnmount } from 'vue'
 import { api, confirmAction, notify, copy } from '../api'
 import { size } from '../models/catalog'
+import ResidentAdapters from './ResidentAdapters.vue'
 
 interface Resident {
+  adapterVersion?: string
+  adapters?: { id: number; name: string; scale: number }[]
   id: string
   display_name: string
   api_id: string
@@ -15,6 +18,7 @@ interface Resident {
   estimated_bytes: number
   active: number
   idle: number
+  idleSeconds?: number
   stopping: boolean
 }
 interface Runtime {
@@ -146,8 +150,22 @@ onBeforeUnmount(() => {
           {{ m.engine }} · PID {{ m.pid }} · 上下文 {{ m.context_estimated ? '约' : '' }}{{ m.context_length }} ·
           预估 {{ size(m.estimated_bytes) }}
         </p>
-        <p class="hint">{{ m.active ? m.active + ' 个请求进行中' : '空闲 ' + m.idle + ' 秒' }}</p>
+        <p class="hint">
+          {{ m.active ? m.active + ' 个请求进行中' : '空闲 ' + m.idle + ' 秒' }}
+          <span v-if="m.idleSeconds !== undefined">
+            · {{ m.idleSeconds ? m.idleSeconds + ' 秒后卸载' : '不自动卸载' }}
+          </span>
+        </p>
         <code>{{ m.api_id }}</code>
+        <ResidentAdapters
+          v-if="m.adapters?.length && m.adapterVersion"
+          :id="m.api_id"
+          :pid="m.pid"
+          :version="m.adapterVersion"
+          :items="m.adapters"
+          :locked="!!m.active || m.stopping"
+          @saved="update()"
+        />
         <form
           class="row"
           @submit.prevent="update({ action: 'alias', id: m.api_id, alias: aliasDraft[m.api_id] || '' })"

@@ -30,24 +30,34 @@ func (s *Service) initDesktop() error {
  CREATE TABLE IF NOT EXISTS bq_api_members(id TEXT PRIMARY KEY,name TEXT NOT NULL COLLATE NOCASE UNIQUE,active INTEGER NOT NULL DEFAULT 1,models TEXT NOT NULL,created INTEGER NOT NULL);
  CREATE TABLE IF NOT EXISTS bq_member_keys(key_id INTEGER PRIMARY KEY REFERENCES bq_api_keys(id) ON DELETE CASCADE, member_id TEXT NOT NULL REFERENCES bq_api_members(id) ON DELETE RESTRICT);
  CREATE INDEX IF NOT EXISTS bq_member_keys_index ON bq_member_keys(member_id);
+ CREATE TABLE IF NOT EXISTS bq_api_admin(key_id INTEGER PRIMARY KEY REFERENCES bq_api_keys(id) ON DELETE CASCADE);
  CREATE TABLE IF NOT EXISTS bq_api_grants(key_id INTEGER PRIMARY KEY REFERENCES bq_api_keys(id) ON DELETE CASCADE, models TEXT NOT NULL);
- `)
+ ` + signInSchema + chatQueueSchema + rewindSchema + profileSchema + panelSchema + appearanceSchema)
 	return e
 }
 func desktopPath(p string) bool {
-	for _, root := range []string{"characters", "prompts", "skills", "settings/translate-history", "settings/caches", "auth/api-keys", "auth/accounts", "inference/monitor", "chat/attachments", "chat/research-runs"} {
+	for _, root := range []string{"settings/appearance", "settings/profile", "settings/imports", "computer", "browser", "resources", "characters", "prompts", "skills", "settings/translate-history", "settings/caches", "auth/api-keys", "auth/accounts", "inference/monitor", "chat/attachments", "chat/research-runs"} {
 		if p == root || strings.HasPrefix(p, root+"/") {
 			return true
 		}
 	}
 	switch p {
-	case "settings/mcp-access",
+	case "settings/shortcuts",
+		"chat/translation",
+		"chat/detect-language",
+		"settings/systemone",
+		"settings/systemone/preview",
+		"inference/systemone",
+		"settings/workbenches",
+		"settings/mcp-access",
+		"chat/import-files",
 		"chat/export",
 		"chat/attachment-originals",
 		"chat-export/pdf",
 		"settings/connection-models",
 		"settings/current-date-prompt",
 		"settings/chat-memory",
+		"settings/chat-system",
 		"settings/learned-memory",
 		"settings/upload-limit",
 		"settings/tool-result-limit",
@@ -61,6 +71,24 @@ func desktopPath(p string) bool {
 }
 func (s *Service) desktopHTTP(w http.ResponseWriter, r *http.Request, p string, m M) (any, error) {
 	switch {
+	case p == "settings/appearance" || strings.HasPrefix(p, "settings/appearance/"):
+		return s.appearanceHTTP(w, r, strings.TrimPrefix(p, "settings/appearance"), m)
+	case p == "settings/shortcuts":
+		return s.shortcutHTTP(r, m)
+	case p == "settings/profile" || strings.HasPrefix(p, "settings/profile/"):
+		return s.profileHTTP(w, r, strings.TrimPrefix(p, "settings/profile"), m)
+	case p == "settings/imports" || strings.HasPrefix(p, "settings/imports/"):
+		return s.historyImportsHTTP(r, strings.TrimPrefix(p, "settings/imports"), m)
+	case p == "chat/translation" || p == "chat/detect-language":
+		return s.translationHTTP(w, r, p, m)
+	case strings.HasPrefix(p, "computer/"):
+		return s.computerHTTP(r, strings.TrimPrefix(p, "computer/"), m)
+	case p == "browser/save-link":
+		return s.savePublicLink(w, r, m)
+	case strings.HasPrefix(p, "browser/"):
+		return s.browserHTTP(r, p, m)
+	case p == "resources" || strings.HasPrefix(p, "resources/"):
+		return s.resourceHTTP(r, p, m)
 	case strings.HasPrefix(p, "chat/research-runs"):
 		return s.researchHTTP(w, r, p, m)
 	case strings.HasPrefix(p, "characters"):
@@ -77,29 +105,24 @@ func (s *Service) desktopHTTP(w http.ResponseWriter, r *http.Request, p string, 
 		return s.apiKeys(r, p, m)
 	case strings.HasPrefix(p, "inference/monitor"):
 		return s.requestLog(r, p)
+	case p == "settings/systemone/preview":
+		return s.previewDecision(r, m)
+	case p == "settings/systemone":
+		return s.systemOneSettings(r, m)
+	case p == "inference/systemone" && r.Method == "POST":
+		return s.systemOne(r.Context(), m, nil)
+	case p == "settings/workbenches":
+		return s.workbenches(r, m)
 	case p == "settings/mcp-access":
 		return s.mcpAccess(r, m)
 	case strings.HasPrefix(p, "settings/"):
 		return s.desktopSetting(r, p, m)
 	case p == "chat-export/pdf" && r.Method == "POST":
 		return exportChatPDF(w, m)
-	case p == "chat/export" && r.Method == "GET":
-		a := r.URL.Query().Get("archived") == "true"
-		tx, e := s.db.Begin()
-		if e != nil {
-			return nil, e
-		}
-		defer tx.Rollback()
-		ts, e := rows(tx, threads+" WHERE archived=? ORDER BY updated_at", a)
-		if e != nil {
-			return nil, e
-		}
-		ms, e := rows(tx, messageRows+" WHERE thread_id IN (SELECT id FROM chat_threads WHERE archived=?) ORDER BY created_at", a)
-		if e != nil {
-			return nil, e
-		}
-		projects, e := rows(tx, "SELECT id,name,instructions,created_at createdAt,updated_at updatedAt FROM chat_projects")
-		return M{"threads": ts, "messages": ms, "projects": projects}, e
+	case p == "chat/import-files" && r.Method == "POST":
+		return s.chatDocuments(w, r)
+	case p == "chat/export" && (r.Method == "GET" || r.Method == "POST"):
+		return s.chatArchive(w, r, m)
 	case p == "chat/attachment-originals" && r.Method == "POST":
 		r.Body = http.MaxBytesReader(w, r.Body, 65<<20)
 		file, _, e := r.FormFile("file")
@@ -288,6 +311,9 @@ var assistantTemplates = []M{
 func (s *Service) characters(w http.ResponseWriter, r *http.Request, p string, m M) (any, error) {
 	kind := "characters"
 	path := strings.TrimPrefix(strings.TrimPrefix(p, kind), "/")
+	if path == "preferences" {
+		return s.peopleSettings(r, m)
+	}
 	if path == "chats" || strings.HasPrefix(path, "chats/") {
 		return s.scene(r, strings.TrimPrefix(strings.TrimPrefix(path, "chats"), "/"), m)
 	}
@@ -296,6 +322,9 @@ func (s *Service) characters(w http.ResponseWriter, r *http.Request, p string, m
 		path = strings.TrimPrefix(strings.TrimPrefix(path, kind), "/")
 	}
 	id, action, _ := strings.Cut(path, "/")
+	if id == "batch" && kind == "characters" {
+		return s.personActions(w, r, action, m)
+	}
 	if id == "assistant-templates" {
 		if r.Method == "GET" {
 			return M{"templates": assistantTemplates}, nil
@@ -303,10 +332,9 @@ func (s *Service) characters(w http.ResponseWriter, r *http.Request, p string, m
 		for _, v := range assistantTemplates {
 			if v["id"] == action {
 				m = M{
-					"name":         v["name"],
-					"description":  v["summary"],
-					"systemPrompt": v["instructions"],
-					"assistant":    M{"starters": v["starters"], "emoji": v["emoji"]},
+					"name":        v["name"],
+					"description": v["instructions"], "creatorNotes": v["summary"],
+					"assistant": M{"starters": v["starters"], "emoji": v["emoji"]},
 				}
 				id = ""
 				action = ""
@@ -316,20 +344,28 @@ func (s *Service) characters(w http.ResponseWriter, r *http.Request, p string, m
 	}
 	if r.Method == "GET" && id == "" {
 		items, e := desktopItems(s.db, kind)
+		if e == nil && kind == "characters" {
+			e = personUsage(s.db, items)
+		}
 		return M{kind: items}, e
 	}
 	if r.Method == "GET" && action == "avatar" {
 		var blob []byte
-		if s.db.QueryRow("SELECT avatar FROM bq_items WHERE kind=? AND id=?", kind, id).Scan(&blob) != nil || len(blob) == 0 {
+		if s.db.QueryRow("SELECT avatar FROM bq_items WHERE kind=? AND id=?", kind, id).Scan(&blob) != nil ||
+			len(blob) == 0 {
 			return nil, pass
 		}
 		http.ServeContent(w, r, "avatar", time.Time{}, bytes.NewReader(blob))
 		return nil, sent
 	}
 	if r.Method == "GET" && action == "chats" {
-		data, e := rows(s.db, `SELECT t.id threadId,title,updated_at updatedAt,archived,json_array_length(scene,'$.cast') castSize,
+		data, e := rows(
+			s.db,
+			`SELECT t.id threadId,title,updated_at updatedAt,archived,json_array_length(scene,'$.cast') castSize,
   (SELECT count(*) FROM chat_messages WHERE thread_id=t.id) messageCount
-  FROM bq_scenes JOIN chat_threads t ON t.id=thread WHERE EXISTS(SELECT 1 FROM json_each(scene,'$.cast') WHERE json_extract(value,'$.characterId')=?) ORDER BY updated_at DESC`, id)
+  FROM bq_scenes JOIN chat_threads t ON t.id=thread WHERE EXISTS(SELECT 1 FROM json_each(scene,'$.cast') WHERE json_extract(value,'$.characterId')=?) ORDER BY updated_at DESC`,
+			id,
+		)
 		return M{"chats": data, "hasMore": false}, e
 	}
 	if action == "" && r.Method == "DELETE" && id != "" {
@@ -373,11 +409,25 @@ func (s *Service) characters(w http.ResponseWriter, r *http.Request, p string, m
 				_ = tx.QueryRow("SELECT avatar FROM bq_items WHERE kind=? AND id=?", kind, id).Scan(&avatar)
 				return characterPNG(w, item, avatar)
 			}
+			if action == "export" {
+				return exportPerson(item), nil
+			}
 			return item, nil
 		}
 	}
 	switch {
 	case action == "avatar" && (r.Method == "PUT" || r.Method == "DELETE"):
+	case r.Method == "POST" && action == "persona" && kind == "characters":
+		avatar, e = personAvatar(tx, id)
+		if e != nil {
+			return nil, e
+		}
+		item = M{
+			"name":        item["name"],
+			"description": strings.TrimSpace(str(item, "description") + "\n" + str(item, "personality")),
+			"isDefault":   false,
+		}
+		kind, id = "personas", ""
 	case r.Method == "POST" && action == "duplicate":
 		_ = tx.QueryRow("SELECT avatar FROM bq_items WHERE kind=? AND id=?", kind, id).Scan(&avatar)
 		id = ""
@@ -385,7 +435,14 @@ func (s *Service) characters(w http.ResponseWriter, r *http.Request, p string, m
 		item["createdAt"] = now()
 	case r.Method == "POST" && id == "" || r.Method == "PATCH" && action == "" || r.Method == "POST" && imported:
 		if imported {
+			if action == "replace" {
+				preservePerson(item, m)
+			}
+			created := item["createdAt"]
 			item = M{}
+			if created != nil {
+				item["createdAt"] = created
+			}
 		}
 		for _, key := range []string{"id", "createdAt", "updatedAt", "hasAvatar", "avatarRev"} {
 			delete(m, key)
@@ -403,8 +460,8 @@ func (s *Service) characters(w http.ResponseWriter, r *http.Request, p string, m
 	if id == "" {
 		id = randomID()
 	}
-	if strings.TrimSpace(str(item, "name")) == "" {
-		return nil, errors.New("请输入名称")
+	if e := validatePerson(item); e != nil {
+		return nil, e
 	}
 	if kind == "personas" && item["isDefault"] == true {
 		if _, e = tx.Exec("UPDATE bq_items SET item=json_set(item,'$.isDefault',json('false')) WHERE kind='personas'"); e != nil {
@@ -467,33 +524,69 @@ func (s *Service) scene(r *http.Request, id string, m M) (any, error) {
 		ids = append(ids, list(m["add"])...)
 	} else if r.Method == "POST" && id == "" {
 		ids = list(m["characterIds"])
+		if e := sceneDefaults(tx, m); e != nil {
+			return nil, e
+		}
 	} else {
 		return nil, pass
 	}
 	if len(ids) == 0 || len(ids) > 16 {
 		return nil, errors.New("请选择 1 至 16 个角色")
 	}
+	if order, ok := m["order"].([]any); ok {
+		if len(order) != len(ids) {
+			return nil, noAccess
+		}
+		for _, v := range order {
+			key, _ := v.(string)
+			if !slices.Contains(ids, any(key)) {
+				return nil, noAccess
+			}
+		}
+		ids = order
+	}
 	cast := []M{}
+	seen := map[string]bool{}
 	names := []string{}
 	first := M{}
 	for i, key := range ids {
 		uid, _ := key.(string)
+		if uid == "" || seen[uid] {
+			return nil, errors.New("角色标识无效或已重复")
+		}
+		seen[uid] = true
 		item, e := desktopItem(tx, "characters", uid)
 		if e != nil {
 			return nil, e
 		}
-		if i == 0 {
+		if first["id"] == nil && obj(m["mute"])[uid] != true {
 			first = item
 		}
 		names = append(names, str(item, "name"))
 		cast = append(cast, M{"characterId": uid, "position": i, "muted": obj(m["mute"])[uid] == true})
 	}
+	if first["id"] == nil {
+		return nil, errors.New("至少需要一位可发言的成员")
+	}
 	if id == "" {
-		id = randomID()
-		if e = putThread(tx, M{"id": id, "title": strings.Join(names, "、"), "projectId": m["projectId"], "modelType": "base", "modelId": obj(first["model"])["id"], "createdAt": now(), "updatedAt": now()}); e != nil {
+		who, e := sceneUsername(tx, m)
+		if e != nil {
 			return nil, e
 		}
-		if greeting := str(first, "firstMes"); greeting != "" {
+		id = randomID()
+		model := obj(first["model"])
+		chosen := model["id"]
+		if chosen == nil {
+			chosen = obj(first["assistant"])["preferredModel"]
+		}
+		if e = putThread(tx, M{"id": id, "title": strings.Join(names, "、"), "projectId": m["projectId"], "modelType": "base", "modelId": chosen, "modelGgufVariant": model["variant"], "createdAt": now(), "updatedAt": now(), "settings": assistantSettings(first)}); e != nil {
+			return nil, e
+		}
+		greeting, e := greetingText(first, who, m)
+		if e != nil {
+			return nil, e
+		}
+		if greeting != "" {
 			meta := M{"roleplay": M{"kind": "greeting", "speakerId": first["id"], "speakerName": first["name"]}}
 			if e = putMessage(tx, M{"threadId": id, "id": randomID(), "role": "assistant", "createdAt": now(), "content": []M{{"type": "text", "text": greeting}}, "metadata": meta}); e != nil {
 				return nil, e
@@ -513,47 +606,16 @@ func (s *Service) scene(r *http.Request, id string, m M) (any, error) {
 	return scene, tx.Commit()
 }
 
-func readCharacterCard(body io.Reader) (M, []byte, error) {
-	raw, e := mediaRead(body, 16<<20)
-	if e != nil {
-		return nil, nil, e
-	}
-	var avatar []byte
-	if bytes.HasPrefix(raw, []byte("\x89PNG\r\n\x1a\n")) {
-		if _, e = decodeMediaImage(raw); e != nil {
-			return nil, nil, e
-		}
-		avatar = raw
-		for b := raw[8:]; len(b) >= 12; {
-			n := int(binary.BigEndian.Uint32(b))
-			if n > len(b)-12 {
-				break
-			}
-			if string(b[4:8]) == "tEXt" && bytes.HasPrefix(b[8:8+n], []byte("chara\x00")) {
-				raw, e = base64.StdEncoding.DecodeString(string(b[14 : 8+n]))
-				if e != nil {
-					return nil, nil, e
-				}
-				break
-			}
-			b = b[12+n:]
-		}
-	}
-	var m M
-	if json.Unmarshal(raw, &m) != nil || m == nil {
-		return nil, nil, errors.New("角色卡格式无效")
-	}
-	if v := obj(m["data"]); v["name"] != nil {
-		m = v
-	}
-	for k, to := range map[string]string{"first_mes": "firstMes", "mes_example": "mesExample", "system_prompt": "systemPrompt", "creator_notes": "creatorNotes", "alternate_greetings": "alternateGreetings", "character_book": "characterBook"} {
-		if m[k] != nil {
-			m[to] = m[k]
-		}
-	}
-	return m, avatar, nil
-}
 func characterPNG(w http.ResponseWriter, item M, avatar []byte) (any, error) {
+	var output bytes.Buffer
+	if e := writePersonPNG(&output, item, avatar); e != nil {
+		return nil, e
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Write(output.Bytes())
+	return nil, sent
+}
+func writePersonPNG(w io.Writer, item M, avatar []byte) error {
 	img, e := decodeMediaImage(avatar)
 	if e != nil {
 		bg := image.NewRGBA(image.Rect(0, 0, 128, 128))
@@ -566,15 +628,14 @@ func characterPNG(w http.ResponseWriter, item M, avatar []byte) (any, error) {
 	}
 	var buf bytes.Buffer
 	if e = png.Encode(&buf, img); e != nil {
-		return nil, e
+		return e
 	}
 	b := buf.Bytes()
-	body := []byte("tEXtchara\x00" + base64.StdEncoding.EncodeToString([]byte(encode(item))))
-	w.Header().Set("Content-Type", "image/png")
+	body := []byte("tEXtchara\x00" + base64.StdEncoding.EncodeToString([]byte(encode(exportPerson(item)))))
 	w.Write(b[:len(b)-12])
 	binary.Write(w, binary.BigEndian, uint32(len(body)-4))
 	w.Write(body)
 	binary.Write(w, binary.BigEndian, crc32.ChecksumIEEE(body))
 	w.Write(b[len(b)-12:])
-	return nil, sent
+	return nil
 }

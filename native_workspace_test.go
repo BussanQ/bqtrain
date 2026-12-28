@@ -43,12 +43,27 @@ func TestNativeRecipePipeline(t *testing.T) {
 	a := localApp(t, root, hostenv.Config{})
 	const prefix = "/api/data-recipe"
 	recipe := data{"columns": []data{
-		{"name": "n", "column_type": "sampler", "sampler_type": "uniform", "params": data{"low": 1, "high": 99, "decimal_places": 0}, "drop": true},
+		{
+			"name":         "n",
+			"column_type":  "sampler",
+			"sampler_type": "uniform",
+			"params":       data{"low": 1, "high": 99, "decimal_places": 0},
+			"drop":         true,
+		},
 		{"name": "instruction", "column_type": "expression", "expr": "计算 {{ n | int }} + 1"},
 		{"name": "output", "column_type": "expression", "expr": "{{ (n | int) + 1 }}"},
 	}, "processors": []data{{"name": "chat", "processor_type": "schema_transform", "template": data{"messages": []data{{"role": "user", "content": "{{ instruction }}"}, {"role": "assistant", "content": "{{ output }}"}}}}}}
-	payload := data{"recipe": recipe, "run": data{"rows": 25, "execution_type": "full", "run_name": "演示数据", "run_config": data{"buffer_size": 10}}}
-	call(t, a, prefix+"/recipes/math", "PUT", data{"id": "math", "name": "口算", "payload": payload, "createdAt": 1, "updatedAt": 1})
+	payload := data{
+		"recipe": recipe,
+		"run":    data{"rows": 25, "execution_type": "full", "run_name": "演示数据", "run_config": data{"buffer_size": 10}},
+	}
+	call(
+		t,
+		a,
+		prefix+"/recipes/math",
+		"PUT",
+		data{"id": "math", "name": "口算", "payload": payload, "createdAt": 1, "updatedAt": 1},
+	)
 	if result := parse(t, call(t, a, prefix+"/validate", "POST", payload)); result["valid"] != true {
 		t.Fatal(result)
 	}
@@ -82,16 +97,29 @@ func TestNativeRecipePipeline(t *testing.T) {
 	if got := call(t, a, job+"/dataset?processor=chat&limit=1", "GET", nil); !strings.Contains(got, "messages") {
 		t.Fatal(got)
 	}
-	if got := call(t, a, "/api/hub/datasets/local", "GET", nil); !strings.Contains(got, "演示数据") || !strings.Contains(got, "parquet-files") {
+	if got := call(t, a, "/api/hub/datasets/local", "GET", nil); !strings.Contains(got, "演示数据") ||
+		!strings.Contains(got, "parquet-files") {
 		t.Fatal(got)
 	}
-	fmt := parse(t, call(t, a, "/api/hub/datasets/check-format", "POST", data{"dataset_name": filepath.Join(path, "parquet-files")}))
+	fmt := parse(
+		t,
+		call(t, a, "/api/hub/datasets/check-format", "POST", data{"dataset_name": filepath.Join(path, "parquet-files")}),
+	)
 	if fmt["total_rows"] != float64(25) || len(fmt["preview_samples"].([]any)) == 0 {
 		t.Fatal(fmt)
 	}
 	download := func(format string) []byte {
 		t.Helper()
-		v := parse(t, call(t, a, job+"/download-url?format="+format+"&artifact_path="+url.QueryEscape(path)+"&filename=口算", "GET", nil))
+		v := parse(
+			t,
+			call(
+				t,
+				a,
+				job+"/download-url?format="+format+"&artifact_path="+url.QueryEscape(path)+"&filename=口算",
+				"GET",
+				nil,
+			),
+		)
 		link := prefix + v["path"].(string)
 		ctx, stop := context.WithTimeout(t.Context(), 5*time.Second)
 		defer stop()
@@ -161,6 +189,15 @@ func TestSidebarBrowser(t *testing.T) {
 	browserFixture(t, localApp(t, t.TempDir(), hostenv.Config{}), "sidebar")
 }
 
+func TestRecipeValidationBrowser(t *testing.T) {
+	if os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
+		t.Skip("built UI with Chromium required")
+	}
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("BQTRAIN_PYTHON", "")
+	browserFixture(t, localApp(t, t.TempDir(), hostenv.Config{}), "recipe-checks")
+}
+
 func TestNativeWorkspaceBrowser(t *testing.T) {
 	if os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
 		t.Skip("requires Playwright and a built frontend")
@@ -193,11 +230,23 @@ func TestNativeWorkspaceBrowser(t *testing.T) {
 		case bytes.Contains(messages, []byte("提出一个")):
 			text = "示例问题"
 		}
-		_ = json.NewEncoder(w).Encode(data{"choices": []data{{"message": data{"content": text}}}, "usage": data{"prompt_tokens": 4, "completion_tokens": 2}})
+		_ = json.NewEncoder(w).
+			Encode(data{"choices": []data{{"message": data{"content": text}}}, "usage": data{"prompt_tokens": 4, "completion_tokens": 2}})
 	}))
 	defer endpoint.Close()
 	a := localApp(t, t.TempDir(), hostenv.Config{})
-	call(t, a, "/api/providers/", "POST", data{"provider_type": "custom", "display_name": "测试回环", "base_url": endpoint.URL + "/v1", "models": []string{"shell-test"}})
+	call(
+		t,
+		a,
+		"/api/providers/",
+		"POST",
+		data{
+			"provider_type": "custom",
+			"display_name":  "测试回环",
+			"base_url":      endpoint.URL + "/v1",
+			"models":        []string{"shell-test"},
+		},
+	)
 	browserFixture(t, a, "workspace")
 	if a.State().PID != 0 {
 		t.Fatal("unexpected training worker process or login")
@@ -210,5 +259,12 @@ func TestDesktopWorkspaceBrowser(t *testing.T) {
 	}
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("BQTRAIN_PYTHON", "")
-	browserFixture(t, localApp(t, t.TempDir(), hostenv.Config{Tools: true}), "desktop")
+	root := t.TempDir()
+	if e := os.MkdirAll(filepath.Join(root, "models"), 0700); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(root, "models", "Test-Q4_K_M.gguf"), []byte("GGUF"+strings.Repeat("a", 64)), 0600); e != nil {
+		t.Fatal(e)
+	}
+	browserFixture(t, localApp(t, root, hostenv.Config{Tools: true}), "desktop")
 }

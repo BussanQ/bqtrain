@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { ref, computed } from 'vue'
 import { Check, CircleAlert, FileText, LoaderCircle, UploadCloud, X } from 'lucide-vue-next'
 import { nativeOwner, upload } from '../api'
 import { datasetExtensions, datasetTypeLabel, errorText, size } from './catalog'
 import CatalogDialog from './CatalogDialog.vue'
+import { datasetBody } from './datasetUpload'
 
 type Entry = { file: File; status: 'ready' | 'sending' | 'done' | 'failed'; reason?: string; path?: string }
 const props = defineProps<{ initial?: File[] }>()
@@ -53,10 +55,7 @@ async function submit() {
     for (const entry of queued.value) {
       entry.status = 'sending'
       entry.reason = undefined
-      const data = new FormData()
-      data.set('file', entry.file)
-      if (columnJSON.value && /\.json$/i.test(entry.file.name)) data.set('json_columns', 'true')
-      if (/\.csv$/i.test(entry.file.name)) data.set('csv_delimiter', delimiter.value)
+      const data = datasetBody(entry.file, delimiter.value, columnJSON.value)
       try {
         entry.path = (await upload<{ stored_path: string }>('/api/hub/datasets/upload', data)).stored_path
         entry.status = 'done'
@@ -132,7 +131,7 @@ add(props.initial || [])
           />
           <div class="push">
             <strong class="truncate">{{ entry.file.name }}</strong>
-            <p class="hint">{{ size(entry.file.size) }} · {{ label[entry.status] }}</p>
+            <p class="hint">{{ size(entry.file.size) }} · {{ translateUI(label[entry.status]) }}</p>
             <p class="bad" v-if="entry.reason">{{ entry.reason }}</p>
           </div>
           <button

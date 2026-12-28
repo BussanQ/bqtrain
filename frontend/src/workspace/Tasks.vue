@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, ref, watch } from 'vue'
 import { AlarmClock, Clock3, Copy, History, Pause, Pencil, Play, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { alertError, api, engine, confirmAction, navigate, notify, route } from '../api'
@@ -25,6 +26,7 @@ const list = ref<any[]>([]),
   next = ref(0)
 const { choices, refresh } = useModels()
 const books = ref<any[]>([])
+const skillOptions = ref<{ name: string; description: string; enabled: boolean }[]>([])
 const projects = ref<any[]>([]),
   threads = ref<any[]>([]),
   connectors = ref<any[]>([])
@@ -46,14 +48,19 @@ const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'
 const timezones = Array.from(new Set([zone, 'UTC', ...(Intl.supportedValuesOf?.('timeZone') || [])]))
 const { busy, perform } = useAction()
 const form = ref(reset())
-const owner=computed(()=>!engine.value?.ownerLocked)
+const owner = computed(() => !engine.value?.ownerLocked)
 const originallyNative = ref(false)
 const disablingNative = computed(() => originallyNative.value && !form.value.nativeTools)
 function switchTools() {
   // A mode change starts with no authority or IDs from the previous source.
   Object.assign(form.value, {
-    tools: [], mcpServerIds: [], knowledgeId: '', authorizeTools: false,
-    access: 'sandboxed', sandboxLevel: 'high', skills: '',
+    tools: [],
+    mcpServerIds: [],
+    knowledgeId: '',
+    authorizeTools: false,
+    access: 'sandboxed',
+    sandboxLevel: 'high',
+    skills: '',
   })
 }
 const skills = computed(() => {
@@ -68,8 +75,31 @@ const retry = ref(0)
 // never re-enable the action for a discarded selection or another draft.
 const draft = computed(() => {
   if (!modal.value || !owner.value) return
-  const { projectId, threadId, model, tools, mcpServerIds, access, nativeTools, knowledgeId, authorizeTools, sandboxLevel } = form.value
-  return { projectId, threadId, model, tools, mcpServerIds, access, nativeTools, knowledgeId, authorizeTools, sandboxLevel, skills: skills.value }
+  const {
+    projectId,
+    threadId,
+    model,
+    tools,
+    mcpServerIds,
+    access,
+    nativeTools,
+    knowledgeId,
+    authorizeTools,
+    sandboxLevel,
+  } = form.value
+  return {
+    projectId,
+    threadId,
+    model,
+    tools,
+    mcpServerIds,
+    access,
+    nativeTools,
+    knowledgeId,
+    authorizeTools,
+    sandboxLevel,
+    skills: skills.value,
+  }
 })
 watch([draft, retry], async ([value], _, cleanup) => {
   requirements.value = undefined
@@ -157,43 +187,73 @@ function edit(t?: any, duplicate = false) {
   schedule.value = scheduleDraft(t?.schedule)
   modal.value = true
 }
-// Resource selection is independent of the project/model refresh.
-// Discard even a late response from the previous mode, task or session.
-watch([modal, form, owner, () => form.value.nativeTools, () => engine.value?.base],
-  async ([open], _, cleanup) => {
-    connectors.value = []
-    books.value = []
-    if (!open) return
-    if (!owner.value && (originallyNative.value || form.value.nativeTools)) {
-      modal.value = false
-      return
-    }
-    if (disablingNative.value) return
+watch(
+  [
+    modal,
+    owner,
+    () => form.value.nativeTools,
+    () => form.value.projectId || threads.value.find((t) => t.id === form.value.threadId)?.projectId,
+    () => engine.value?.base,
+  ],
+  async ([open, allowed, native, project], _, clean) => {
+    skillOptions.value = []
+    if (!open || !allowed || !native) return
     const controller = new AbortController()
-    cleanup(() => controller.abort())
-    const { signal } = controller
+    clean(() => controller.abort())
     try {
-      if (owner.value && form.value.nativeTools) {
-        const data = await api(root + '/native-resources', undefined, 'GET', {}, signal)
-        if (signal.aborted) return
-        books.value = data.knowledgeBases
-        connectors.value = data.servers
-      }
+      const rows = await api(
+        '/api/skills' + (project ? '?project_id=' + esc(project) : ''),
+        undefined,
+        'GET',
+        {},
+        controller.signal
+      )
+      if (!controller.signal.aborted) skillOptions.value = rows.filter((x: any) => x.enabled)
     } catch (err) {
-      if (!signal.aborted && form.value.nativeTools) alertError(err)
+      if (!controller.signal.aborted) alertError(err)
     }
   }
 )
+function addSkill(e: Event) {
+  const field = e.target as HTMLSelectElement
+  if (!field.value) return
+  form.value.skills =
+    field.value === '*'
+      ? '*'
+      : [...new Set([...lines(form.value.skills).filter((s) => s !== '*'), field.value])].join(', ')
+  field.value = ''
+}
+// Resource selection is independent of the project/model refresh.
+// Discard even a late response from the previous mode, task or session.
+watch([modal, form, owner, () => form.value.nativeTools, () => engine.value?.base], async ([open], _, cleanup) => {
+  connectors.value = []
+  books.value = []
+  if (!open) return
+  if (!owner.value && (originallyNative.value || form.value.nativeTools)) {
+    modal.value = false
+    return
+  }
+  if (disablingNative.value) return
+  const controller = new AbortController()
+  cleanup(() => controller.abort())
+  const { signal } = controller
+  try {
+    if (owner.value && form.value.nativeTools) {
+      const data = await api(root + '/native-resources', undefined, 'GET', {}, signal)
+      if (signal.aborted) return
+      books.value = data.knowledgeBases
+      connectors.value = data.servers
+    }
+  } catch (err) {
+    if (!signal.aborted && form.value.nativeTools) alertError(err)
+  }
+})
 watch([modal], async ([open], _, cleanup) => {
   if (!open) return
   let stale = false
   cleanup(() => (stale = true))
   try {
-    const [p, c] = await Promise.all([
-      api('/api/chat/projects'),
-      api('/api/chat/threads'),
-      refresh(),
-    ])
+    const [p, c] = await Promise.all([api('/api/chat/projects'), api('/api/chat/threads'), refresh()])
     if (stale) return
     projects.value = p.projects
     threads.value = c.threads.filter((t: any) => !t.pairId && !t.archived)
@@ -207,11 +267,13 @@ function submit() {
     const { nativeTools, knowledgeId, authorizeTools, ...basic } = f
     const changes = {
       ...basic,
-      ...(owner.value && (originallyNative.value || nativeTools) ? {
-        nativeTools,
-        knowledgeId: nativeTools && f.tools.includes('search_knowledge_base') ? knowledgeId : '',
-        authorizeTools: nativeTools && authorizeTools,
-      } : {}),
+      ...(owner.value && (originallyNative.value || nativeTools)
+        ? {
+            nativeTools,
+            knowledgeId: nativeTools && f.tools.includes('search_knowledge_base') ? knowledgeId : '',
+            authorizeTools: nativeTools && authorizeTools,
+          }
+        : {}),
       projectId: f.projectId || null,
       threadId: f.threadId || null,
       skills: skills.value,
@@ -221,7 +283,11 @@ function submit() {
     }
     if (
       (f.enabled || authorizeTools) &&
-      (f.tools.length || f.mcpServerIds.length || f.skills.trim() || f.access === 'full' || f.model.startsWith('external::')) &&
+      (f.tools.length ||
+        f.mcpServerIds.length ||
+        f.skills.trim() ||
+        f.access === 'full' ||
+        f.model.startsWith('external::')) &&
       !(await confirmAction('任务在你不操作时也能按所选权限运行。使用外部服务可能传输内容并产生费用。确定启用？'))
     )
       return
@@ -268,7 +334,10 @@ function action(t: any, kind: string) {
     <div class="page-head">
       <div>
         <h1>定时任务</h1>
-        <p>按指定时间运行提示词，结果会保存在对话中。本机任务需保持 BQTrain 运行。错过多次的同一计划恢复后只执行一次。</p>
+        <p>
+          按指定时间运行提示词，结果会保存在对话中。本机任务需保持 BQTrain
+          运行。错过多次的同一计划恢复后只执行一次。
+        </p>
       </div>
       <button class="primary" @click="edit()">
         <Plus :size="16" />
@@ -312,7 +381,7 @@ function action(t: any, kind: string) {
           <div class="between">
             <div class="row fill">
               <h2 class="truncate">{{ t.title }}</h2>
-              <span class="badge" :class="{ tinted: t.enabled }">{{ stateLabel[t.status] }}</span>
+              <span class="badge" :class="{ tinted: t.enabled }">{{ translateUI(stateLabel[t.status]) }}</span>
             </div>
             <div class="row">
               <button class="icon" @click="edit(t)" title="编辑"><Pencil :size="15" /></button>
@@ -329,7 +398,13 @@ function action(t: any, kind: string) {
               <button class="icon danger" :disabled="busy" @click="action(t, 'delete')" title="删除">
                 <Trash2 :size="15" />
               </button>
-              <button v-if="t.nativeTools && ['queued', 'running'].includes(t.lastRun?.status)" :disabled="busy" @click="action(t, 'cancel')">取消运行</button>
+              <button
+                v-if="t.nativeTools && ['queued', 'running'].includes(t.lastRun?.status)"
+                :disabled="busy"
+                @click="action(t, 'cancel')"
+              >
+                取消运行
+              </button>
               <button
                 class="secondary"
                 :disabled="busy || !!t.blockedReason || ['queued', 'running'].includes(t.lastRun?.status)"
@@ -352,7 +427,7 @@ function action(t: any, kind: string) {
               :disabled="!t.lastRun.threadId"
               @click="navigate('chat', { thread: t.lastRun.threadId })"
             >
-              上次{{ stateLabel[t.lastRun.status] }} · {{ date(t.lastRun.createdAt) }}
+              上次{{ translateUI(stateLabel[t.lastRun.status]) }} · {{ date(t.lastRun.createdAt) }}
             </button>
           </div>
           <p v-if="t.lastRun?.error" class="failure">{{ t.lastRun.error }}</p>
@@ -393,7 +468,7 @@ function action(t: any, kind: string) {
             <td>{{ date(r.finishedAt, true) }}</td>
             <td>{{ duration(r.startedAt ? (r.finishedAt - r.startedAt) / 1000 : undefined) }}</td>
             <td :class="r.status === 'failed' ? 'danger' : 'positive'">
-              {{ stateLabel[r.status] }}
+              {{ translateUI(stateLabel[r.status]) }}
               <p v-if="r.error" :title="r.error" class="hint">{{ r.error }}</p>
             </td>
             <td><button v-if="r.threadId" @click="navigate('chat', { thread: r.threadId })">查看对话</button></td>
@@ -422,7 +497,7 @@ function action(t: any, kind: string) {
           <label>
             频率
             <select v-model="schedule.kind" @change="setFrequency">
-              <option v-for="(title, k) of frequencies" :value="k">{{ title }}</option>
+              <option v-for="(title, k) of frequencies" :value="k">{{ translateUI(title) }}</option>
             </select>
           </label>
           <label>
@@ -476,7 +551,7 @@ function action(t: any, kind: string) {
         <div v-if="['weekly', 'hourly'].includes(schedule.kind)" class="tools">
           <label class="check week" v-for="(name, i) in weekdays">
             <input type="checkbox" :value="i + 1" v-model="schedule.days" />
-            周{{ name }}
+            {{ translateUI('周' + name) }}
           </label>
           <span v-if="schedule.kind === 'hourly' && !schedule.days.length" class="hint">不限星期</span>
         </div>
@@ -542,20 +617,46 @@ function action(t: any, kind: string) {
           <div class="stack">
             <label v-if="owner" class="check">
               <input v-model="form.nativeTools" type="checkbox" @change="switchTools" />
-              使用本机工具
+              使用本机工具和技能
             </label>
-            <p class="hint" v-if="disablingNative">保存后将撤回授权并移除工具、知识库和连接器。任务将按普通对话运行。</p>
+            <p class="hint" v-if="disablingNative">
+              保存后将撤回授权并移除技能、工具、知识库和连接器。任务将按普通对话运行。
+            </p>
             <div v-if="form.nativeTools" class="stack callout">
-              <p>请指定支持工具的模型并使用严格沙盒。仅启用联网搜索、检索和所选连接器中已设为始终允许的工具。变更权限后需重新授权。</p>
-              <label class="check"><input v-model="form.tools" type="checkbox" value="web_search" />联网搜索</label>
-              <label class="check"><input v-model="form.tools" type="checkbox" value="search_knowledge_base" />检索知识库</label>
-              <select v-if="form.tools.includes('search_knowledge_base')" v-model="form.knowledgeId" :required="form.authorizeTools">
+              <p>选择模型并使用严格沙盒。可单独使用技能，也可加入联网搜索、检索和连接器中已设为始终允许的工具。</p>
+              <label>
+                任务技能
+                <select @change="addSkill" aria-label="添加任务技能">
+                  <option value="">选择要使用的技能</option>
+                  <option value="*">全部启用的技能</option>
+                  <option v-for="s of skillOptions" :key="s.name" :value="s.name">
+                    {{ s.name }} · {{ s.description.slice(0, 50) }}
+                  </option>
+                </select>
+                <input v-model="form.skills" placeholder="多个名称用逗号分隔，留空停用" />
+              </label>
+              <span class="hint">
+                技能文件、选择范围或工具配置变化后需重新授权。任务最多使用 64 个技能，合计 64 KiB。
+              </span>
+              <label class="check">
+                <input v-model="form.tools" type="checkbox" value="web_search" />
+                联网搜索
+              </label>
+              <label class="check">
+                <input v-model="form.tools" type="checkbox" value="search_knowledge_base" />
+                检索知识库
+              </label>
+              <select
+                v-if="form.tools.includes('search_knowledge_base')"
+                v-model="form.knowledgeId"
+                :required="form.authorizeTools"
+              >
                 <option value="">请选择知识库</option>
                 <option v-for="b in books" :value="b.id">{{ b.name }}</option>
               </select>
               <label class="check">
                 <input v-model="form.authorizeTools" type="checkbox" />
-                明确允许此任务无人值守调用所选工具，并允许向所选服务或外部模型发送参数、文档片段和结果。未勾选保存会撤回授权。
+                明确允许此任务无人值守使用所选技能与工具，并允许向所选服务或外部模型发送技能指令、参数、文档片段和结果。未勾选保存会撤回授权。
               </label>
             </div>
             <div v-if="connectors.length" class="tools">
@@ -591,7 +692,11 @@ function action(t: any, kind: string) {
               启用任务
             </label>
             <button class="secondary" @click="modal = false" :disabled="busy">取消</button>
-            <button class="primary" form="schedule-edit" :disabled="busy || !form.title.trim() || !form.prompt.trim()">
+            <button
+              class="primary"
+              form="schedule-edit"
+              :disabled="busy || !form.title.trim() || !form.prompt.trim()"
+            >
               保存任务
             </button>
           </div>

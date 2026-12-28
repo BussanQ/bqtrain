@@ -20,6 +20,7 @@ import (
 // Captured once per request. Neither a settings change nor a redirect can
 // select a different provider or carry Hub credentials to ModelScope.
 type modelOrigin struct {
+	transport                             string
 	source, endpoint, repo, token, mirror string
 	dataset                               bool
 }
@@ -38,6 +39,12 @@ func (s *Service) modelOrigin(r *http.Request, repo, expected string) (modelOrig
 func (s *Service) hubOrigin(r *http.Request, repo, expected string, dataset bool) (modelOrigin, error) {
 	if !validRepo(repo) {
 		return modelOrigin{}, errors.New("无效仓库 ID")
+	}
+	if s.member != nil && !dataset {
+		grant, e := s.member.grant()
+		if e != nil || !grant.allowsModel("", repo) {
+			return modelOrigin{}, noAccess
+		}
 	}
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
@@ -142,7 +149,8 @@ func snapshotFiles(x manifest) []file {
 	rootWeights := false
 	for _, f := range x.Siblings {
 		names[f.Name] = true
-		if !strings.Contains(f.Name, "/") && (strings.HasSuffix(f.Name, ".safetensors") || strings.HasPrefix(f.Name, "pytorch_model") && strings.HasSuffix(f.Name, ".bin")) {
+		if !strings.Contains(f.Name, "/") &&
+			(strings.HasSuffix(f.Name, ".safetensors") || strings.HasPrefix(f.Name, "pytorch_model") && strings.HasSuffix(f.Name, ".bin")) {
 			rootWeights = true
 		}
 	}
@@ -155,13 +163,17 @@ func snapshotFiles(x manifest) []file {
 		if strings.HasPrefix(path.Base(n), "._") || strings.HasSuffix(n, ".bin.index.json.bak") {
 			continue
 		}
-		if rootWeights && (gguf(n) || dir == "onnx" || dir == "openvino" || dir == "mlx" || strings.HasSuffix(n, ".onnx")) {
+		if rootWeights &&
+			(gguf(n) || dir == "onnx" || dir == "openvino" || dir == "mlx" || strings.HasSuffix(n, ".onnx")) {
 			continue
 		}
-		if primary && (dir == "original" || dir == "metal" || dir == "coreml" || strings.HasPrefix(n, "consolidated") || strings.HasPrefix(n, "tf_model") || strings.HasPrefix(n, "flax_model") || n == "rust_model.ot" || n == "pytorch_model.bin" || n == "pytorch_model.bin.index.json" || strings.HasPrefix(n, "pytorch_model-") && strings.HasSuffix(n, ".bin") || names["config.json"] && precisions[dir]) {
+		if primary &&
+			(dir == "original" || dir == "metal" || dir == "coreml" || strings.HasPrefix(n, "consolidated") || strings.HasPrefix(n, "tf_model") || strings.HasPrefix(n, "flax_model") || n == "rust_model.ot" || n == "pytorch_model.bin" || n == "pytorch_model.bin.index.json" || strings.HasPrefix(n, "pytorch_model-") && strings.HasSuffix(n, ".bin") || names["config.json"] && precisions[dir]) {
 			continue
 		}
-		if (names["model_index.json"] || names["modular_model_index.json"]) && (strings.HasSuffix(n, ".bin") || strings.HasSuffix(n, ".pt") || strings.HasSuffix(n, ".ckpt")) && names[strings.TrimSuffix(n, path.Ext(n))+".safetensors"] {
+		if (names["model_index.json"] || names["modular_model_index.json"]) &&
+			(strings.HasSuffix(n, ".bin") || strings.HasSuffix(n, ".pt") || strings.HasSuffix(n, ".ckpt")) &&
+			names[strings.TrimSuffix(n, path.Ext(n))+".safetensors"] {
 			continue
 		}
 		out = append(out, f)
@@ -272,7 +284,9 @@ func validateIndices(root *os.Root, folder, rev string, files []file, staged map
 			return errors.New("模型索引无效")
 		}
 		for _, weight := range idx.Weights {
-			if !safeFile(weight) || strings.Contains(f.Name, ".safetensors.index") && !strings.HasSuffix(weight, ".safetensors") || !byName[path.Join(path.Dir(f.Name), weight)] {
+			if !safeFile(weight) ||
+				strings.Contains(f.Name, ".safetensors.index") && !strings.HasSuffix(weight, ".safetensors") ||
+				!byName[path.Join(path.Dir(f.Name), weight)] {
 				return errors.New("模型索引引用了缺失或无效的权重分片")
 			}
 		}
@@ -293,7 +307,8 @@ func validateSnapshot(files []file, dataset bool) error {
 	for _, f := range files {
 		name := strings.ToLower(f.Name)
 		badWeights := !dataset && (gguf(f.Name) && f.Size < 24 || f.Size == 0 && modelWeightExt(f.Name) != "")
-		if !safeFile(f.Name) || seen[name] || badWeights || f.Size < 0 || f.Size > 1<<42 || f.LFS.SHA256 != "" && !hashRE.MatchString(f.LFS.SHA256) {
+		if !safeFile(f.Name) || seen[name] || badWeights || f.Size < 0 || f.Size > 1<<42 ||
+			f.LFS.SHA256 != "" && !hashRE.MatchString(f.LFS.SHA256) {
 			return errors.New("仓库文件名、大小或校验信息异常")
 		}
 		seen[name] = true
@@ -322,7 +337,8 @@ func validateSnapshot(files []file, dataset bool) error {
 			if count > 1 {
 				base := strings.TrimSuffix(a[1], "-")
 				base = strings.TrimSuffix(base, a[4])
-				if (path.Base(base) == "model" && a[4] == ".safetensors" || path.Base(base) == "pytorch_model" && a[4] == ".bin") && !seen[base+a[4]+".index.json"] {
+				if (path.Base(base) == "model" && a[4] == ".safetensors" || path.Base(base) == "pytorch_model" && a[4] == ".bin") &&
+					!seen[base+a[4]+".index.json"] {
 					return errors.New("分片权重缺少索引")
 				}
 			}
@@ -365,7 +381,8 @@ func scopeInput(m M) (string, []string, error) {
 		}
 		files = append(files, name)
 	}
-	if (scope != "") != (len(files) > 0) || strings.HasPrefix(q, "@") && scope == "" || str(m, "engram_precision") != "" && (q == "" || scope != "") {
+	if (scope != "") != (len(files) > 0) || strings.HasPrefix(q, "@") && scope == "" ||
+		str(m, "engram_precision") != "" && (q == "" || scope != "") {
 		return "", nil, errors.New("请同时指定文件列表和下载范围")
 	}
 	return q, files, nil
@@ -374,7 +391,30 @@ func scopeInput(m M) (string, []string, error) {
 // Dataset transfers are handled with the other native workspace routes.
 func ModelTransfer(p string) bool {
 	switch strings.TrimPrefix(p, "/api/") {
-	case "settings/hub", "settings/hub/source", "settings/hugging-face-token", "health", sttRoute, sttRoute + "/cancel", sttRoute + "-status", "hub/download-history", "hub/download", "hub/download/cancel", "hub/active-downloads", "hub/download-status", "hub/transport-status", "hub/download-progress", "hub/gguf-download-progress", "hub/gguf-variants", "hub/models-folder", "hub/checkpoint-update", "models/download-progress", "models/browse-folders", "settings/download-transport", "settings/download-speed-limit", "hub/cached-models", "hub/cached-gguf":
+	case "settings/hub",
+		"settings/hub/source",
+		"settings/hugging-face-token",
+		"health",
+		sttRoute,
+		sttRoute + "/cancel",
+		sttRoute + "-status",
+		"hub/download-history",
+		"hub/download",
+		"hub/download/cancel",
+		"hub/active-downloads",
+		"hub/download-status",
+		"hub/transport-status",
+		"hub/download-progress",
+		"hub/gguf-download-progress",
+		"hub/gguf-variants",
+		"hub/models-folder",
+		"hub/checkpoint-update",
+		"models/download-progress",
+		"models/browse-folders",
+		"settings/download-transport",
+		"settings/download-speed-limit",
+		"hub/cached-models",
+		"hub/cached-gguf":
 		return true
 	}
 	return strings.HasPrefix(p, "/api/hub/modelscope/api/") || strings.HasPrefix(p, "/api/hub/proxy/native/")
@@ -433,7 +473,8 @@ func (s *Service) preflight(r *http.Request, repo, q string, update, dataset boo
 		if update {
 			rev := ""
 			for _, row := range s.inventory() {
-				if row.repo == repo && (v.Get("load_path") == row.path || v.Get("load_path") == repo && row.cache == base) {
+				if row.repo == repo &&
+					(v.Get("load_path") == row.path || v.Get("load_path") == repo && row.cache == base) {
 					rev = filepath.Base(snapshotRoot(join(row.path, "config.json")))
 					break
 				}
@@ -447,7 +488,11 @@ func (s *Service) preflight(r *http.Request, repo, q string, update, dataset boo
 		if e != nil {
 			return nil, e
 		}
-		result["hub_source"], result["revision"], result["expected_bytes"], result["file_count"] = o.source, x.SHA, planSize(files), len(files)
+		result["hub_source"], result["revision"], result["expected_bytes"], result["file_count"] = o.source, x.SHA, planSize(
+			files,
+		), len(
+			files,
+		)
 		for _, f := range files {
 			for _, p := range []string{join(base, ".bq-part", partialName(o.endpoint, x.SHA, f)), join(base, "blobs", f.LFS.SHA256+".incomplete")} {
 				if st, err := os.Lstat(p); err == nil && st.Mode().IsRegular() && st.Size() > 0 && st.Size() <= f.Size {

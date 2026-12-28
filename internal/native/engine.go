@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"os"
 	"regexp"
-	"runtime"
 	"strconv"
 	"strings"
 
@@ -133,29 +132,29 @@ func (s *Service) engine(r *http.Request, p string, m M) (any, error) {
 	if !s.owner() {
 		return nil, noAccess
 	}
-	if p == "llama/backend" {
-		if r.Method == "POST" {
-			choice := str(m, "backend")
-			if choice != "auto" && choice != "cpu" {
-				return nil, errors.New("不支持此后端")
-			}
-			if e := s.set("bq_llama_backend", choice); e != nil {
-				return nil, e
-			}
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			return M{"started": true, "job": M{"state": "complete", "message": "重新加载模型后生效", "reload_required": len(s.models) > 0}}, nil
+	switch p {
+	case "llama/backend":
+		return s.llamaBackends(r, m)
+	case "llama/update/cancel":
+		if r.Method != "POST" || s.member != nil {
+			return nil, noAccess
 		}
-		choice := s.get("bq_llama_backend", "auto")
-		backend := "cpu"
-		if runtime.GOOS == "darwin" && runtime.GOARCH == "arm64" {
-			backend = "metal"
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.cancelLlama == nil || str(s.update, "id") != str(m, "id") {
+			return nil, errors.New("任务已经结束，请刷新状态")
 		}
-		options := []M{{"backend": "auto", "available": true, "applies_to_host": true, "resolved_backend": backend}, {"backend": "cpu", "available": true, "applies_to_host": true}}
-		if choice == "cpu" {
-			backend = "cpu"
+		s.cancelLlama()
+		return M{"cancelled": true}, nil
+	case "llama/rollback":
+		if r.Method != "POST" || s.member != nil || m["confirmed"] != true {
+			return nil, noAccess
 		}
-		return M{"backend": backend, "supported": true, "backend_request": choice, "selection_applied": true, "options": options}, nil
+		item := hostenv.PreviousLlama(s.root)
+		if item == nil || str(m, "id") != item.ID {
+			return nil, errors.New("没有可恢复的版本")
+		}
+		return s.queueLlama(hostenv.Release{Tag: item.Tag}, "auto", item.ID)
 	}
 	if p != "llama/update-status" && p != "llama/update" && p != "llama/update-changelog" {
 		return nil, pass
@@ -184,34 +183,26 @@ func (s *Service) engine(r *http.Request, p string, m M) (any, error) {
 	if p == "llama/update-changelog" {
 		return M{"changes": []M{{"summary": release.Notes}}, "release_url": release.URL}, nil
 	}
+	requested, _ := s.llamaRequest()
+	builds := release.Builds()
+	compatible := true
+	if len(builds) > 0 {
+		if chosen, ok := hostenv.ChooseLlamaBuild(builds, requested, s.training.device); ok {
+			release = release.WithBuild(chosen)
+		} else {
+			compatible = false
+		}
+	} else if requested != "auto" && requested != "cpu" && requested != release.Backend && release.Tag != "" {
+		compatible = false
+	}
 	if p == "llama/update" {
-		s.settingsMu.Lock()
-		defer s.settingsMu.Unlock()
-		if !s.owner() {
-			return nil, noAccess
+		if expected := str(m, "version"); expected != "" && expected != release.Tag {
+			return nil, errors.New("引擎版本已改变，请刷新后确认")
 		}
-		if _, src := hostenv.LlamaDir(s.root, s.llamaConfig()); src == "selected" {
-			return nil, errors.New("请先切换为自动查找，再安装独立版本。指定目录不会被覆盖")
+		if !compatible || release.Asset.URL == "" {
+			return nil, errors.New("当前版本没有所选后端的完整安装包")
 		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if s.update["state"] == "running" {
-			return nil, errors.New("正在更新")
-		}
-		s.update = M{"state": "running", "message": "正在下载并验证 " + release.Tag}
-		s.wg.Add(1)
-		go func() {
-			defer s.wg.Done()
-			e := hostenv.Deploy(s.ctx, s.root, release, true, s.log)
-			s.mu.Lock()
-			defer s.mu.Unlock()
-			if e != nil {
-				s.update = M{"state": "error", "error": e.Error()}
-			} else {
-				s.update = M{"state": "complete", "message": "已启用 " + release.Tag, "reload_required": len(s.models) > 0}
-			}
-		}()
-		return M{"started": true, "job": s.update}, nil
+		return s.queueLlama(release, "", "")
 	}
 	dir, src := s.engineDir()
 	if src == "selected" {
@@ -241,15 +232,36 @@ func (s *Service) engine(r *http.Request, p string, m M) (any, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	installed, _ := strconv.Atoi(strings.TrimPrefix(s.version, "b"))
-	latest, _ := strconv.Atoi(strings.TrimPrefix(release.Tag, "b"))
+	audio, whisper := s.speechReleases()
+	from := hostenv.LlamaBackend(dir)
+	newer := hasNewerLlama(s.version, release.Tag)
+	migration := compatible && src == "private" && release.Backend != "" && requested != "cpu" && from != "" &&
+		from != release.Backend
+	var prior *hostenv.LlamaInstall
+	if src == "private" {
+		prior = hostenv.PreviousLlama(s.root)
+	}
 	return M{
-		"directory": dir, "source": src,
-		"supported":         src != "selected",
+		"directory": dir, "source": src, "audio": audio, "whisper": whisper,
+		"supported":                   src != "selected" && compatible,
+		"backend_migration_available": migration, "from_backend": from, "to_backend": release.Backend, "previous": prior,
 		"installed_tag":     s.version,
 		"latest_tag":        release.Tag,
-		"update_available":  src != "selected" && latest > installed,
-		"update_size_bytes": release.Asset.Size,
+		"update_available":  src != "selected" && newer && compatible,
+		"update_size_bytes": release.Size(),
 		"job":               s.update,
 	}, nil
+}
+func hasNewerLlama(installed, latest string) bool {
+	if latest == "" || latest == installed {
+		return false
+	}
+	number := func(tag string) int {
+		v, _, _ := strings.Cut(strings.TrimPrefix(tag, "b"), "-")
+		n, _ := strconv.Atoi(v)
+		return n
+	}
+	now, next := number(installed), number(latest)
+	return next > now ||
+		next > 0 && next == now && strings.Contains(latest, "-mix-") && strings.Contains(installed, "-mix-")
 }

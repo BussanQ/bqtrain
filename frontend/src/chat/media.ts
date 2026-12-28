@@ -9,6 +9,9 @@ export interface MediaRecord {
   prompt: string
   model: string
   created_at: string
+  cell?: { index: number; x: string | number; y?: string | number }
+  layer_index?: number
+  detail_count?: number
   pinned?: boolean
   archived?: boolean
   width?: number
@@ -20,9 +23,21 @@ export interface MediaRecord {
   steps?: number
   guidance?: number
   seed?: number
+  group_id?: string
+  group_count?: number
+  group_index?: number
+  role?: string
+  source?: { input_id?: string; clip_id?: string; voice_id?: string }
   workflow?: string
   sampler?: string
   schedule_type?: string
+  guidance_2?: number
+  flow_shift?: number
+  audio_flow_shift?: number
+  has_audio?: boolean
+  enable_sound?: boolean
+  continuation_keep?: 'first' | 'last'
+  reference_image_size?: 'match' | 'max'
   settings?: Record<string, unknown>
 }
 export interface CatalogItem {
@@ -30,13 +45,43 @@ export interface CatalogItem {
   kind: Medium
   display_name: string
   family: string
+  engine?: string
   task?: string
   size_bytes?: number
   downloaded?: boolean
   unsupported_reason?: string
   workflows?: string[]
+  voices?: string[]
+  variants?: string[]
+  available?: boolean
+  downloaded_variants?: string[]
+}
+export interface RenderTuning {
+  gpu_ids: number[]
+  attention_backend: string
+  transformer_quant: string
+  text_encoder_quant: string
+  lora_fuse: string
+  speed_mode: string
+  transformer_cache: string
+  transformer_cache_threshold: number
+}
+export function defaultTuning(): RenderTuning {
+  return {
+    gpu_ids: [],
+    attention_backend: 'auto',
+    transformer_quant: 'auto',
+    text_encoder_quant: 'auto',
+    lora_fuse: 'auto',
+    speed_mode: 'off',
+    transformer_cache: 'off',
+    transformer_cache_threshold: 0.05,
+  }
 }
 export interface RenderStatus {
+  cards?: { index: number; name: string; free_gb?: number }[]
+  tuning?: Partial<RenderTuning>
+  backend?: string
   loaded: boolean
   repo_id?: string
   display_repo_id?: string
@@ -47,6 +92,8 @@ export interface RenderStatus {
   engine?: string
   dtype?: string
   resident_mib?: number
+  h3_task?: 'fl2va' | 'ref2va'
+  memory_mode?: string
   supports_guidance?: boolean
   supports_live_preview?: boolean
   supports_negative_prompt?: boolean
@@ -61,11 +108,18 @@ export interface RenderStatus {
     default_resolution?: number[]
     resolution_presets?: number[][]
     resolution_multiple?: number
+    frame_step?: number
+    min_num_frames?: number
+    max_num_frames?: number
   }
   load_notice?: string
   prompt_hint?: string
 }
 export interface Progress {
+  can_end_sequence?: boolean
+  end_requested?: boolean
+  grid_index?: number
+  grid_total?: number
   phase?: string
   error?: string
   fraction?: number
@@ -82,6 +136,8 @@ export interface Progress {
   bytes_total?: number
 }
 export interface QueueJob {
+  can_end_sequence?: boolean
+  end_requested?: boolean
   id?: string
   video_id?: string
   status: string
@@ -93,6 +149,13 @@ export interface QueueJob {
   error?: string
 }
 export interface Plan {
+  memory?: {
+    estimated_bytes: number
+    available_bytes: number
+    exceeds: boolean
+    source: string
+    can_override: boolean
+  }
   revision?: string
   hub_source?: string
   entries: { repo_id: string; bytes: number; files?: string[] }[]
@@ -106,6 +169,9 @@ export const galleryPath = (kind: Medium, id: string) => mediaPath(kind) + '/gal
 export const assetPath = (kind: Medium, id: string) => galleryPath(kind, id) + '/file'
 export const phaseLabels: Record<string, string> = {
   ready: '就绪',
+  detail: '局部修复',
+  segment: '正在检测选区',
+  upscale: '正在放大',
   error: '错误',
   loading: '加载中',
   queued: '已排队',
@@ -149,13 +215,18 @@ export function subtitleTime(value: number) {
   )
 }
 
-export function serializeSrt(segments: { start: number; end: number; text: string }[]) {
+export function serializeSrt(segments: { start: number; end: number; text: string }[], vtt = false) {
+  const stamp = (n: number) => (vtt ? subtitleTime(n).replace(',', '.') : subtitleTime(n))
   return (
+    (vtt ? 'WEBVTT\n\n' : '') +
     segments
-      .map((s, i) =>
-        [String(i + 1), subtitleTime(s.start) + ' --> ' + subtitleTime(s.end), s.text.trim()].join('\n')
-      )
-      .join('\n\n') + '\n'
+      .map((s, i) => {
+        let text = s.text.trim().replace(/\r?\n(?:[ \t]*\r?\n)+/g, '\n')
+        if (vtt) text = text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+        return [String(i + 1), stamp(s.start) + ' --> ' + stamp(s.end), text].join('\n')
+      })
+      .join('\n\n') +
+    '\n'
   )
 }
 

@@ -97,7 +97,7 @@ def export_adapter(source, dest, adapter, opts, converter):
         subprocess.run(cmd, check=True)
 
 
-def mlx_export(source, dest, adapter, kind, native_gguf):
+def mlx_export(source, dest, adapter, kind, native_gguf, reviewed=False):
     import mlx.core as mx
     from apple import save_weights
     from mlx.utils import tree_flatten, tree_unflatten
@@ -106,7 +106,7 @@ def mlx_export(source, dest, adapter, kind, native_gguf):
     from mlx_lm.utils import dequantize_model, quantize_model
 
     base = adapter.get("model") or str(source)
-    model, tok, cfg = load(base, return_config=True, trust_remote_code=False)
+    model, tok, cfg = load(base, return_config=True, trust_remote_code=reviewed and str(base) == str(source))
     if adapter and kind != "base":
         if adapter.get("load_in_4bit") and not cfg.get("quantization"):
             model, cfg = quantize_model(model, cfg, 64, 4)
@@ -211,7 +211,7 @@ def torch_export(source, dest, adapter, kind, opts, cuda, task):
             load_in_4bit=load_options.get("load_in_4bit", False),
             offload_layers=load_options.get("offload_layers", 0),
             max_seq_length=load_options.get("max_seq_length", 2048),
-            trust_remote_code=False,
+            trust_remote_code=bool(opts.get("_reviewed") and str(base) == str(source)),
         )
         if kind == "gguf":
             model.save_pretrained_gguf(
@@ -235,7 +235,12 @@ def torch_export(source, dest, adapter, kind, opts, cuda, task):
         "embedding": tf.AutoModel,
         "text": tf.AutoModelForCausalLM,
     }[task]
-    model = loader.from_pretrained(base, trust_remote_code=False, use_safetensors=True, dtype="auto")
+    model = loader.from_pretrained(
+        base,
+        trust_remote_code=bool(opts.get("_reviewed") and str(base) == str(source)),
+        use_safetensors=True,
+        dtype="auto",
+    )
     if adapter and kind != "base":
         # PEFT's safe_merge casts the delta to the base dtype before
         # addition. Use the normal single-rounding merge, then validate the
@@ -252,7 +257,9 @@ def torch_export(source, dest, adapter, kind, opts, cuda, task):
     if kind != "base" and (source / "tokenizer_config.json").is_file():
         if processor is tf.AutoTokenizer or (source / "processor_config.json").is_file():
             assets = str(source)
-    tok = processor.from_pretrained(assets, trust_remote_code=False)
+    tok = processor.from_pretrained(
+        assets, trust_remote_code=bool(opts.get("_reviewed") and str(assets) == str(source))
+    )
     if prune:
         from samples import dataset
 
@@ -340,9 +347,10 @@ def export(c, backend):
             return {"saved": True}
         if kind not in ("merged", "base") or backend == "cpu" or (kind == "base" and adapter):
             raise ValueError("结构化决策模型支持原始适配器和合并权重导出")
-        from decision import save_decision
+        from decision import save_decision, standalone_laya
         from unsloth import FastDecisionModel
 
+        standalone_laya(required=(source / "kev_head.safetensors").is_file())
         model, tok = FastDecisionModel.from_pretrained(
             model_name=str(source),
             local_files_only=True,
@@ -368,7 +376,7 @@ def export(c, backend):
 
             with TemporaryDirectory(dir=Path.cwd()) as temp:
                 merged = Path(temp)
-                mlx_export(source, merged, adapter, kind, False)
+                mlx_export(source, merged, adapter, kind, False, opts.get("_reviewed", False))
                 torch_export(merged, dest, {}, kind, opts, False, task)
         elif (
             backend == "mlx"
@@ -382,6 +390,7 @@ def export(c, backend):
                 adapter,
                 kind,
                 kind == "gguf" and not (converter / "convert_hf_to_gguf.py").is_file(),
+                opts.get("_reviewed", False),
             )
         else:
             torch_export(source, dest, adapter, kind, opts, backend == "cuda", task)

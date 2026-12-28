@@ -60,13 +60,11 @@ module.exports = async function verifyWorkspace(page, state, requests, errors) {
   for (const name of ['分层抽样', '问答数据', '摘要提取', '编程练习', '回答评分']) {
     await template(name)
     if (name === '摘要提取') {
-      await dialog
-        .locator('input[type=file]')
-        .setInputFiles({
-          name: '文档.md',
-          mimeType: 'text/markdown',
-          buffer: Buffer.from('项目使用本地 Go 服务生成数据。'),
-        })
+      await dialog.locator('input[type=file]').setInputFiles({
+        name: '文档.md',
+        mimeType: 'text/markdown',
+        buffer: Buffer.from('项目使用本地 Go 服务生成数据。'),
+      })
       await btn('应用种子')
     }
     if (name !== '分层抽样') {
@@ -97,9 +95,23 @@ module.exports = async function verifyWorkspace(page, state, requests, errors) {
   console.log('historical dataset after changing active recipe passed')
   await btn('关闭')
   await rail('项目')
+  await click('新建文件夹')
+  await dialog.getByLabel('文件夹名称').fill('课程')
+  await btn('保存')
+  await click('新建子文件夹')
+  await dialog.getByLabel('文件夹名称').fill('课程实验')
+  await btn('保存')
+  await page.getByRole('button', { name: '重命名或移动' }).waitFor()
   await click('新建项目')
   await page.getByPlaceholder('例如 课程助手').fill('临时项目')
   await btn('保存')
+  await page.getByTitle('所有项目').click()
+  const project = (p) => page.locator('.card').filter({ hasText: p }).first()
+  const sample = project('临时项目')
+  await sample.getByTitle('置顶项目').click()
+  await sample.getByTitle('取消置顶').waitFor()
+  await sample.locator('select').selectOption({ label: '课程' })
+  await sample.locator('button.tile').click()
   await click('文件')
   await click('新建文本')
   await page.getByPlaceholder('说明.md').fill('hello.md')

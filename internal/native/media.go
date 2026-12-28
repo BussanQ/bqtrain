@@ -12,6 +12,8 @@ import (
 // Keep media sessions separate from the chat inference engine. A provider
 // request must never load, replace or cancel a chat model.
 type mediaState struct {
+	api     visualAPIState
+	helpers map[string]*visualAssistant
 	restyle restyleJob
 	files   sync.Mutex
 	gpu     chan struct{}
@@ -23,11 +25,15 @@ type mediaState struct {
 }
 
 func (s *Service) initMedia() error {
+	if _, e := s.db.Exec(dictationDDL); e != nil {
+		return e
+	}
 	s.media.gpu = make(chan struct{}, 1)
 	s.media.queues = map[string]*mediaQueue{"image": {}, "video": {}}
 	s.media.running = make(map[string]context.CancelFunc)
 	s.media.models = map[string]mediaModel{}
 	s.media.loads = map[string]*mediaLoad{}
+	s.media.helpers = map[string]*visualAssistant{"segment": {}, "prompt-upsampler": {}, "upscale": {}}
 	return nil
 }
 
@@ -39,14 +45,16 @@ func (s *Service) mediaBusy() bool {
 
 func mediaRoute(p string) bool {
 	switch p {
-	case "models/diffusion-loras", "models/diffusion-controlnets":
+	case "models/diffusion-loras", "models/diffusion-controlnets", "models/diffusion-embeddings":
 		return true
 	}
 	if strings.HasPrefix(p, "providers/") {
 		_, rest, ok := strings.Cut(strings.TrimPrefix(p, "providers/"), "/")
 		return ok && (rest == "voices" || rest == "speech-models")
 	}
-	return strings.HasPrefix(p, "inference/media/") || strings.HasPrefix(p, "inference/audio/") || strings.HasPrefix(p, "inference/video/") || strings.HasPrefix(p, "inference/images/")
+	return strings.HasPrefix(p, "inference/media/") || strings.HasPrefix(p, "inference/audio/") ||
+		strings.HasPrefix(p, "inference/video/") ||
+		strings.HasPrefix(p, "inference/images/")
 }
 
 var errMediaRoute = errors.New("无效的媒体请求")
@@ -67,6 +75,9 @@ func (s *Service) mediaHTTP(w http.ResponseWriter, r *http.Request, p string, m 
 }
 
 func (s *Service) handleMedia(w http.ResponseWriter, r *http.Request, p string, m M) (any, error) {
+	if p == cosmosBase || strings.HasPrefix(p, cosmosBase+"/") {
+		return s.cosmosGuard(r, p, m)
+	}
 	switch p {
 	case sttRoute, sttRoute + "/cancel", sttRoute + "-status":
 		return s.speechTransfer(r, p, m)
@@ -78,7 +89,20 @@ func (s *Service) handleMedia(w http.ResponseWriter, r *http.Request, p string, 
 		case "inference/media/catalog":
 			return s.mediaCatalog(false), nil
 		case "inference/media/engines":
-			return mediaEngines(), nil
+			info := mediaEngines()
+			info["whisper-cli"] = s.sttBinary("gguf") != ""
+			info["audiocpp_cli"] = s.audioCLI() != ""
+			info["llama-mtmd-cli"] = s.mtmdCLI() != ""
+			info["计算环境"] = s.TrainingPython() != ""
+			for k, v := range s.cpuVideoSettings() {
+				info[k] = v
+			}
+			return info, nil
+		case "models/diffusion-embeddings":
+			if r.Context().Value(limitedRemoteKey{}) == true {
+				return nil, noAccess
+			}
+			return s.mediaEmbeddings(), nil
 		case "models/diffusion-loras", "models/diffusion-controlnets":
 			return s.mediaAdapters(strings.HasSuffix(p, "controlnets")), nil
 		}
@@ -91,10 +115,22 @@ func (s *Service) handleMedia(w http.ResponseWriter, r *http.Request, p string, 
 		return nil, errMediaRoute
 	}
 	if kind == "images" {
+		if key, action, _ := strings.Cut(path, "/"); key == "segment" || key == "prompt-upsampler" || key == "upscale" {
+			return s.mediaAssist(r, key, action, m)
+		}
 		kind = "image"
+	}
+	if kind == "image" && path == "batching/race" || kind == "video" && path == "fused-guidance/race" {
+		return s.compareRendering(r, kind, m)
+	}
+	if kind != "audio" && path == "presets" {
+		return s.visualPresets(r, kind, m)
 	}
 	if collection, tail, _ := strings.Cut(path, "/"); collection == "gallery" {
 		return s.mediaCollection(w, r, kind, tail, m)
+	}
+	if kind == "video" && strings.HasPrefix(path, "restyle/setup") {
+		return s.transferSetup(r, path, m)
 	}
 	if kind == "video" && (path == "restyle" || strings.HasPrefix(path, "restyle/")) {
 		return s.mediaRestyle(w, r, strings.TrimPrefix(strings.TrimPrefix(path, "restyle"), "/"))

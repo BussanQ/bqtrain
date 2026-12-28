@@ -3,6 +3,7 @@ export interface Reference {
   documentId?: string
   downloadable?: boolean
   url?: string
+  thumbnail?: string
   filename: string
   page?: number
   score?: number

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, ref } from 'vue'
 import { Archive, LoaderCircle, RotateCw, Save, Trash2 } from 'lucide-vue-next'
 import { api, confirmAction, notify } from '../api'
@@ -115,7 +116,7 @@ async function remove() {
       </button>
     </div>
     <template v-if="open">
-      <p v-if="error" class="ft-error">{{ error }}</p>
+      <p v-if="error" class="ft-error">{{ translateUI(error) }}</p>
       <template v-if="saved">
         <p class="ft-note">此处仅同步 BQTrain 支持的模型与训练参数。完整配置可在页面上方的「训练预设」中保存。</p>
         <div class="ft-row">

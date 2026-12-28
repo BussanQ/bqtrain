@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import {
   ArrowDownToLine,
@@ -195,7 +196,7 @@ onActivated(() => {
     <nav class="tabs" aria-label="数据集">
       <button v-for="item in tabs" :key="item.id" :class="{ chosen: item.id === tab }" @click="tab = item.id">
         <component :is="item.icon" :size="15" />
-        {{ item.label }}
+        {{ translateUI(item.label) }}
         <em v-if="item.id === 'local' && rows.length">{{ rows.length }}</em>
         <em v-if="item.id === 'downloads' && working.length">{{ working.length }}</em>
       </button>
@@ -230,7 +231,9 @@ onActivated(() => {
         <div class="empty upload">
           <div class="empty-mark"><Upload :size="22" /></div>
           <h3>将数据文件拖到这里</h3>
-          <p>支持 {{ datasetTypeLabel(nativeOwner()) }}。上传后可以查看样本和字段，再选择训练格式。</p>
+          <p>
+            支持 {{ translateUI(datasetTypeLabel(nativeOwner())) }}。上传后可以查看样本和字段，再选择训练格式。
+          </p>
           <button class="primary" @click="choose()">选择文件</button>
         </div>
         <div class="options">

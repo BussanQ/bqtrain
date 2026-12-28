@@ -3,8 +3,13 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { AlertCircle, ArrowDownToLine, ArrowUpRight, Cpu, Info, MemoryStick, RefreshCw } from 'lucide-vue-next'
 import { api, confirmAction, engine, external, notify, navigate, pick, refreshState, route } from '../api'
 import { errorText, size } from './catalog'
+import { label, diagnostic } from '../words'
 
+import { remote } from '../web'
 import NativeEngines from './NativeEngines.vue'
+import ManagedEngines from './ManagedEngines.vue'
+import type { RuntimeStatus } from './managed'
+const additional = ref<RuntimeStatus[]>([])
 import { localOwner, trackEngineWrite, pendingEngineWrites } from './engineChoice'
 
 import './catalog.css'
@@ -53,6 +58,9 @@ async function llamaPath(save = false) {
 }
 const expanded = ref(false)
 interface Job {
+  id?: string
+  bytes_done?: number
+  bytes_total?: number
   state: string
   phase?: string
   message?: string
@@ -72,6 +80,7 @@ interface Llama {
   update_available: boolean
   update_size_bytes?: number
   backend_migration_available?: boolean
+  previous?: { id: string; tag: string; backend: string }
   from_backend?: string
   to_backend?: string
   job: Job
@@ -79,6 +88,10 @@ interface Llama {
   whisper?: { installed_tag?: string; latest_tag?: string }
 }
 interface Backend {
+  channel?: string
+  catalog?: string
+  version?: string
+  custom?: boolean
   backend?: string
   env_backend?: string
   reason?: string
@@ -92,6 +105,7 @@ interface Backend {
     unavailable_detail?: string
     resolved_backend?: string
     download_size_bytes?: number
+    files?: string[]
   }[]
 }
 interface Budget {
@@ -103,6 +117,7 @@ interface Budget {
   is_stored: boolean
 }
 interface Memory {
+  allow_oversized_load?: boolean
   keep_resident: boolean
   no_ram_reserve: boolean
   mlock_active: boolean
@@ -126,6 +141,42 @@ const llamaError = ref('')
 const changeLog = ref<{ changes: { summary: string }[]; release_url?: string; error?: string }>()
 const options = computed(() => backend.value?.options.filter((v) => v.applies_to_host) || [])
 const selected = computed(() => options.value.find((v) => v.backend === choice.value))
+const differentSource = computed(() => backend.value?.catalog !== backend.value?.channel)
+async function switchCatalog() {
+  const source = backend.value?.channel === 'unslothai' ? 'ggml-org' : 'unslothai'
+  llamaError.value = ''
+  try {
+    await readBackend(differentSource.value ? '?local_only=true' : '?catalog=' + source + '&force_refresh=true')
+  } catch (e) {
+    llamaError.value = errorText(e)
+  }
+}
+async function manageRelease(rollback: boolean) {
+  const previous = llama.value?.previous
+  const job = llama.value?.job
+  if (
+    rollback &&
+    (!previous ||
+      !(await confirmAction(label('恢复之前验证的引擎版本？重新加载模型后生效。') + ' ' + previous.tag)))
+  )
+    return
+  if (!rollback && (!job?.id || !(await confirmAction('取消下载并保留当前引擎？')))) return
+  llamaBusy.value = true
+  try {
+    await trackEngineWrite(
+      api(
+        rollback ? '/api/llama/rollback' : '/api/llama/update/cancel',
+        rollback ? { id: previous?.id, confirmed: true } : { id: job?.id }
+      )
+    )
+    await check(false)
+  } catch (e) {
+    llamaError.value = errorText(e)
+  } finally {
+    llamaBusy.value = false
+    schedule()
+  }
+}
 const changing = computed(() => llama.value?.job.state === 'running' || llamaBusy.value)
 const checkingBackend = ref(false)
 let timer: number | undefined
@@ -158,14 +209,14 @@ async function save() {
   if (stopped) return
   settingsBusy.value = true
   try {
-    const { keep_resident, no_ram_reserve } = memory.value
+    const { keep_resident, no_ram_reserve, allow_oversized_load } = memory.value
     const base = engine.value?.base
     const owner = localOwner()
     const sameSession = () => base === engine.value?.base && owner === localOwner()
     const mode = multi.value
     const fractionValue = auto.value ? null : fraction.value / 100
     async function persist() {
-      await api('/api/settings/model-memory', { keep_resident, no_ram_reserve }, 'PUT')
+      await api('/api/settings/model-memory', { keep_resident, no_ram_reserve, allow_oversized_load }, 'PUT')
       if (!sameSession()) return
       await api('/api/settings/vram-budget', { fraction: fractionValue }, 'PUT')
       if (sameSession() && original.value !== mode) await api('/api/settings/multi-model', { mode }, 'PUT')
@@ -185,13 +236,21 @@ async function readBackend(suffix = '') {
   try {
     const value = await api<Backend>('/api/llama/backend' + suffix)
     const previous = backend.value?.backend_request
+    const switched = value.catalog !== backend.value?.catalog
     backend.value = value
+    if (switched && value.catalog !== value.channel) {
+      choice.value = value.options[0]?.backend || ''
+      return
+    }
     if (
       !previous ||
+      switched ||
       choice.value === previous ||
       !value.options.some((o) => o.backend === choice.value && o.available)
     )
-      choice.value = value.backend_request
+      choice.value = value.options.some((o) => o.backend === value.backend_request)
+        ? value.backend_request
+        : value.options[0]?.backend || ''
   } finally {
     checkingBackend.value = false
   }
@@ -201,7 +260,10 @@ async function check(force = true) {
   checkingRelease.value = true
   try {
     const suffix = force ? '?force_refresh=true' : localOwner() ? '?local_only=true' : ''
-    const [report] = await Promise.all([api<Llama>('/api/llama/update-status' + suffix), readBackend(suffix)])
+    const report = await api<Llama>('/api/llama/update-status' + suffix)
+    if (stopped) return
+    await readBackend('?local_only=true')
+    if (stopped) return
     llama.value = report
     if (path.value && report.directory !== undefined)
       Object.assign(path.value, { directory: report.directory, source: report.source })
@@ -227,7 +289,15 @@ function installLlama() {
 async function applyLlama(switching = false) {
   const native = localOwner()
   const question = switching
-    ? '切换到 ' + choice.value + ' 后端？' + (native ? ' 重新加载模型后生效。' : '')
+    ? label('切换计算后端？') +
+      ' ' +
+      choice.value +
+      ' ' +
+      (selected.value?.download_size_bytes ? size(selected.value.download_size_bytes) : '') +
+      '\n' +
+      (selected.value?.files || []).join('\n') +
+      '\n' +
+      label('加载新模型时生效。现有模型继续使用原引擎。')
     : native
       ? '安装官方新版 llama.cpp？已有版本会保留，重新加载模型后生效。'
       : '更新 llama.cpp 组件及相关语音运行时？'
@@ -247,13 +317,20 @@ async function applyLlama(switching = false) {
     const result = await trackEngineWrite(
       api<{ started: boolean; message?: string; reason?: string; job: Job }>(
         switching ? '/api/llama/backend' : '/api/llama/update',
-        switching ? { backend: choice.value } : {}
+        switching
+          ? {
+              backend: choice.value,
+              catalog: backend.value?.catalog,
+              version: backend.value?.version,
+              confirmed: true,
+            }
+          : { version: llama.value?.latest_tag }
       )
     )
     if (stopped) return
     if (!result.started) throw new Error(result.message || result.reason || '更新未启动。')
     if (llama.value) llama.value.job = result.job
-    if (switching && native) {
+    if (switching && native && result.job.state !== 'running') {
       notify('后端设置已保存，重新加载模型后生效。')
       await readBackend()
     } else notify('推理组件更新已启动。')
@@ -297,6 +374,7 @@ onBeforeUnmount(() => {
     </div>
     <template v-else>
       <NativeEngines
+        :additional="additional"
         :llama="llama"
         :backend="backend?.backend"
         :checking="checkingRelease || llamaBusy"
@@ -420,7 +498,7 @@ onBeforeUnmount(() => {
               </button>
             </div>
             <p v-if="llama.job.message || llama.job.error" :class="llama.job.error ? 'bad' : 'hint'">
-              {{ llama.job.error || llama.job.message }}
+              {{ diagnostic(llama.job.error || llama.job.message || '') }}
             </p>
             <progress
               v-if="llama.job.state === 'running'"
@@ -428,8 +506,32 @@ onBeforeUnmount(() => {
               :value="llama.job.progress ?? undefined"
               max="1"
             />
+            <div class="wrap-row" v-if="llama.job.state === 'running' && llama.job.id">
+              <span v-if="llama.job.bytes_total">
+                {{ size(llama.job.bytes_done || 0) }} / {{ size(llama.job.bytes_total) }}
+              </span>
+              <button class="secondary" :disabled="llamaBusy" @click="manageRelease(false)">取消引擎下载</button>
+            </div>
+            <div class="wrap-row" v-if="llama.previous">
+              <button class="secondary" :disabled="changing" @click="manageRelease(true)">
+                恢复上一版 · {{ llama.previous.tag }} {{ llama.previous.backend }}
+              </button>
+            </div>
+            <p v-if="llama.backend_migration_available" class="hint">
+              可切换计算后端 {{ llama.from_backend }} → {{ llama.to_backend }}
+            </p>
             <p class="hint" v-if="llama.job.reload_required">需重新加载模型。</p>
           </template>
+          <div class="wrap-row" v-if="backend?.channel && !backend.custom && !backend.env_backend">
+            <span class="hint">发布来源 {{ backend.catalog }}/llama.cpp {{ backend.version }}</span>
+            <button class="link" :disabled="checkingBackend || changing || checkingRelease" @click="switchCatalog">
+              {{ differentSource ? '返回当前来源' : '查看其他来源' }} ·
+              {{ differentSource ? backend.channel : backend.channel === 'unslothai' ? 'ggml-org' : 'unslothai' }}
+            </button>
+          </div>
+          <p class="hint" v-if="backend?.version && !backend.custom">
+            以下构建适用于当前系统和架构。请按本机驱动与显卡型号选择。下载后会先验证，再切换。
+          </p>
           <div class="wrap-row" v-if="backend?.supported && !backend.env_backend && options.length">
             <select
               aria-label="llama.cpp 后端"
@@ -456,7 +558,7 @@ onBeforeUnmount(() => {
                 changing ||
                 checkingRelease ||
                 !selected?.available ||
-                (choice === backend.backend_request && backend.selection_applied)
+                (choice === backend.backend_request && backend.selection_applied && !differentSource)
               "
               @click="applyLlama(true)"
             >
@@ -468,6 +570,7 @@ onBeforeUnmount(() => {
           </p>
         </article>
       </NativeEngines>
+      <ManagedEngines @change="additional = $event" />
       <form class="panel stack" @submit.prevent="save">
         <div class="row">
           <span class="mark"><MemoryStick :size="18" /></span>
@@ -518,7 +621,14 @@ onBeforeUnmount(() => {
               <input type="checkbox" v-model="memory.no_ram_reserve" />
               不预留系统内存
             </label>
+            <label class="check" v-if="!remote">
+              <input type="checkbox" v-model="memory.allow_oversized_load" />
+              允许图像与视频模型超出内存估算
+            </label>
           </div>
+          <p class="hint" v-if="memory.allow_oversized_load && !remote">
+            每次超出预算仍需确认。内存不足可能导致系统卡顿或任务被终止。
+          </p>
           <p class="hint" v-if="memory.no_ram_reserve">不预留系统内存时，模型锁定将停用。</p>
           <p class="hint" v-else-if="memory.mlock_active && memory.memlock_limit_bytes">
             系统可锁定上限 {{ size(memory.memlock_limit_bytes) }}

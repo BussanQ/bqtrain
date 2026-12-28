@@ -1,14 +1,27 @@
 import { reactive, ref, shallowRef } from 'vue'
+import web, { browserMode, expire, user, restricted } from './web'
 import { EventDecoder } from './events'
+import { label as uiText, diagnostic } from './words'
 
 export interface Config {
+  trainingBackend?: string
   python: string
   tools: boolean
   shareHub: boolean
   cacheDir?: string
   llamaDir?: string
 }
+export interface TrainingInstallPlan {
+  existing: boolean
+  managed: boolean
+  broken: boolean
+  backend: string
+  detected: string
+  repair: string
+  free_bytes?: number
+}
 export interface Engine {
+  trainingInstall?: TrainingInstallPlan
   ownerLocked?: boolean
   modelCount?: number
   modelLoading?: boolean
@@ -19,7 +32,11 @@ export interface Engine {
   home: string
   pid: number
   platform: string
+  videoHelp?: string
+  longPaths?: 'enabled' | 'disabled' | 'unsupported' | 'unknown'
   started: number
+  canManageTraining?: boolean
+  trainingFlavors?: { id: string; name: string }[]
   canInstall: boolean
   canInstallLlama: boolean
   llamaDir: string
@@ -27,21 +44,66 @@ export interface Engine {
   config: Config
   candidates: string[]
 }
-interface Desktop {
+export type DesktopOptions = {
+  login: boolean
+  menuBar: boolean
+  hideDock: boolean
+  closeToTray: boolean
+  port: number
+  rendering: 'auto' | 'off' | 'on'
+}
+export type DesktopStatus = {
+  saved: DesktopOptions
+  active: DesktopOptions
+  boundPort: number
+  fixedPort: boolean
+  fixedRendering: boolean
+  restart: boolean
+  warning: string
+  trayAvailable: boolean
+}
+export type DesktopWorkspace = {
+  active: string
+  next: string
+  default: string
+  managed: boolean
+  warning: string
+  loginItem: boolean
+}
+export interface Desktop {
+  EnableWindowsLongPaths?(): Promise<void>
+  WorkspaceLocation?(): Promise<DesktopWorkspace>
+  ChooseWorkspaceLocation?(reset: boolean): Promise<DesktopWorkspace>
+  DesktopSettings?(): Promise<DesktopStatus>
+  SaveDesktopSettings?(value: DesktopOptions): Promise<DesktopStatus>
   NavigationReady(): Promise<void>
   SetMenuBar(visible: boolean): Promise<void>
   NotificationCount(count: number): Promise<void>
+  RequestNotices?(): Promise<boolean>
+  NotifyActivity?(kind: string, lang: string): Promise<void>
+  SetLanguage?(id: 'zh-CN' | 'en'): Promise<void>
   State(): Promise<Engine>
   ValidateConfig(config: Config): Promise<void>
   Configure(config: Config): Promise<void>
   Start(): Promise<void>
-  Install(component: 'training' | 'llama', config: Config): Promise<void>
+  Install(component: 'training' | 'repair' | 'llama', config: Config): Promise<void>
   Stop(): Promise<void>
   Logs(): Promise<string[]>
   PickWorkspaceFolder(): Promise<string>
   Pick(kind: string, title: string): Promise<string>
   External(url: string): Promise<void>
   OpenHome(): Promise<void>
+  OpenLogFolder?(): Promise<void>
+  OpenApplicationUpdate?(tag: string): Promise<void>
+  StartApplicationUpdate?(tag: string): Promise<void>
+  SavePNG(filename: string, value: string): Promise<boolean>
+  CopyPNG?(value: string): Promise<void>
+  WorkspaceFile?(
+    action: 'open' | 'path' | 'reveal',
+    thread: string,
+    project: string,
+    path: string
+  ): Promise<string>
   SaveText(filename: string, value: string): Promise<boolean>
   Download(path: string, filename: string, body: string): Promise<boolean>
   EncryptCredential(value: string): Promise<string>
@@ -53,13 +115,13 @@ declare global {
     runtime?: {
       EventsOn: (name: string, callback: (...args: any[]) => void) => () => void
       ClipboardSetText: (content: string) => Promise<boolean>
+      OnFileDrop?: (callback: (x: number, y: number, paths: string[]) => void, useDropTarget?: boolean) => void
+      OnFileDropOff?: () => void
     }
   }
 }
 export function desktop(): Desktop {
-  const go = window.go?.main.App
-  if (!go) throw new Error('请在 BQTrain 桌面应用中操作')
-  return go
+  return window.go?.main.App ?? web
 }
 export const engine = ref<Engine>()
 export async function refreshState() {
@@ -71,6 +133,7 @@ export async function refreshState() {
 let stateRequest = 0
 export const connected = () => engine.value?.phase === 'running'
 export const nativeOwner = () => connected() && !engine.value?.ownerLocked
+export const canManageHost = () => nativeOwner() && !restricted.value && (!user.value || user.value.owner)
 export const route = reactive({ page: 'chat', params: {} as Record<string, string>, key: 0 })
 export function navigate(page: string, params: Record<string, string> = {}) {
   Object.assign(route, { page, params, key: route.key + 1 })
@@ -98,9 +161,9 @@ export function dismiss(id: number) {
 }
 export function alertError(e: unknown) {
   if (!(e instanceof DOMException && e.name === 'AbortError'))
-    notify(e instanceof Error ? e.message : String(e), 'error')
+    notify(diagnostic(e instanceof Error ? e.message : String(e)), 'error')
 }
-export async function confirmAction(message: string, title = '请确认') {
+export async function confirmAction(message: string, title = uiText('请确认')) {
   return window.go ? desktop().Confirm(message, title) : window.confirm(message)
 }
 export async function pick(kind: 'file' | 'dataset' | 'directory' | 'save', title = '') {
@@ -140,7 +203,7 @@ export class ApiError extends Error {
     if (Array.isArray(msg))
       msg = msg.map((x) => [x.loc?.slice(1).join('.'), x.msg].filter(Boolean).join(' ')).join(' ，')
     if (typeof msg === 'object') msg = msg?.message ?? msg?.error ?? JSON.stringify(msg)
-    super(String(msg || '请求失败').slice(0, 1800) + ' (HTTP ' + status + ')')
+    super(diagnostic(String(msg || '请求失败').slice(0, 1800)) + ' (HTTP ' + status + ')')
     this.status = status
     this.detail = detail
   }
@@ -157,9 +220,9 @@ export async function request(
     method: method ?? (body === undefined ? 'GET' : 'POST'),
     headers: h,
     cache: 'no-store',
-    credentials: 'omit',
+    credentials: browserMode ? 'same-origin' : 'omit',
     redirect: 'error',
-    referrerPolicy: 'no-referrer',
+    referrerPolicy: browserMode ? 'same-origin' : 'no-referrer',
     signal,
   }
   if (body instanceof FormData || body instanceof Blob || body instanceof ArrayBuffer) init.body = body
@@ -181,6 +244,7 @@ export async function request(
     try {
       error = JSON.parse(raw)
     } catch {}
+    if (browserMode && response.status === 401 && error?.detail === '登录已失效，请重新登录') expire()
     throw new ApiError(response.status, error)
   }
   return response

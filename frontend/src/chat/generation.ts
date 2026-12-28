@@ -1,11 +1,24 @@
 import { nativeOwner, api, stream, notify, request as sendRequest } from '../api'
-import { acceptEvent, appendReport, settleMessage, turnMetrics, type Cursor } from './events'
+import { acceptEvent, appendReport, settleMessage, responseStop, turnMetrics, type Cursor } from './events'
 import type { ChatMetrics } from './metrics'
+import { chatDisplay } from './conversation'
 import { searchBody, asContext, retrievalBudget, type Reference } from './retrieval'
-import { isMediaTurn, humanError, isTerminal, newID, completionRequest, requestMessages, researchRequest, textOf } from './protocol'
+import {
+  isMediaTurn,
+  humanError,
+  isTerminal,
+  newID,
+  completionRequest,
+  requestMessages,
+  researchRequest,
+  textOf,
+} from './protocol'
 import type { ChatSettings, Generation, Message, Model, ProjectGrant, ResearchRun, Thread } from './protocol'
 
+import type { TurnLevel, TurnPermit } from './turnAccess'
+
 export interface Job {
+  turnMode?: TurnLevel
   id: string
   kind: 'retrieving' | 'creating' | 'durable' | 'live' | 'research'
   messageId: string
@@ -16,6 +29,7 @@ export interface Job {
 }
 
 export interface Lane {
+  undoRewind?: string
   model?: Model
   thread?: Thread
   messages: Message[]
@@ -39,6 +53,14 @@ function begin(lane: Lane, id: string, messageId: string) {
   return lane.job
 }
 
+const lastStats = new WeakMap<Job, number>()
+function liveStats(job: Job, state: Cursor, started: number) {
+  if (!chatDisplay.realtime) return
+  const now = performance.now()
+  if (now - (lastStats.get(job) ?? -Infinity) < 200 && !state.finish) return
+  lastStats.set(job, now)
+  job.metrics = turnMetrics(state, started, undefined, true)
+}
 function finish(lane: Lane, job: Job) {
   if (lane.job === job) lane.job = undefined
 }
@@ -89,6 +111,7 @@ async function followGeneration(
 ) {
   const signal = job.controller.signal
   let run = initial
+  job.turnMode = initial.turnMode || undefined
   job.kind = 'durable'
   job.phase = '正在生成'
   replayEarlyCancel(job)
@@ -102,7 +125,7 @@ async function followGeneration(
         {},
         (raw) => {
           acceptEvent(m, state, raw, true)
-          job.metrics = turnMetrics(state, initial.createdAt ?? initial.startedAt ?? NaN, undefined, true)
+          liveStats(job, state, initial.createdAt ?? initial.startedAt ?? NaN)
           if (!job.cancelled) job.phase = state.phase || (state.status === 'queued' ? '队列中' : '正在生成')
           // A previously answered approval may still be in the replay buffer.
           if (state.seq <= initial.lastEventSeq && m.content.at(-1)?.type === 'tool-call') {
@@ -142,7 +165,13 @@ async function followGeneration(
   Object.assign(m, saved)
 }
 
-async function liveTurn(job: Job, m: Message, request: ReturnType<typeof completionRequest>, model: Model) {
+async function liveTurn(
+  job: Job,
+  m: Message,
+  request: ReturnType<typeof completionRequest>,
+  model: Model,
+  persist = true
+) {
   const started = performance.now()
   const state: Cursor = { seq: 0, status: 'running', engine: statsEngine(model) }
   job.kind = 'live'
@@ -151,10 +180,10 @@ async function liveTurn(job: Job, m: Message, request: ReturnType<typeof complet
   try {
     await stream(
       '/api/inference/chat/completions',
-      request,
+      { ...request, use_chat_settings: true, use_chat_memory: persist, context_window: model.context },
       (raw) => {
         acceptEvent(m, state, raw, false, performance.now())
-        job.metrics = turnMetrics(state, started, undefined, true)
+        liveStats(job, state, started)
         if (!job.cancelled) job.phase = state.phase || '正在生成'
       },
       job.controller.signal
@@ -168,9 +197,7 @@ async function liveTurn(job: Job, m: Message, request: ReturnType<typeof complet
       ? 'cancelled'
       : state.error
         ? 'interrupted'
-        : state.finish === 'length'
-          ? 'length'
-          : undefined
+        : responseStop(m.content, state, model.context)
   for (const p of m.content) if (p.type === 'tool-call') p.pending = false
   m.metadata = {
     ...m.metadata,
@@ -179,10 +206,11 @@ async function liveTurn(job: Job, m: Message, request: ReturnType<typeof complet
       error: state.error,
       model: model.name,
       ...turnMetrics(state, started, performance.now()),
+      completedAt: Date.now(),
     },
     incomplete: reason ? { reason } : undefined,
   }
-  Object.assign(m, await saveMessage(m))
+  if (persist) Object.assign(m, await saveMessage(m))
 }
 
 async function followResearch(lane: Lane, job: Job, m: Message, run: ResearchRun) {
@@ -282,12 +310,14 @@ export async function runTurn(
   instructions: string,
   research: boolean,
   role?: { speakerId: string; speakerName: string },
-  grant?: ProjectGrant
+  grant?: ProjectGrant,
+  permit?: TurnPermit
 ) {
   const { thread, model } = lane
   const user = turns.at(-1)
   if (!thread || !model || !user || lane.job) return
-  const job = begin(lane, newID(), newID())
+  const job = begin(lane, permit?.request.cancel_id || newID(), newID())
+  job.turnMode = permit?.mode
   lane.messages.push({
     id: job.messageId,
     role: 'assistant',
@@ -316,9 +346,7 @@ export async function runTurn(
       job.phase = '检索文档'
       const query = textOf(user).trim()
       if (!query) throw new Error('检索文档需要文字问题。')
-      const budget = retrievalBudget(
-        model.context, s.maxTokens, requestMessages(turns, s, model, instructions)
-      )
+      const budget = retrievalBudget(model.context, s.maxTokens, requestMessages(turns, s, model, instructions))
       const response = await sendRequest(
         '/api/rag/search',
         { ...searchBody(query, s, thread.id, thread.projectId), budget_bytes: budget },
@@ -334,22 +362,38 @@ export async function runTurn(
       job.kind = 'creating'
       job.phase = '准备生成'
     }
-    const request = completionRequest(thread, turns, model, settings, job.id, instructions)
+    const request = permit?.request || completionRequest(thread, turns, model, settings, job.id, instructions)
+    if (
+      permit &&
+      (model.provider ||
+        thread.ephemeral ||
+        isMediaTurn(user) ||
+        request.thread_id !== thread.id ||
+        request.user_message_id !== user.id ||
+        !request.enable_tools)
+    )
+      throw new Error('本轮工具授权无效。')
     if (grant) {
-      if (!nativeOwner() || model.provider || request.enable_tools || request.model !== grant.model ||
-        grant.projectId !== thread.projectId || grant.expiresAt <= Date.now())
+      if (
+        !nativeOwner() ||
+        model.provider ||
+        request.enable_tools ||
+        request.model !== grant.model ||
+        grant.projectId !== thread.projectId ||
+        grant.expiresAt <= Date.now()
+      )
         throw new Error('本轮项目授权已失效，请重新确认本机模型和资料。')
       Object.assign(request, { native_project_context: grant.token })
     }
     if (model.provider && (request.enable_tools || answer.metadata?.bq?.citations))
       Object.assign(request, { provider_version: model.provider.updated_at })
-    if (answer.metadata?.bq?.citations)
-      Object.assign(request, { native_citations: answer.metadata.bq.citations })
+    if (answer.metadata?.bq?.citations) Object.assign(request, { native_citations: answer.metadata.bq.citations })
     if (model.engine === 'splash' && !model.provider) Object.assign(request, { native_engine: 'splash' })
     if (request.enable_tools) {
       if (model.provider?.remote_tools_only) throw new Error('该提供商无法使用本机工具。')
       Object.assign(request, { native_tools: true, share_tool_results: !!model.provider })
     }
+    if (thread.ephemeral) return await liveTurn(job, answer, request, model, false)
     if (!isMediaTurn(user)) {
       let run: Generation | undefined
       try {
@@ -359,13 +403,16 @@ export async function runTurn(
           userMessageId: user.id,
           assistantMessageId: answer.id,
           requestPayload: request,
+          turnPermit: permit?.token,
+          context_window: model.context,
           assistantRoleplay: role,
         })
       } catch (err) {
         // Only a known pre-admission refusal is safe to resubmit. Other errors may follow admission.
-        if (grant || !/legacy streaming path/i.test(humanError(err))) throw err
+        if (grant || permit || !/legacy streaming path/i.test(humanError(err))) throw err
       }
       if (run) return await followGeneration(job, answer, run, model, thread.projectId)
+      if (permit) throw new Error('本轮工具授权无效。')
       if (grant) throw new Error('本机模型未接受本次项目授权。')
     }
     await liveTurn(job, answer, request, model)

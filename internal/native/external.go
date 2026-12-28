@@ -14,8 +14,9 @@ import (
 )
 
 type connection struct {
-	config M
-	key    string
+	service *Service
+	config  M
+	key     string
 }
 
 // Resolve the endpoint and its key in the same SQLite snapshot, even when
@@ -39,6 +40,10 @@ func (s *Service) externalServer(id, model string) (*server, error) {
 	if p["is_enabled"] != true {
 		return nil, errors.New("提供商已停用")
 	}
+	if s.member != nil && !allowedMemberProvider(p) &&
+		obj(s.member.host.get(clientPolicyKey, nil))["managed_urls"] != true {
+		return nil, noAccess
+	}
 	if e = validateProvider(p); e != nil {
 		return nil, e
 	}
@@ -52,7 +57,14 @@ func (s *Service) externalServer(id, model string) (*server, error) {
 	if p["first_token_timeout_minutes"] == nil {
 		p["first_token_timeout_minutes"] = s.get("first_token_timeout_minutes", 20)
 	}
-	return &server{id: model, external: &connection{p, key}}, nil
+	con, e := s.providerConnection(s.ctx, p, key)
+	if e != nil {
+		return nil, e
+	}
+	if p["local_account"] == true && !providerOffers(p, model) {
+		return nil, errors.New("请先同步账户并选择可用模型")
+	}
+	return &server{id: model, external: &con}, nil
 }
 
 func externalTarget(value string) (string, string) {
@@ -67,7 +79,9 @@ func externalTarget(value string) (string, string) {
 	return parts[1], model
 }
 
-var providerClient = &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+var providerClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
 var badReply = errors.New("外部模型返回无效或不完整的响应")
 
 type providerHTTPError int
@@ -77,6 +91,12 @@ func (e providerHTTPError) Error() string {
 }
 
 func (c connection) request(ctx context.Context, path string, body M) (*http.Response, error) {
+	switch c.config["provider_type"] {
+	case "openai_codex":
+		return c.planResponse(ctx, path, body)
+	case "github_copilot", "claude_agent":
+		return nil, noAccess
+	}
 	var r io.Reader
 	method := "GET"
 	if body != nil {
@@ -96,6 +116,11 @@ func (c connection) request(ctx context.Context, path string, body M) (*http.Res
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if c.config["provider_type"] == "anthropic" && path == "/models" {
+		req.Header.Del("Authorization")
+		req.Header.Set("x-api-key", c.key)
+		req.Header.Set("anthropic-version", "2023-06-01")
+	}
 	res, e := providerClient.Do(req)
 	if e != nil {
 		if ctx.Err() != nil {
@@ -113,13 +138,20 @@ func (c connection) request(ctx context.Context, path string, body M) (*http.Res
 func (c connection) json(body io.Reader) (M, error) {
 	b, e := io.ReadAll(io.LimitReader(body, (32<<20)+1))
 	var data M
-	if e != nil || len(b) > 32<<20 || json.Unmarshal(b, &data) != nil || data == nil || data["error"] != nil || c.key != "" && strings.Contains(encode(data), c.key) {
+	if e != nil || len(b) > 32<<20 || json.Unmarshal(b, &data) != nil || data == nil || data["error"] != nil ||
+		c.key != "" && strings.Contains(encode(data), c.key) {
 		return nil, badReply
 	}
 	return data, nil
 }
 
 func (c connection) modelEntries(ctx context.Context) ([]any, error) {
+	switch c.config["provider_type"] {
+	case "github_copilot":
+		return c.copilotModels(ctx)
+	case "claude_agent":
+		return claudeModels()
+	}
 	res, e := c.request(ctx, "/models", nil)
 	if e != nil {
 		return nil, e
@@ -128,6 +160,26 @@ func (c connection) modelEntries(ctx context.Context) ([]any, error) {
 	data, e := c.json(res.Body)
 	if e != nil {
 		return nil, e
+	}
+	if c.config["provider_type"] == "openai_codex" {
+		v := []any{}
+		for _, raw := range list(data["models"]) {
+			item := obj(raw)
+			if item["visibility"] != "list" || str(item, "slug") == "" {
+				continue
+			}
+			v = append(
+				v,
+				M{
+					"id":             item["slug"],
+					"display_name":   item["display_name"],
+					"context_length": item["context_window"],
+					"tools":          true,
+					"reasoning":      item["supported_reasoning_levels"] != nil,
+				},
+			)
+		}
+		return v, nil
 	}
 	items, ok := data["data"].([]any)
 	if !ok {
@@ -158,13 +210,17 @@ func modelIDs(items []any) []M {
 }
 
 func (c connection) payload(m M) (M, error) {
+	if c.config["api_type"] == "systemone" {
+		return nil, errors.New("此连接用于 SystemOne 结构化决策，请在决策模型中调用")
+	}
 	b := M{}
 	for _, k := range []string{"model", "stream", "temperature", "top_p", "max_tokens", "presence_penalty", "frequency_penalty", "seed", "stop", "response_format", "reasoning_effort"} {
 		if v := m[k]; v != nil {
 			b[k] = v
 		}
 	}
-	if limit := num(c.config, "max_output_tokens"); limit > 0 && (num(b, "max_tokens") <= 0 || num(b, "max_tokens") > limit) {
+	if limit := num(c.config, "max_output_tokens"); limit > 0 &&
+		(num(b, "max_tokens") <= 0 || num(b, "max_tokens") > limit) {
 		b["max_tokens"] = limit
 	}
 	responses := c.config["api_type"] == "responses"
@@ -252,6 +308,9 @@ func (c connection) payload(m M) (M, error) {
 }
 
 func (c connection) complete(ctx context.Context, m M) (*http.Response, error) {
+	if c.config["provider_type"] == "github_copilot" || c.config["provider_type"] == "claude_agent" {
+		return c.accountChat(ctx, m)
+	}
 	b, e := c.payload(m)
 	if e != nil {
 		return nil, e
@@ -265,7 +324,7 @@ func (c connection) complete(ctx context.Context, m M) (*http.Response, error) {
 	minutes := num(c.config, "first_token_timeout_minutes")
 	var timer *time.Timer
 	if minutes > 0 {
-		timer = time.AfterFunc(time.Duration(minutes)*time.Minute, cancel)
+		timer = time.AfterFunc(time.Duration(max(minutes, 5))*time.Minute, cancel)
 	}
 	stop := func() {
 		if timer != nil {
@@ -290,7 +349,10 @@ func (c connection) complete(ctx context.Context, m M) (*http.Response, error) {
 			return nil, e
 		}
 		if responses {
-			data = M{"choices": []any{M{"message": M{"role": "assistant", "content": responseText(data)}}}, "usage": responseUsage(data)}
+			data = M{
+				"choices": []any{M{"message": M{"role": "assistant", "content": responseText(data)}}},
+				"usage":   responseUsage(data),
+			}
 		}
 		choices := list(data["choices"])
 		if len(choices) == 0 || str(obj(obj(choices[0])["message"]), "content") == "" {
@@ -323,7 +385,11 @@ func (p *providerStream) Close() error { p.cancel(); return p.PipeReader.Close()
 
 func responseUsage(data M) M {
 	u := obj(data["usage"])
-	return M{"prompt_tokens": u["input_tokens"], "completion_tokens": u["output_tokens"], "total_tokens": u["total_tokens"]}
+	v := M{"prompt_tokens": u["input_tokens"], "completion_tokens": u["output_tokens"], "total_tokens": u["total_tokens"]}
+	if n := cachedCount(u); n > 0 {
+		v["prompt_tokens_details"] = M{"cached_tokens": n}
+	}
+	return v
 }
 
 func responseText(data M) string {
@@ -355,7 +421,8 @@ func (c connection) stream(body io.Reader, w io.Writer, responses bool, stop fun
 			break
 		}
 		var chunk M
-		if json.Unmarshal([]byte(line), &chunk) != nil || chunk["error"] != nil || c.key != "" && strings.Contains(encode(chunk), c.key) {
+		if json.Unmarshal([]byte(line), &chunk) != nil || chunk["error"] != nil ||
+			c.key != "" && strings.Contains(encode(chunk), c.key) {
 			return badReply
 		}
 		if responses {

@@ -74,7 +74,9 @@ func splashGGUFMetadata(v weight) (M, error) {
 			first = m
 		}
 	}
-	if check.total != 0 && check.total != len(check.names) || first["general.type"] == "adapter" || first["general.type"] == "mmproj" || companion(v.path) != "" {
+	if check.total != 0 && check.total != len(check.names) || first["general.type"] == "adapter" ||
+		first["general.type"] == "mmproj" ||
+		companion(v.path) != "" {
 		return nil, errSplashTarget
 	}
 	return first, nil
@@ -196,13 +198,16 @@ func checkSplashCheckpoint(v weight, names map[string]bool) error {
 		}
 		payload += size
 	}
-	if payload == 0 || index.Weights != nil && len(index.Weights) != len(seen) || index.Metadata.Total != nil && *index.Metadata.Total != payload {
+	if payload == 0 || index.Weights != nil && len(index.Weights) != len(seen) ||
+		index.Metadata.Total != nil && *index.Metadata.Total != payload {
 		return errSplashTarget
 	}
 	// --language-only excludes the vision tower (VisionPreparation.hpp).
 	for tensor := range seen {
 		name := strings.TrimPrefix(tensor, "model.")
-		if !strings.HasPrefix(name, "vision_tower.") && !strings.HasPrefix(name, "vision_adapter.") && !strings.HasPrefix(name, "vision_projection.") && !strings.HasPrefix(name, "visual.") {
+		if !strings.HasPrefix(name, "vision_tower.") && !strings.HasPrefix(name, "vision_adapter.") &&
+			!strings.HasPrefix(name, "vision_projection.") &&
+			!strings.HasPrefix(name, "visual.") {
 			return nil
 		}
 	}
@@ -217,7 +222,8 @@ func splashShard(path string, weights map[string]string, seen map[string]bool, h
 	defer f.Close()
 	st, e := f.Stat()
 	var n uint64
-	if e != nil || !st.Mode().IsRegular() || binary.Read(f, binary.LittleEndian, &n) != nil || n == 0 || n > 100000000 || int64(n)+8 >= st.Size() {
+	if e != nil || !st.Mode().IsRegular() || binary.Read(f, binary.LittleEndian, &n) != nil || n == 0 || n > 100000000 ||
+		int64(n)+8 >= st.Size() {
 		return 0
 	}
 	*headers += n
@@ -235,7 +241,8 @@ func splashShard(path string, weights map[string]string, seen map[string]bool, h
 		if name == "__metadata__" {
 			continue
 		}
-		if len(name) == 0 || len(name) > 1024 || strings.ContainsRune(name, 0) || seen[name] || len(seen) >= 1<<20 || weights != nil && weights[name] != filepath.Base(path) {
+		if len(name) == 0 || len(name) > 1024 || strings.ContainsRune(name, 0) || seen[name] || len(seen) >= 1<<20 ||
+			weights != nil && weights[name] != filepath.Base(path) {
 			return 0
 		}
 		seen[name] = true
@@ -244,7 +251,8 @@ func splashShard(path string, weights map[string]string, seen map[string]bool, h
 			Shape   []uint64
 			Offsets []uint64 `json:"data_offsets"`
 		}
-		if json.Unmarshal(raw, &tensor) != nil || tensor.Shape == nil || len(tensor.Shape) > 8 || len(tensor.Offsets) != 2 {
+		if json.Unmarshal(raw, &tensor) != nil || tensor.Shape == nil || len(tensor.Shape) > 8 ||
+			len(tensor.Offsets) != 2 {
 			return 0
 		}
 		start, end := tensor.Offsets[0], tensor.Offsets[1]
@@ -263,7 +271,13 @@ func splashShard(path string, weights map[string]string, seen map[string]bool, h
 func checkSplashGGUFTokenizer(info M) error {
 	n := num(info, "splash_vocab")
 	eos, ok := info["tokenizer.ggml.eos_token_id"].(int)
-	if info["tokenizer.ggml.model"] != "gpt2" || str(info, "tokenizer.ggml.pre") == "" || n == 0 || info["tokenizer.ggml.token_type"] != n || info["tokenizer.ggml.merges"] == nil || !ok || eos < 0 || eos >= n || strings.TrimSpace(str(info, "tokenizer.chat_template")) == "" {
+	if info["tokenizer.ggml.model"] != "gpt2" || str(info, "tokenizer.ggml.pre") == "" || n == 0 ||
+		info["tokenizer.ggml.token_type"] != n ||
+		info["tokenizer.ggml.merges"] == nil ||
+		!ok ||
+		eos < 0 ||
+		eos >= n ||
+		strings.TrimSpace(str(info, "tokenizer.chat_template")) == "" {
 		return errors.New("GGUF 首个分片缺少完整的内嵌分词器或聊天模板，请补齐原模型文件")
 	}
 	return nil
@@ -288,7 +302,7 @@ func splashNames(dir string) map[string]bool {
 func checkSplashTokenizerFiles(dir, template string, names map[string]bool) error {
 	path := join(dir, "tokenizer.json")
 	const limit = 64 << 20
-	bad := errors.New("请补齐有效的 " + filepath.Base(dir) + "/tokenizer.json")
+	bad := fmt.Errorf("请补齐有效的 %s/tokenizer.json", filepath.Base(dir))
 	st, e := os.Stat(path)
 	if !names["tokenizer.json"] || e != nil || !st.Mode().IsRegular() || st.Size() == 0 || st.Size() > limit {
 		return bad
@@ -306,7 +320,8 @@ func checkSplashTokenizerFiles(dir, template string, names map[string]bool) erro
 			Vocab json.RawMessage
 		}
 	}
-	if e != nil || json.Unmarshal(raw, &tok) != nil || tok.Model.Type == "" || len(tok.Model.Vocab) <= 2 || string(tok.Model.Vocab) == "null" {
+	if e != nil || json.Unmarshal(raw, &tok) != nil || tok.Model.Type == "" || len(tok.Model.Vocab) <= 2 ||
+		string(tok.Model.Vocab) == "null" {
 		return bad
 	}
 	cfg := configAt(join(dir, "tokenizer_config.json"))
@@ -372,7 +387,7 @@ func (s *Service) splashTokenizer(v weight, root map[string]bool) (string, error
 			return dir, nil
 		}
 	}
-	return "", errors.New("Qwen4 的 tiktoken 需要本地缓存 " + splashQwenTokenizer + "，也可直接在主模型内补齐 tokenizer-compat/")
+	return "", fmt.Errorf("Qwen4 的 tiktoken 需要本地缓存 %s，也可直接在主模型内补齐 tokenizer-compat/", splashQwenTokenizer)
 }
 
 // Supply only the release's tokenizer to the isolated offline CLI, without

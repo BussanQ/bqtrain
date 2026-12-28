@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"errors"
 	"io"
-	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -27,9 +26,13 @@ func parseSkill(name string, b []byte) (M, error) {
 	raw := strings.ReplaceAll(string(b), "\r\n", "\n")
 	front, body, ok := strings.Cut(strings.TrimPrefix(raw, "---\n"), "\n---\n")
 	var header struct {
-		Name        string
-		Description string
-		License     string
+		Name          string
+		Description   string
+		License       string
+		UserInvocable *bool             `yaml:"user-invocable"`
+		DisableAuto   bool              `yaml:"disable-model-invocation"`
+		Allowed       any               `yaml:"allowed-tools"`
+		Metadata      map[string]string `yaml:"metadata"`
 	}
 	if !ok || !strings.HasPrefix(raw, "---\n") || yaml.Unmarshal([]byte(front), &header) != nil ||
 		!skillName.MatchString(header.Name) ||
@@ -39,12 +42,14 @@ func parseSkill(name string, b []byte) (M, error) {
 		return nil, errors.New("无效的 SKILL.md 名称或说明")
 	}
 	return M{
-		"name":         header.Name,
-		"description":  header.Description,
-		"license":      header.License,
+		"name":            header.Name,
+		"description":     header.Description,
+		"license":         header.License,
+		"user_invocable":  header.UserInvocable == nil || *header.UserInvocable,
+		"agent_invocable": !header.DisableAuto, "allowed_tools": header.Allowed, "metadata": header.Metadata,
 		"instructions": strings.TrimSpace(body),
 		"markdown":     raw,
-		"source":       "agents",
+		"source":       "workspace",
 		"valid":        true,
 		"enabled":      true,
 	}, nil
@@ -52,6 +57,32 @@ func parseSkill(name string, b []byte) (M, error) {
 func skillMarkdown(name string, m M) []byte {
 	front, _ := yaml.Marshal(map[string]string{"name": name, "description": str(m, "description")})
 	return []byte("---\n" + string(front) + "---\n" + str(m, "instructions") + "\n")
+}
+func editSkill(doc, m M) ([]byte, error) {
+	front, _, ok := strings.Cut(strings.TrimPrefix(str(doc, "markdown"), "---\n"), "\n---\n")
+	var header yaml.Node
+	if !ok || yaml.Unmarshal([]byte(front), &header) != nil || len(header.Content) != 1 ||
+		header.Content[0].Kind != yaml.MappingNode {
+		return nil, errors.New("请编辑技能源文件")
+	}
+	fields := header.Content[0]
+	found := false
+	for i := 0; i+1 < len(fields.Content); i += 2 {
+		if fields.Content[i].Value == "description" {
+			found = true
+			if e := fields.Content[i+1].Encode(str(m, "description")); e != nil {
+				return nil, e
+			}
+		}
+	}
+	if !found {
+		return nil, errors.New("请编辑技能源文件中的说明")
+	}
+	head, e := yaml.Marshal(&header)
+	if e != nil {
+		return nil, e
+	}
+	return []byte("---\n" + string(head) + "---\n" + str(m, "instructions") + "\n"), nil
 }
 func readSkill(root *os.Root, id string) (M, error) {
 	if !skillName.MatchString(id) {
@@ -72,9 +103,10 @@ func readSkill(root *os.Root, id string) (M, error) {
 		return nil, e
 	}
 	v, e := parseSkill(id, b)
-	if e == nil {
-		v["path"] = join(dir.Name(), "SKILL.md")
+	if e != nil {
+		v = M{"valid": false, "name": id, "markdown": string(b), "source": "workspace"}
 	}
+	v["path"] = join(dir.Name(), "SKILL.md")
 	return v, e
 }
 func saveSkill(root *os.Root, id string, data []byte, replace bool) error {
@@ -97,6 +129,9 @@ func saveSkill(root *os.Root, id string, data []byte, replace bool) error {
 	return dir.Rename(temp, "SKILL.md")
 }
 func (s *Service) skills(w http.ResponseWriter, r *http.Request, p string, m M) (any, error) {
+	if p == "skills/config/locations" && (r.Method == "GET" || r.Method == "PUT") {
+		return s.skillSources(r, m)
+	}
 	root, e := s.openDataFolder("skills", true)
 	if e != nil {
 		return nil, e
@@ -108,28 +143,10 @@ func (s *Service) skills(w http.ResponseWriter, r *http.Request, p string, m M) 
 	}
 	s.settingsMu.Lock()
 	defer s.settingsMu.Unlock()
-	enabled := obj(s.get("bq_skills", M{}))
+	project := r.URL.Query().Get("project_id")
 	switch {
 	case r.Method == "GET" && id == "":
-		entries, e := fs.ReadDir(root.FS(), ".")
-		if e != nil {
-			return nil, e
-		}
-		items := []M{}
-		for _, d := range entries {
-			if !d.IsDir() || !skillName.MatchString(d.Name()) {
-				continue
-			}
-			item, e := readSkill(root, d.Name())
-			if e != nil {
-				continue
-			}
-			item["enabled"] = enabled[d.Name()] != false
-			delete(item, "markdown")
-			delete(item, "instructions")
-			items = append(items, item)
-		}
-		return items, nil
+		return s.skillIndex(s.db, project, "")
 	case r.Method == "POST" && id == "":
 		id = str(m, "name")
 		if e := saveSkill(root, id, skillMarkdown(id, m), false); e != nil {
@@ -137,26 +154,35 @@ func (s *Service) skills(w http.ResponseWriter, r *http.Request, p string, m M) 
 		}
 		return readSkill(root, id)
 	case r.Method == "PUT" && (action == "enabled" || id == ""):
-		if id == "" {
-			entries, e := fs.ReadDir(root.FS(), ".")
-			if e != nil {
-				return nil, e
-			}
-			for _, d := range entries {
-				if d.IsDir() {
-					enabled[d.Name()] = m["enabled"] == true
-				}
-			}
-		} else {
-			enabled[id] = m["enabled"] == true
+		return s.skillSettings(s.db, project, id, m)
+	}
+	var item M
+	if r.Method == "GET" && action == "source" && r.URL.Query().Get("workspace") == "true" {
+		item, e = readSkill(root, id)
+		if item == nil {
+			return nil, e
 		}
-		return enabled, s.set("bq_skills", enabled)
+	} else if r.Method == "GET" {
+		docs, err := s.skillIndex(s.db, project, id)
+		if err != nil {
+			return nil, err
+		}
+		if len(docs) == 0 {
+			return nil, pass
+		}
+		item = docs[0]
+		for _, doc := range docs {
+			if doc["valid"] == true && doc["shadowed"] != true {
+				item = doc
+				break
+			}
+		}
+	} else {
+		item, e = readSkill(root, id)
+		if e != nil && (item == nil || !(r.Method == "PUT" && action == "source" || r.Method == "DELETE" && r.URL.Query().Get("broken") == "true")) {
+			return nil, e
+		}
 	}
-	item, e := readSkill(root, id)
-	if e != nil {
-		return nil, e
-	}
-	item["enabled"] = enabled[id] != false
 	switch r.Method + " " + action {
 	case "GET ":
 		return item, nil
@@ -177,9 +203,12 @@ func (s *Service) skills(w http.ResponseWriter, r *http.Request, p string, m M) 
 		}
 		return nil, sent
 	case "PUT source", "PUT ":
-		raw := skillMarkdown(id, m)
-		if action == "source" {
-			raw = []byte(str(m, "content"))
+		raw := []byte(str(m, "content"))
+		if action == "" {
+			raw, e = editSkill(item, m)
+			if e != nil {
+				return nil, e
+			}
 		}
 		if e = saveSkill(root, id, raw, true); e != nil {
 			return nil, e
@@ -207,7 +236,8 @@ func importSkills(w http.ResponseWriter, r *http.Request, root *os.Root, action 
 	var e error
 	if action == "link" {
 		u, err := url.Parse(str(m, "url"))
-		if err != nil || u.Scheme != "https" || u.User != nil || (u.Host != "github.com" && u.Host != "raw.githubusercontent.com") {
+		if err != nil || u.Scheme != "https" || u.User != nil ||
+			(u.Host != "github.com" && u.Host != "raw.githubusercontent.com") {
 			return nil, errors.New("请输入 GitHub 上的 SKILL.md 链接")
 		}
 		u.Host = "raw.githubusercontent.com"
@@ -297,37 +327,69 @@ func importSkills(w http.ResponseWriter, r *http.Request, root *os.Root, action 
 	return M{"found": found, "imported": imported, "failed": failures}, nil
 }
 
-// A saved instruction is included only when the user types its exact slash
-// command. A model response or imported skill cannot grant any tool rights.
-func (s *Service) skillInstructions(request M) string {
-	messages := list(request["messages"])
+// Only the user's message can select a skill. A skill grants no new tools.
+// Linked documents and external providers require the precise version
+// reviewed in the composer. Never store the injected body in chat history.
+func (s *Service) resolveTurnSkills(req M) (string, error) {
+	messages := list(req["messages"])
 	if len(messages) == 0 {
-		return ""
+		return "", nil
 	}
 	user := obj(messages[len(messages)-1])
 	if user["role"] != "user" {
-		return ""
+		return "", nil
 	}
 	text := str(user, "content")
-	if parts := list(user["content"]); len(parts) > 0 {
+	if parts := list(user["content"]); len(parts) > 0 && obj(parts[0])["type"] == "text" {
 		text = str(obj(parts[0]), "text")
 	}
-	fields := strings.Fields(text)
-	if len(fields) == 0 || !strings.HasPrefix(fields[0], "/") {
-		return ""
+	selected, reviewed := req["skill_selection"].(M)
+	if reviewed && len(selected) == 0 {
+		return "", nil
 	}
-	name := strings.TrimPrefix(fields[0], "/")
-	if !skillName.MatchString(name) || obj(s.get("bq_skills", nil))[name] == false {
-		return ""
+	names := skillMentions(text)
+	if len(names) == 0 && len(selected) == 0 {
+		return "", nil
 	}
-	root, e := s.openDataFolder("skills", false)
-	if e != nil {
-		return ""
+	project := ""
+	if id := str(req, "thread_id"); id != "" {
+		p, e := one(s.db, "SELECT project_id AS project FROM chat_threads WHERE id=?", id)
+		if e != nil {
+			return "", e
+		}
+		project = str(p, "project")
 	}
-	defer root.Close()
-	doc, e := readSkill(root, name)
-	if e != nil {
-		return ""
+	external := str(req, "provider_id") != "" || str(req, "external_model") != ""
+	var out []string
+	size := 0
+	for _, name := range names {
+		if reviewed && str(selected, name) == "" {
+			continue
+		}
+		doc, e := s.activeSkill(s.db, project, name)
+		if e != nil || doc["user_invocable"] == false {
+			continue
+		}
+		if reviewed {
+			if selected[name] != doc["digest"] {
+				return "", projectConflict
+			}
+		} else if external || doc["linked"] == true {
+			continue
+		}
+		body := str(doc, "instructions")
+		size += len(body)
+		if size > 64<<10 {
+			return "", errors.New("所选技能超过 64 KiB")
+		}
+		out = append(out, body)
 	}
-	return str(doc, "instructions")
+	if reviewed && len(out) != len(selected) {
+		return "", errors.New("所选技能或消息已变化，请重新检查")
+	}
+	return strings.Join(out, "\n\n"), nil
+}
+func (s *Service) skillInstructions(req M) string {
+	text, _ := s.resolveTurnSkills(req)
+	return text
 }

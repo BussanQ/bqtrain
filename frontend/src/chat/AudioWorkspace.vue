@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed } from 'vue'
 import {
   ArrowDownToLine,
@@ -26,21 +27,24 @@ import Gallery from './Gallery.vue'
 import Transcripts from './Transcripts.vue'
 
 const a = useAudio()
-const engineNames = a.native
-  ? { gguf: 'whisper.cpp' }
-  : { transformers: 'Transformers', mtmd: 'llama.cpp', gguf: 'whisper.cpp', audiocpp: 'audio.cpp' }
+const engineNames = {
+  transformers: 'Transformers · Whisper',
+  mtmd: 'llama.cpp · Qwen3-ASR',
+  gguf: 'whisper.cpp',
+  audiocpp: 'audio.cpp',
+}
 const canStop = computed(() => ['download', 'load', 'run'].includes(a.working))
-const supportsProvider = computed(() => a.native || a.stt || a.workflow === 'speak')
 const canLoad = computed(() => !!a.selected.trim() && !a.providerId && !a.working)
-const isDownloaded = computed(() => a.stt && a.current?.downloaded_models?.includes(a.selected))
-const canPick = computed(() => (a.native ? a.stt : !a.stt) && !a.providerId)
+const isDownloaded = computed(() => a.downloaded)
+const canPick = computed(() => a.stt && ['gguf', 'transformers'].includes(a.engine) && !a.providerId)
 const row = computed(() => a.catalog.find((m) => m.id === a.selected))
 const output = computed(() => a.result?.clips.filter((c) => c.role !== 'source') || [])
 async function browse() {
   try {
-    const path = a.native
-      ? await pick('file', '选择 whisper.cpp 的 .bin 权重')
-      : await pick('directory', '选择音频模型目录')
+    const path =
+      a.engine === 'gguf'
+        ? await pick('file', '选择 whisper.cpp 的 .bin 权重')
+        : await pick('directory', '选择音频模型目录')
     if (path) a.selected = path
   } catch (e) {
     alertError(e)
@@ -70,14 +74,41 @@ function save(id: string) {
           </button>
         </div>
         <select v-model="a.workflow" aria-label="选择音频任务" :disabled="a.inputBusy">
-          <option v-for="(name, key) in workflows" :key="key" :value="key">{{ name }}</option>
+          <option v-for="(name, key) in workflows" :key="key" :value="key">{{ translateUI(name) }}</option>
         </select>
-        <select v-if="supportsProvider && a.providers.length" v-model="a.providerId" aria-label="音频服务来源">
-          <option value="">{{ a.needsServer ? '选择本机 audio.cpp 连接' : '本地推理' }}</option>
+        <select v-if="a.providers.length" v-model="a.providerId" aria-label="音频服务来源">
+          <option value="">本地推理</option>
           <option v-for="p in a.providers" :key="p.id" :value="p.id">{{ p.display_name }}</option>
         </select>
-        <small v-if="a.needsServer && !a.providerId">
-          此任务需要本机 audio.cpp。请在模型提供商中添加 http://127.0.0.1:端口/v1 的自定义连接，再选择对应模型。
+        <label class="field" v-if="!a.stt && !a.providerId">
+          本机音频模型
+          <select v-model="a.selected" aria-label="本机音频模型">
+            <option v-if="!a.models.length" value="">没有可用的本机模型</option>
+            <option
+              v-for="item of a.catalog.filter((m) => a.models.includes(m.id))"
+              :key="item.id"
+              :value="item.id"
+            >
+              {{ item.display_name }}{{ item.downloaded && item.family !== 'say' ? ' · 已下载' : '' }}
+            </option>
+          </select>
+        </label>
+        <label v-if="a.localAudio && a.workflow === 'speak' && row?.voices?.length" class="field">
+          模型音色
+          <input
+            v-model.trim="a.remoteVoice"
+            list="local-voice-list"
+            aria-label="模型音色"
+            placeholder="自动选择"
+          />
+          <datalist id="local-voice-list"><option v-for="voice of row.voices" :value="voice" /></datalist>
+          <small v-if="row.family === 'kokoro_tts'">
+            普通话可用 zf_xiaobei，英文可用 af_heart。可使用加号混合同一语言的音色。
+          </small>
+        </label>
+        <small v-if="a.localAudio && !a.status.available">
+          {{ row?.unsupported_reason || '需要 audio.cpp 命令行引擎。' }}
+          <button class="link" @click="navigate('models', { tab: 'engines' })">推理引擎</button>
         </small>
         <label v-if="a.offersTaskAudio" class="row">
           <input v-model="a.useTaskAudio" type="checkbox" />
@@ -94,21 +125,21 @@ function save(id: string) {
         <div v-if="a.stt && !a.providerId" class="columns">
           <label class="field">
             识别引擎
-            <select v-model="a.engine">
+            <select v-model="a.engine" aria-label="识别引擎" :disabled="!a.current">
               <option v-for="(name, id) in engineNames" :key="id" :value="id">{{ name }}</option>
             </select>
           </label>
           <label class="field">
             运行设备
             <select v-model="a.device">
-              <option v-if="a.native" value="default">跟随语音设置</option>
+              <option value="default">跟随语音设置</option>
               <option value="auto">自动</option>
-              <option v-if="!a.native" value="gpu">GPU</option>
+              <option v-if="a.engine === 'transformers'" value="gpu">GPU</option>
               <option value="cpu">CPU</option>
             </select>
           </label>
         </div>
-        <label v-if="!a.systemSpeech && (!a.needsServer || a.providerId)" class="field">
+        <label v-if="a.stt || a.providerId" class="field">
           模型
           <div class="row">
             <input
@@ -120,19 +151,14 @@ function save(id: string) {
             <button v-if="canPick" class="icon secondary" title="选择音频模型" @click="browse">
               <Folder :size="15" />
             </button>
-            <button
-              v-if="a.providerId && (a.native || !a.stt)"
-              class="icon secondary"
-              title="获取在线模型"
-              @click="a.fetchProvider()"
-            >
+            <button v-if="a.providerId" class="icon secondary" title="获取在线模型" @click="a.fetchProvider()">
               <RefreshCw :size="15" />
             </button>
           </div>
           <datalist id="audio-models"><option v-for="model in a.models" :key="model" :value="model" /></datalist>
         </label>
         <select
-          v-if="a.models.length && !a.systemSpeech && (!a.needsServer || a.providerId)"
+          v-if="a.models.length && (a.stt || a.providerId)"
           :value="''"
           aria-label="可用音频模型"
           @change="a.selected = ($event.target as HTMLSelectElement).value"
@@ -142,29 +168,39 @@ function save(id: string) {
             {{ model }}{{ a.current?.downloaded_models?.includes(model) ? ' · 已下载' : '' }}
           </option>
         </select>
-        <template v-if="!a.providerId && !a.needsServer && !a.systemSpeech">
+        <template v-if="!a.providerId && !a.systemSpeech">
           <small v-if="a.stt && a.current?.available === false">
-            {{
-              a.native
-                ? '未找到 whisper-cli，请先配置 whisper.cpp，或选用支持转写的提供商。'
-                : '该引擎在当前运行环境中不可用，可切换其他引擎。'
+            未找到 {{ engineNames[a.engine] }}。{{
+              a.engine === 'transformers'
+                ? '请先配置独立计算环境。'
+                : a.engine === 'mtmd'
+                  ? '需要 llama-mtmd-cli 以及配套投影权重。'
+                  : '可在推理引擎页安装所需组件。'
             }}
+            <button
+              v-if="a.engine !== 'transformers'"
+              class="link"
+              @click="navigate('models', { tab: 'engines' })"
+            >
+              推理引擎
+            </button>
           </small>
-          <small v-if="row?.unsupported_reason">{{ row.unsupported_reason }}</small>
-          <details v-if="!a.native">
+          <small v-if="a.localAudio && row?.family === 'pocket_tts'">已包含配套音色，可离线使用。</small>
+          <details v-if="!a.stt || a.variants.length > 1">
             <summary>模型加载选项</summary>
             <div class="stack">
               <label v-if="!a.stt" class="field">
                 运行设备
                 <select v-model="a.device">
                   <option value="auto">自动</option>
-                  <option value="gpu">GPU</option>
                   <option value="cpu">CPU</option>
                 </select>
               </label>
-              <label class="field">
+              <label v-if="a.variants.length" class="field">
                 量化版本
-                <input v-model.trim="a.variant" placeholder="自动选择" />
+                <select aria-label="音频量化版本" v-model="a.variant">
+                  <option v-for="(v, i) of a.variants" :value="i ? v : ''" :key="v">{{ v.toUpperCase() }}</option>
+                </select>
               </label>
               <label v-if="a.stt && a.engine === 'mtmd'" class="field">
                 上下文长度
@@ -174,26 +210,42 @@ function save(id: string) {
           </details>
           <div class="button-row">
             <button
-              v-if="!a.native || a.current?.models.includes(a.selected)"
+              v-if="
+                !a.stt ||
+                a.current?.models.includes(a.selected) ||
+                (a.current?.custom_repo && /^[^/]+\/[^/]+$/.test(a.selected))
+              "
               class="secondary"
-              :disabled="!canLoad || isDownloaded"
+              :disabled="!canLoad || (a.stt && isDownloaded)"
               @click="a.check"
             >
               <ArrowDownToLine :size="14" />
               {{ a.stt ? (isDownloaded ? '已下载' : '下载') : '检查文件' }}
             </button>
-            <button class="secondary" :disabled="!canLoad || a.active === a.selected" @click="a.load">
+            <button
+              class="secondary"
+              :disabled="!canLoad || a.matches || (a.stt ? a.current?.available === false : !a.status.available)"
+              @click="a.load"
+            >
               <Power :size="14" />
-              {{ a.native ? '选用' : '加载' }}
+              {{ a.localAudio && !isDownloaded ? '下载并选用' : '选用' }}
             </button>
-            <button v-if="a.active" :title="a.native ? '取消选用' : '卸载当前模型'" @click="a.unload">
+            <button v-if="a.active" title="取消选用" @click="a.unload">
               <PowerOff :size="14" />
-              {{ a.native ? '取消选用' : '卸载' }}
+              取消选用
             </button>
           </div>
-          <small v-if="a.active" class="online">{{ a.native ? '已选用' : '已加载' }} · {{ a.active }}</small>
-          <small v-if="a.native && a.active !== a.selected">
-            先下载转写模型或选择本地 .bin 文件，再点击“选用”。
+          <small v-if="a.active" class="online">
+            已选用 · {{ a.active }} {{ a.stt ? a.current?.gguf_variant : a.status.audio_options?.variant }}
+          </small>
+          <small v-if="a.stt && !a.matches">
+            请先下载模型{{
+              a.engine === 'gguf'
+                ? '或选择本地 .bin 文件'
+                : a.engine === 'transformers'
+                  ? '或选择本地 Whisper 目录'
+                  : ''
+            }}，再点击“选用”。
           </small>
           <small v-if="a.plan">
             {{
@@ -232,8 +284,15 @@ function save(id: string) {
         <label v-if="a.music" class="field">
           模式
           <select v-model="a.song.mode" :disabled="a.inputBusy">
-            <option value="song">歌曲</option>
-            <option value="sfx">音效</option>
+            <option value="song" v-if="!a.selected.endsWith('-sfx')">
+              {{ row?.family === 'stable_audio' ? '纯音乐' : '歌曲' }}
+            </option>
+            <option
+              value="sfx"
+              v-if="!a.localAudio || (row?.family === 'stable_audio' && !a.selected.endsWith('-music'))"
+            >
+              音效
+            </option>
             <option value="edit">编辑音乐</option>
           </select>
         </label>
@@ -265,18 +324,29 @@ function save(id: string) {
               <input v-model="a.timestamps" type="checkbox" />
               时间戳
             </label>
-            <label v-if="!a.native || a.providerId">
+            <label v-if="a.providerId || a.current?.translate">
+              <input type="checkbox" v-model="a.translateSpeech" />
+              翻译为英语
+            </label>
+            <label>
               <input v-model="a.speakers" type="checkbox" />
               区分说话人
             </label>
           </div>
-          <small>
-            {{
-              a.native && !a.providerId
-                ? '需要区分说话人时，请选用支持该功能的转写服务。'
-                : '时间戳和说话人识别需要模型支持。'
-            }}
-          </small>
+          <div class="stack" v-if="!a.providerId && a.speakers">
+            <small>使用本机 Sortformer 区分最多四位说话人。请自行核对交叠语音。</small>
+            <button
+              class="secondary"
+              v-if="!a.diarization.available"
+              @click="navigate('models', { tab: 'engines' })"
+            >
+              安装 audio.cpp
+            </button>
+            <button class="secondary" v-else-if="!a.diarization.downloaded" @click="a.downloadDiarization()">
+              下载 Sortformer（约 168 MiB）
+            </button>
+          </div>
+          <small v-if="a.timestamps">模型未提供时间轴时，会按实际音频片段标记起止时间。</small>
         </template>
         <template v-if="a.workflow === 'convert'">
           <div class="columns">
@@ -284,17 +354,17 @@ function save(id: string) {
               模式
               <select v-model="a.conversion.mode">
                 <option value="speech">说话</option>
-                <option value="singing">歌唱</option>
+                <option v-if="row?.family !== 'chatterbox'" value="singing">歌唱</option>
               </select>
             </label>
             <label class="field">
               风格来源
               <select v-model="a.conversion.style">
                 <option value="source">源音频</option>
-                <option value="target">目标音色</option>
+                <option v-if="!a.localAudio || row?.family === 'vevo2'" value="target">目标音色</option>
               </select>
             </label>
-            <label class="field">
+            <label class="field" v-if="row?.family !== 'chatterbox'">
               音高（半音）
               <input
                 v-model.number="a.conversion.pitch"
@@ -304,12 +374,12 @@ function save(id: string) {
                 :disabled="a.conversion.auto"
               />
             </label>
-            <label class="row">
+            <label class="row" v-if="!a.localAudio || row?.family === 'seed_vc'">
               <input v-model="a.conversion.auto" type="checkbox" />
               自动音高
             </label>
           </div>
-          <label class="field">
+          <label class="field" v-if="!a.localAudio">
             目标音色
             <select v-model="a.conversion.voice" :disabled="a.inputBusy">
               <option value="">参考录音</option>
@@ -319,7 +389,13 @@ function save(id: string) {
             </select>
           </label>
         </template>
-        <template v-if="a.advanced && (a.tts || (a.workflow === 'convert' && !a.conversion.voice))">
+        <template
+          v-if="
+            a.advanced &&
+            ((a.tts && (!a.localAudio || a.workflow === 'clone')) ||
+              (a.workflow === 'convert' && !a.conversion.voice))
+          "
+        >
           <AudioInput
             v-model="a.reference"
             :title="a.workflow === 'speak' ? '参考音色（可选）' : '参考音色'"
@@ -330,7 +406,12 @@ function save(id: string) {
           <small v-if="a.reference || a.workflow === 'clone'">请仅使用你有权使用的声音。</small>
         </template>
         <label
-          v-if="a.advanced && (a.workflow === 'convert' || a.workflow === 'edit' || (a.tts && a.reference))"
+          v-if="
+            a.advanced &&
+            ((a.workflow === 'convert' && (!a.localAudio || a.conversion.style === 'target')) ||
+              (a.workflow === 'edit' && !a.localAudio) ||
+              (a.tts && a.reference && (!a.localAudio || a.workflow === 'clone')))
+          "
           class="field"
         >
           {{ a.tts ? '参考音色文本' : '源音频原文' }}
@@ -345,7 +426,13 @@ function save(id: string) {
           ></textarea>
         </label>
         <template v-if="a.tts">
-          <label v-if="!a.systemSpeech" class="field">
+          <label
+            v-if="
+              !a.systemSpeech &&
+              (!a.localAudio || ['qwen3_tts', 'voxcpm2', 'firered_audio'].includes(row?.family || ''))
+            "
+            class="field"
+          >
             声音描述
             <textarea
               v-model="a.instructions"
@@ -366,7 +453,7 @@ function save(id: string) {
           </div>
         </template>
         <template v-if="a.workflow === 'edit'">
-          <label class="field">
+          <label class="field" v-if="!a.localAudio || row?.family === 'firered_audio'">
             编辑模式
             <select v-model="a.edit.mode">
               <option value="words">修改文本</option>
@@ -374,11 +461,16 @@ function save(id: string) {
             </select>
           </label>
           <template v-if="a.edit.mode === 'words'">
-            <label class="field">
+            <label class="field" v-if="!a.localAudio || row?.family === 'dots_tts'">
               DotTTS 标记
-              <textarea v-model="a.edit.markup" rows="3" maxlength="8000"></textarea>
+              <textarea
+                v-model="a.edit.markup"
+                rows="3"
+                maxlength="5000"
+                placeholder='完整原文，用 &lt;sub targ="新词"&gt;原词&lt;/sub&gt; 标记要替换的部分'
+              ></textarea>
             </label>
-            <label class="field">
+            <label class="field" v-if="!a.localAudio || row?.family === 'firered_audio'">
               FireRedAudio 指令
               <textarea v-model="a.edit.delivery" rows="3" placeholder="每行一条，最多 8 条"></textarea>
             </label>
@@ -390,13 +482,13 @@ function save(id: string) {
             </label>
             <label class="field">
               音高步长
-              <input v-model.number="a.edit.pitch" type="number" min="1" max="12" />
+              <input v-model.number="a.edit.pitch" type="number" min="-12" max="12" />
             </label>
           </div>
           <small>源音频限定在 30 秒内，编辑指令格式由模型决定。</small>
         </template>
         <template v-if="a.music">
-          <template v-if="a.song.mode === 'song'">
+          <template v-if="a.song.mode === 'song' && row?.family !== 'stable_audio'">
             <label class="row">
               <input v-model="a.song.instrumental" type="checkbox" />
               纯音乐
@@ -410,12 +502,12 @@ function save(id: string) {
             <label class="field">
               编辑操作
               <select v-model="a.song.action">
-                <option value="repaint">局部重绘</option>
-                <option value="inpaint">填充</option>
-                <option value="extend">延长</option>
-                <option value="continue">续写</option>
-                <option value="cover">翻唱</option>
-                <option value="restyle">更换风格</option>
+                <option v-if="!a.localAudio || row?.family === 'ace_step'" value="repaint">局部重绘</option>
+                <option v-if="!a.localAudio || row?.family === 'stable_audio'" value="inpaint">填充</option>
+                <option v-if="!a.localAudio || row?.family === 'ace_step'" value="extend">延长</option>
+                <option v-if="!a.localAudio || row?.family === 'ace_step'" value="continue">续写</option>
+                <option v-if="!a.localAudio || row?.family === 'ace_step'" value="cover">翻唱</option>
+                <option v-if="!a.localAudio || row?.family === 'stable_audio'" value="restyle">更换风格</option>
               </select>
             </label>
             <div v-if="['repaint', 'inpaint'].includes(a.song.action)" class="columns">
@@ -452,7 +544,7 @@ function save(id: string) {
           <summary>生成选项</summary>
           <div class="stack">
             <AudioInput
-              v-if="a.tts"
+              v-if="a.tts && !a.localAudio"
               v-model="a.emotion"
               title="情绪参考（可选）"
               :voices="a.voices"
@@ -473,7 +565,9 @@ function save(id: string) {
               模型参数（JSON）
               <textarea v-model="a.options" rows="3" spellcheck="false" placeholder="{}"></textarea>
             </label>
-            <pre v-if="a.status.audio_options">{{ JSON.stringify(a.status.audio_options, null, 2) }}</pre>
+            <small v-if="a.localAudio">
+              可填写 temperature、top_p、top_k、guidance_scale 或 num_inference_steps 等参数，支持情况取决于模型。
+            </small>
           </div>
         </details>
       </fieldset>
@@ -485,7 +579,7 @@ function save(id: string) {
         <component :is="a.stt ? Type : Sparkles" :size="16" />
         {{ a.stt ? '开始转写' : '生成音频' }}
       </button>
-      <button v-if="supportsProvider" class="muted" @click="navigate('settings', { tab: 'providers' })">
+      <button class="muted" @click="navigate('settings', { tab: 'providers' })">
         <Settings2 :size="14" />
         管理服务商
       </button>
@@ -522,7 +616,7 @@ function save(id: string) {
       </div>
       <div v-else-if="!a.stt || (!a.partial && !a.transcript)" class="output">
         <span class="empty-icon"><component :is="a.stt ? Mic : AudioLines" :size="25" /></span>
-        <h3>{{ workflows[a.workflow] }}</h3>
+        <h3>{{ translateUI(workflows[a.workflow]) }}</h3>
         <p>
           {{
             a.stt
@@ -539,7 +633,7 @@ function save(id: string) {
         :running="!!a.working"
         @clear="a.partial = ''"
       />
-      <Gallery kind="audio" :revision="a.revision" @use="a.useClip" @reuse="a.reuse" />
+      <Gallery kind="audio" :revision="a.revision" @removed="a.removed" @use="a.useClip" @reuse="a.reuse" />
     </section>
   </div>
 </template>

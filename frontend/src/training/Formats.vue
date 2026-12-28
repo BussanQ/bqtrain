@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, ref } from 'vue'
 import { Check, FolderOpen, PackageOpen } from 'lucide-vue-next'
 import { alertError, api, pick } from '../api'
@@ -173,7 +174,7 @@ async function calibration(quantize = false) {
             :aria-pressed="f.methods.includes(m)"
             @click="toggleOption(f.methods, m)"
           >
-            {{ formats[m] }}
+            {{ translateUI(formats[m]) }}
           </button>
         </div>
         <small v-if="compression && !decision">

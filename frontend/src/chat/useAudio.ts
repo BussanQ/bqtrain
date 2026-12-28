@@ -1,6 +1,6 @@
 import { computed, onActivated, onBeforeUnmount, onDeactivated, reactive, ref, watch } from 'vue'
-import { alertError, api, confirmAction, nativeOwner, notify, request, route } from '../api'
-import { humanError, newID, type Provider } from './protocol'
+import { alertError, api, confirmAction, notify, request, route } from '../api'
+import { bytes, humanError, newID, type Provider } from './protocol'
 import {
   audioPath as root,
   readTranscript,
@@ -15,7 +15,16 @@ import { extraOptions, mediaLoopback, phaseLabels, type CatalogItem, type MediaR
 
 interface SttEngine {
   loaded_model?: string
+  variants?: Record<string, string[]>
+  downloaded_variants?: Record<string, string[]>
+  gguf_variant?: string
+  context_length?: number
+  load_id?: string
+  default_device?: string
   available: boolean
+  translate?: boolean
+  custom_repo?: boolean
+  device?: string
   models: string[]
   downloaded_models?: string[]
   default_model?: string
@@ -36,7 +45,10 @@ interface SpeechStatus {
   audio_type?: string
   is_audio?: boolean
   audio_workflows?: string[]
-  audio_options?: Record<string, unknown>
+  audio_options?: { variant?: string; voices?: string[] }
+  device?: string
+  available?: boolean
+  load_id?: string
 }
 interface AudioResult {
   clips: { id: string; role: string; duration_s: number; sample_rate: number }[]
@@ -52,38 +64,48 @@ const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 const optionalNumber = (n: number | undefined) => (typeof n === 'number' && Number.isFinite(n) ? n : undefined)
 
 export function useAudio() {
-  const native = nativeOwner()
-  const speechRoot = native ? root : '/api/inference'
   const workflow = ref<Workflow>('transcribe')
   const stt = computed(() => workflow.value === 'transcribe')
   const music = computed(() => workflow.value === 'music')
   const tts = computed(() => ['clone', 'speak'].includes(workflow.value))
-  const requiresText = computed(() => !['transcribe', 'separate', 'convert'].includes(workflow.value))
   const engines = ref<Partial<Record<SttEngineName, SttEngine>>>({})
-  const engine = ref<SttEngineName>(native ? 'gguf' : 'transformers')
+  const diarization = ref<{ available: boolean; downloaded: boolean }>({ available: false, downloaded: false })
+  const translateSpeech = ref(false)
+  const engine = ref<SttEngineName>('gguf')
   const current = computed(() => engines.value[engine.value])
   const status = ref<SpeechStatus>({})
   const catalog = ref<CatalogItem[]>([])
   const voices = ref<Voice[]>([])
   const sources = ref<Provider[]>([])
-  const needsServer = computed(() => native && !stt.value && workflow.value !== 'speak')
-  const providers = computed(() => (needsServer.value ? sources.value.filter(mediaLoopback) : sources.value))
+  const taskProvider = computed(() => !stt.value && workflow.value !== 'speak')
+  const providers = computed(() => (taskProvider.value ? sources.value.filter(mediaLoopback) : sources.value))
   const providerId = ref('')
   const provider = computed(() => providers.value.find((p) => p.id === providerId.value))
   const systemVoices = ref<{ id: string; name: string }[]>([])
   const systemVoice = ref('')
   const useTaskAudio = ref(false)
-  const systemSpeech = computed(() => native && !providerId.value && workflow.value === 'speak')
-  const offersTaskAudio = computed(
-    () => native && workflow.value === 'speak' && !!provider.value && mediaLoopback(provider.value)
+  const selectedSpeech = ref('')
+  const selectedRow = computed(() =>
+    !providerId.value && !stt.value ? catalog.value.find((item) => item.id === selectedSpeech.value) : undefined
   )
-  const audioCpp = computed(() => needsServer.value || (offersTaskAudio.value && useTaskAudio.value))
-  const advanced = computed(() => (native ? audioCpp.value : !providerId.value))
+  const requiresText = computed(
+    () =>
+      !['transcribe', 'convert', 'separate'].includes(workflow.value) &&
+      !(workflow.value === 'edit' && ['dots_tts', 'firered_audio'].includes(selectedRow.value?.family || ''))
+  )
+  const systemSpeech = computed(() => selectedRow.value?.family === 'say' && workflow.value === 'speak')
+  const localAudio = computed(() => !providerId.value && !stt.value && !systemSpeech.value)
+  const offersTaskAudio = computed(
+    () => workflow.value === 'speak' && !!provider.value && mediaLoopback(provider.value)
+  )
+  const audioCpp = computed(
+    () => localAudio.value || taskProvider.value || (offersTaskAudio.value && useTaskAudio.value)
+  )
+  const advanced = audioCpp
   const remoteModels = ref<string[]>([])
   const remoteVoices = ref<{ id: string; name: string }[]>([])
   const remoteVoice = ref('')
   const selectedStt = ref('')
-  const selectedSpeech = ref('')
   const remoteModel = ref('')
   const selected = computed({
     get: () => (providerId.value ? remoteModel.value : stt.value ? selectedStt.value : selectedSpeech.value),
@@ -101,23 +123,48 @@ export function useAudio() {
     if (providerId.value) return Array.from(new Set([...remoteModels.value, ...(provider.value?.models || [])]))
     const task = stt.value ? 'asr' : music.value ? 'music' : workflow.value === 'separate' ? 'sep' : 'tts'
     const rows = catalog.value
-      .filter((x) => x.task === task || x.workflows?.includes(workflow.value))
+      .filter((x) => x.workflows?.includes(workflow.value) || (!x.workflows?.length && x.task === task))
       .map((x) => x.id)
     return Array.from(
-      new Set(
-        stt.value
-          ? [
-              ...(current.value?.models || []),
-              ...(current.value?.downloaded_models || []),
-              ...(engine.value === 'audiocpp' ? rows : []),
-            ]
-          : rows
-      )
+      new Set(stt.value ? [...(current.value?.models || []), ...(current.value?.downloaded_models || [])] : rows)
     )
   })
-  const device = ref(native ? 'default' : 'auto')
+  const device = ref('default')
   const variant = ref('')
   const contextLength = ref(0)
+  const variants = computed(
+    () => (stt.value ? current.value?.variants?.[selected.value] : selectedRow.value?.variants) || []
+  )
+  const quant = computed(() => variant.value || variants.value[0] || '')
+  const downloaded = computed(() => {
+    if (variants.value.length) {
+      const cached = stt.value
+        ? current.value?.downloaded_variants?.[selected.value]
+        : selectedRow.value?.downloaded_variants
+      return !!cached?.includes(quant.value)
+    }
+    return stt.value
+      ? !!current.value?.downloaded_models?.includes(selected.value)
+      : !!selectedRow.value?.downloaded
+  })
+  const matches = computed(() => {
+    if (systemSpeech.value) return true
+    if (active.value !== selected.value || !selected.value) return false
+    if (stt.value) {
+      const deviceName = device.value === 'default' ? current.value?.default_device : device.value
+      return (
+        current.value?.device === deviceName &&
+        (!variants.value.length ||
+          quant.value.toLowerCase() === (current.value?.gguf_variant || variants.value[0]).toLowerCase()) &&
+        (engine.value !== 'mtmd' || current.value?.context_length === (contextLength.value || 4096))
+      )
+    }
+    return (
+      (device.value === 'default' ? 'auto' : device.value) === status.value.device &&
+      quant.value === status.value.audio_options?.variant &&
+      !!status.value.audio_workflows?.includes(workflow.value)
+    )
+  })
   const language = ref('')
   const title = ref('')
   const speakers = ref(false)
@@ -193,11 +240,13 @@ export function useAudio() {
       !working.value &&
       !!selected.value.trim() &&
       (!providerId.value || !!provider.value) &&
-      (!needsServer.value || !!provider.value) &&
-      (!native ||
-        !!providerId.value ||
-        (stt.value ? current.value?.loaded_model === selected.value : models.value.includes(selected.value))) &&
+      (!!providerId.value || matches.value) &&
       (!requiresText.value || !!text.value.trim()) &&
+      (workflow.value !== 'edit' || selectedRow.value?.family !== 'dots_tts' || !!edit.markup.trim()) &&
+      (workflow.value !== 'edit' ||
+        selectedRow.value?.family !== 'firered_audio' ||
+        edit.mode === 'delivery' ||
+        !!edit.delivery.trim()) &&
       (!needsSource.value || !!source.value) &&
       (workflow.value !== 'clone' || !!reference.value) &&
       (workflow.value !== 'convert' || !!reference.value || !!conversion.voice)
@@ -212,20 +261,33 @@ export function useAudio() {
   async function updateStatus() {
     const [recognition, main] = await Promise.allSettled([
       api<Partial<Record<SttEngineName, SttEngine>>>(root + '/stt/status'),
-      api<SpeechStatus>(speechRoot + '/status'),
+      api<SpeechStatus>(root + '/status'),
     ])
     if (disposed) return
+    const first = !selectedStt.value
     if (main.status === 'fulfilled') {
       status.value = main.value
       if (!selectedSpeech.value && activeSpeech.value) selectedSpeech.value = activeSpeech.value
     }
     if (recognition.status === 'fulfilled') {
-      engines.value = recognition.value
+      const data = recognition.value as typeof engines.value & {
+        active_engine?: SttEngineName
+        diarization?: typeof diarization.value
+      }
+      engines.value = data
+      if (data.diarization) diarization.value = data.diarization
+      if (!selectedStt.value) {
+        const selected =
+          data.active_engine ||
+          (['gguf', 'transformers', 'audiocpp', 'mtmd'] as const).find((k) => data[k]?.available)
+        if (selected) engine.value = selected
+      }
       if (!selectedStt.value)
         selectedStt.value =
           current.value?.loaded_model || current.value?.default_model || current.value?.models?.[0] || ''
     } else if (stt.value) throw recognition.reason
     if (main.status === 'rejected' && !stt.value) throw main.reason
+    if (first) restoreSelection()
   }
   async function refreshVoices() {
     try {
@@ -240,18 +302,18 @@ export function useAudio() {
     const params = route.params
     try {
       const [available, data, system] = await Promise.all([
-        api<Provider[]>(native ? '/api/inference/media/providers' : '/api/providers/').catch(() => []),
+        api<Provider[]>('/api/inference/media/providers').catch(() => []),
         api<{ models: CatalogItem[] }>(root + '/catalog').catch(() => ({ models: [] })),
-        native ? api<{ id: string; name: string }[]>(root + '/system-voices').catch(() => []) : [],
+        api<{ id: string; name: string }[]>(root + '/system-voices').catch(() => []),
         updateStatus(),
         refreshVoices(),
       ])
       if (seq !== ticket || disposed) return
-      sources.value = available.filter((p) => p.is_enabled && (!native || p.native))
+      sources.value = available.filter((p) => p.is_enabled && p.native)
       catalog.value = data.models
       systemVoices.value = system
-      if (native && !selectedSpeech.value)
-        selectedSpeech.value = data.models.find((v) => v.family === 'say')?.id || ''
+      if (!selectedSpeech.value) selectedSpeech.value = data.models.find((v) => v.family === 'say')?.id || ''
+      if (!stt.value) chooseSpeech()
       if (!working.value && params.type === 'audio' && (params.model || params.workflow || params.provider)) {
         const item = catalog.value.find((m) => m.id === params.model)
         const task = item?.task
@@ -263,8 +325,8 @@ export function useAudio() {
               ? 'transcribe'
               : task === 'sep'
                 ? 'separate'
-                : 'speak'
-        if (task === 'asr' && item) engine.value = native ? 'gguf' : 'audiocpp'
+                : (item?.workflows?.[0] as Workflow) || 'speak'
+        if (task === 'asr' && item) engine.value = item.engine === 'audiocpp' ? 'audiocpp' : 'gguf'
         providerId.value = params.provider || ''
         if (params.model) selected.value = params.model
         variant.value = params.gguf_variant || ''
@@ -297,6 +359,8 @@ export function useAudio() {
     workflow,
     () => {
       providerId.value = ''
+      if (!stt.value) chooseSpeech()
+      restoreSelection()
       referenceText.value = reference.value?.transcript || ''
       problem.value = ''
       notice.value = ''
@@ -317,15 +381,60 @@ export function useAudio() {
   watch(
     engine,
     () => {
+      variant.value = ''
+      translateSpeech.value = false
+      if (device.value === 'gpu' && engine.value !== 'transformers') device.value = 'default'
       selectedStt.value =
         current.value?.loaded_model || current.value?.default_model || current.value?.models?.[0] || ''
+    },
+    { flush: 'sync' }
+  )
+  function chooseSpeech() {
+    const choices = models.value
+    if (activeSpeech.value && choices.includes(activeSpeech.value)) selectedSpeech.value = activeSpeech.value
+    else if (!choices.includes(selectedSpeech.value)) selectedSpeech.value = choices[0] || ''
+  }
+  function restoreSelection() {
+    const same = active.value === selected.value
+    const v = same ? (stt.value ? current.value?.gguf_variant : status.value.audio_options?.variant) : undefined
+    variant.value = v && variants.value.includes(v) && v !== variants.value[0] ? v : ''
+    if (stt.value) {
+      contextLength.value = same && current.value?.context_length !== 4096 ? current.value?.context_length || 0 : 0
+      if (same && current.value?.device)
+        device.value = current.value.default_device === current.value.device ? 'default' : current.value.device
+    } else {
+      device.value = (same ? status.value.device : undefined) || 'auto'
+    }
+  }
+  watch(
+    [selected, engine],
+    () => {
+      restoreSelection()
+      if (providerId.value) return
+      remoteVoice.value = ''
+      if (!stt.value) {
+        conversion.voice = ''
+        conversion.style = 'source'
+        conversion.mode = 'speech'
+        conversion.auto = false
+        conversion.pitch = 0
+        edit.mode = 'words'
+        if (selectedRow.value?.family === 'stable_audio') {
+          song.action = 'inpaint'
+          song.mode = selected.value.endsWith('-sfx') ? 'sfx' : 'song'
+        }
+        if (selectedRow.value?.family === 'ace_step') {
+          song.action = 'repaint'
+          song.mode = 'song'
+        }
+      }
     },
     { flush: 'sync' }
   )
   watch(reference, (src) => {
     referenceText.value = src?.transcript || ''
   })
-  watch([selected, device, variant], () => {
+  watch([selected, device, variant, contextLength], () => {
     plan.value = undefined
     problem.value = ''
     notice.value = ''
@@ -335,7 +444,7 @@ export function useAudio() {
     return {
       model: selected.value.trim(),
       engine: engine.value,
-      load_token: native ? operationId : undefined,
+      load_token: operationId,
       device: device.value,
       gguf_variant: variant.value.trim() || undefined,
       context_length: contextLength.value || 0,
@@ -345,9 +454,8 @@ export function useAudio() {
     return {
       model_path: selected.value.trim(),
       gguf_variant: variant.value.trim() || undefined,
-      audio_device: device.value,
-      load_request_id: operationId,
-      load_token: native ? operationId : undefined,
+      device: device.value,
+      load_token: operationId,
       use_saved_settings: true,
     }
   }
@@ -391,10 +499,41 @@ export function useAudio() {
       return perform('plan', async () => {
         plan.value = await api<Plan>(root + '/download-plan', loadPayload())
       })
+    return transfer(false)
+  }
+  function transfer(diar: boolean) {
     return perform('download', async () => {
-      const payload = sttPayload()
+      const payload = diar ? { engine: 'diarization' as const, model: 'sortformer' } : sttPayload()
       operationId = ''
-      const data = await api(root + '/stt/download', payload)
+      controller = new AbortController()
+      const currentPlan = await api<Plan & { repo_id: string; files: string[] }>(
+        root + '/stt/download',
+        { ...payload, preview: true },
+        'POST',
+        undefined,
+        controller.signal
+      )
+      if (
+        stopping.value ||
+        !(await confirmAction(
+          '从 ' +
+            currentPlan.repo_id +
+            ' 获取 ' +
+            currentPlan.files.length +
+            ' 个转写文件，最多下载 ' +
+            bytes(currentPlan.total_bytes) +
+            '。继续？',
+          '下载转写模型'
+        )) ||
+        stopping.value
+      )
+        return
+      controller = undefined
+      const data = await api(root + '/stt/download', {
+        ...payload,
+        hub_source: currentPlan.hub_source,
+        revision: currentPlan.revision,
+      })
       operationId = data.download_id || ''
       if (stopping.value) {
         await api(root + '/stt/download/cancel', { ...payload, download_id: operationId || undefined })
@@ -410,9 +549,12 @@ export function useAudio() {
           }
           if (nativeProgress.value?.error) throw new Error(nativeProgress.value.error)
           if (!disposed && !stopping.value && !nativeProgress.value?.cancelled) {
-            const target = engines.value[payload.engine]
-            if (target)
-              target.downloaded_models = Array.from(new Set([...(target.downloaded_models || []), payload.model]))
+            if (payload.engine === 'diarization') {
+              await updateStatus()
+              notify('说话人模型已下载')
+              return
+            }
+            await updateStatus()
             notify('转写模型已下载')
           }
         } finally {
@@ -438,31 +580,81 @@ export function useAudio() {
         await request(root + '/stt/load', sttPayload(), 'POST', {}, controller.signal).then((r) => r.text())
       } else {
         const id = operationId
+        const params = loadPayload()
+        controller = new AbortController()
+        const { signal } = controller
+        const next = (plan.value = await api<Plan>(root + '/download-plan', params, 'POST', undefined, signal))
+        if (next.incompatible_reason || next.plan_failed)
+          throw new Error(next.incompatible_reason || '无法获取音频模型文件清单')
+        const files = next.entries.flatMap((e) => e.files || [])
+        if (
+          files.length &&
+          !(await confirmAction(
+            '从 ' +
+              next.entries[0].repo_id +
+              ' 下载 ' +
+              bytes(next.total_bytes) +
+              ' 模型文件？\n' +
+              files[0] +
+              (files.length > 1 ? '\n另含 ' + (files.length - 1) + ' 个配套文件。' : ''),
+            '下载音频模型'
+          ))
+        )
+          return
+        if (signal.aborted || disposed || stopping.value) return
         async function poll() {
           try {
-            const p = await api(speechRoot + '/load-progress')
+            const p = await api(root + '/load-progress')
             if (id !== operationId || disposed) return
             stage.value = phaseLabels[p.phase] || p.phase || ''
-            percentage.value = p.fraction || 0
+            percentage.value =
+              p.fraction || (p.expected_bytes ? Math.min(1, p.downloaded_bytes / p.expected_bytes) : 0)
           } catch {
             /* The load response contains any terminal failure. */
           }
           if (id === operationId && !disposed) timer = setTimeout(poll, 950)
         }
         timer = setTimeout(poll, 700)
-        const loaded = await api(speechRoot + '/load', loadPayload())
+        const loaded = await api(
+          root + '/load',
+          {
+            ...params,
+            download: !!files.length,
+            revision: next.revision,
+            hub_source: next.hub_source,
+            download_files: files,
+          },
+          'POST',
+          undefined,
+          signal
+        )
+        plan.value = undefined
+        if (files.length) catalog.value = (await api<{ models: CatalogItem[] }>(root + '/catalog')).models
         if (loaded?.status === 'error') throw new Error(loaded.message || '加载失败')
       }
-      if (!stopping.value) notify(native ? '已选用模型' : '模型已加载')
+      if (!stopping.value) {
+        await updateStatus()
+        notify('已选用模型')
+      }
     })
   }
   async function unload() {
     const id = active.value
-    if (!id || !(await confirmAction((native ? '取消选用 ' : '从内存中卸载 ') + id + '？'))) return
+    if (!id || !(await confirmAction('取消选用 ' + id + '？'))) return
     return perform('unload', async () => {
       if (stt.value)
-        await api(root + '/stt/unload?engine=' + enc(engine.value) + '&model=' + enc(id), undefined, 'POST')
-      else await api(speechRoot + '/unload', { model_path: id })
+        await api(
+          root +
+            '/stt/unload?engine=' +
+            enc(engine.value) +
+            '&model=' +
+            enc(id) +
+            '&load_id=' +
+            enc(current.value?.load_id || ''),
+          undefined,
+          'POST'
+        )
+      else await api(root + '/unload', { model_path: id, load_id: status.value.load_id })
     })
   }
   async function stop() {
@@ -470,11 +662,11 @@ export function useAudio() {
     stopping.value = true
     try {
       if (controller) controller.abort()
-      else if (working.value === 'load')
-        await api(speechRoot + '/unload', { model_path: selected.value, cancel_load_request_id: operationId })
+      if (working.value === 'load' && !stt.value && !controller)
+        await api(root + '/unload', { model_path: selected.value, cancel_load_request_id: operationId })
       else if (working.value === 'download' && operationId)
         await api(root + '/stt/download/cancel', { ...sttPayload(), download_id: operationId || undefined })
-      else if (working.value === 'run') await api(root + '/cancel', { cancel_id: operationId })
+      else if (working.value === 'run' && !controller) await api(root + '/cancel', { cancel_id: operationId })
     } catch (e) {
       stopping.value = false
       alertError(e)
@@ -491,11 +683,17 @@ export function useAudio() {
       language: language.value.trim() || undefined,
       title: title.value.trim() || undefined,
       timestamps: timestamps.value,
-      speakers: (!native || !!providerId.value) && speakers.value,
+      speakers: speakers.value,
+      translate: translateSpeech.value && !!(providerId.value || current.value?.translate),
       speaker_accent: accent.value.trim() || undefined,
       ...(providerId.value
         ? { provider_id: providerId.value }
-        : { engine: engine.value, device: device.value, context_length: contextLength.value || 0 }),
+        : {
+            engine: engine.value,
+            device: device.value,
+            context_length: contextLength.value || 0,
+            load_id: current.value?.load_id,
+          }),
     }
     const response = await request(
       root + '/transcribe/source',
@@ -509,9 +707,13 @@ export function useAudio() {
       if (event.text != null) partial.value = event.text
       if (event.phase)
         stage.value =
-          ({ transcribing: '正在转写', downloading_aligner: '下载时间轴模型' } as Record<string, string>)[
-            event.phase
-          ] ||
+          (
+            {
+              transcribing: '正在转写',
+              diarizing: '正在区分说话人',
+              downloading_aligner: '下载时间轴模型',
+            } as Record<string, string>
+          )[event.phase] ||
           phaseLabels[event.phase] ||
           event.phase
       if (event.duration && event.processed_seconds) percentage.value = event.processed_seconds / event.duration
@@ -529,22 +731,36 @@ export function useAudio() {
       cancel_id: operationId,
       text: requiresText.value ? text.value.trim() : undefined,
     }
-    const speech = { instructions: instructions.value.trim() || undefined, speed: optionalNumber(speed.value) }
+    const speech = {
+      instructions:
+        !localAudio.value || ['qwen3_tts', 'voxcpm2', 'firered_audio'].includes(selectedRow.value?.family || '')
+          ? instructions.value.trim() || undefined
+          : undefined,
+      speed: optionalNumber(speed.value),
+    }
     if (systemSpeech.value)
       return { ...common, speed: optionalNumber(speed.value), voice: systemVoice.value || undefined }
     if (providerId.value && !audioCpp.value)
-      return { ...common, ...speech, voice: remoteVoice.value.trim() || undefined, provider_id: providerId.value }
+      return {
+        ...common,
+        ...speech,
+        voice: remoteVoice.value.trim() || undefined,
+        provider_id: providerId.value,
+        version: provider.value?.updated_at,
+      }
     const hints = options.value.trim() ? extraOptions(options.value) : undefined
     if (hints && Object.values(hints).some((v) => v !== null && typeof v === 'object'))
       throw new Error('每个音频参数须为数字、文本或布尔值。')
     const local = {
       ...common,
-      ...(audioCpp.value ? { provider_id: providerId.value, audio_cpp: true } : {}),
+      ...(providerId.value
+        ? { provider_id: providerId.value, audio_cpp: true, version: provider.value?.updated_at }
+        : { load_id: status.value.load_id }),
       seed: optionalNumber(seed.value),
       options: hints,
     }
     const from = sourceRef(source.value)
-    const ref = sourceRef(reference.value)
+    const ref = localAudio.value && flow === 'speak' ? undefined : sourceRef(reference.value)
     const reference_text = referenceText.value.trim() || undefined
     if (flow === 'separate') return { ...local, inputs: { source: from } }
     if (flow === 'convert')
@@ -568,13 +784,17 @@ export function useAudio() {
           edit.mode === 'words'
             ? {
                 mode: edit.mode,
-                markup: edit.markup.trim() || undefined,
-                instructions: edit.delivery.trim()
-                  ? edit.delivery
-                      .split('\n')
-                      .map((s) => s.trim())
-                      .filter(Boolean)
-                  : undefined,
+                markup:
+                  !localAudio.value || selectedRow.value?.family === 'dots_tts'
+                    ? edit.markup.trim() || undefined
+                    : undefined,
+                instructions:
+                  (!localAudio.value || selectedRow.value?.family === 'firered_audio') && edit.delivery.trim()
+                    ? edit.delivery
+                        .split('\n')
+                        .map((s) => s.trim())
+                        .filter(Boolean)
+                    : undefined,
               }
             : { mode: edit.mode, speed: optionalNumber(speed.value), pitch_steps: optionalNumber(edit.pitch) },
       }
@@ -586,7 +806,10 @@ export function useAudio() {
         ...local,
         mode: song.mode,
         variations: song.variations,
-        lyrics: song.mode === 'song' && !song.instrumental ? song.lyrics.trim() || undefined : undefined,
+        lyrics:
+          selectedRow.value?.family !== 'stable_audio' && song.mode === 'song' && !song.instrumental
+            ? song.lyrics.trim() || undefined
+            : undefined,
         instrumental: song.mode === 'song' && song.instrumental,
         duration_s: song.mode !== 'edit' ? optionalNumber(song.duration) : undefined,
         inputs: song.mode === 'edit' ? { source: from } : undefined,
@@ -610,13 +833,14 @@ export function useAudio() {
       inputs: {
         reference: ref,
         reference_text: ref ? reference_text : undefined,
-        emotion: sourceRef(emotion.value),
+        emotion: localAudio.value ? undefined : sourceRef(emotion.value),
       },
     }
   }
   async function generate() {
     result.value = undefined
-    const response = await api<AudioResult>(root + '/run', generatePayload())
+    controller = new AbortController()
+    const response = await api<AudioResult>(root + '/run', generatePayload(), 'POST', undefined, controller.signal)
     if (stopping.value) return
     result.value = response
     notice.value = [
@@ -631,10 +855,19 @@ export function useAudio() {
   function submit() {
     if (ready.value) return perform('run', stt.value ? transcribe : generate)
   }
+  function removed(ids: string[]) {
+    if (result.value) {
+      result.value.clips = result.value.clips.filter((c) => !ids.includes(c.id))
+      if (!result.value.clips.length) result.value = undefined
+    }
+    for (const slot of [source, reference, emotion]) {
+      if (slot.value?.kind === 'clip' && ids.includes(slot.value.id)) slot.value = undefined
+    }
+  }
   function useClip(item: MediaRecord) {
     if (working.value) return
     const s: Source = { id: item.id, kind: 'clip', name: item.prompt || item.id, duration_s: item.duration_s }
-    if (native && workflow.value === 'speak' && !audioCpp.value) workflow.value = 'clone'
+    if (workflow.value === 'speak' && (!providerId.value || !audioCpp.value)) workflow.value = 'clone'
     if (tts.value || (workflow.value === 'convert' && source.value)) reference.value = s
     else {
       if (music.value) song.mode = 'edit'
@@ -646,8 +879,7 @@ export function useAudio() {
     if (working.value) return
     if (item.workflow && Object.hasOwn(workflows, item.workflow)) workflow.value = item.workflow as Workflow
     text.value = item.prompt || ''
-    if (item.model && !providerId.value && (!native || models.value.includes(item.model)))
-      selectedSpeech.value = item.model
+    if (item.model && !providerId.value && models.value.includes(item.model)) selectedSpeech.value = item.model
     if (systemSpeech.value && typeof item.settings?.voice === 'string') systemVoice.value = item.settings.voice
     if (item.settings?.instructions) instructions.value = String(item.settings.instructions)
     if (typeof item.settings?.speed === 'number') speed.value = item.settings.speed
@@ -656,8 +888,10 @@ export function useAudio() {
   }
 
   return reactive({
-    native,
-    needsServer,
+    localAudio,
+    variants,
+    downloaded,
+    matches,
     systemVoice,
     systemVoices,
     systemSpeech,
@@ -690,6 +924,9 @@ export function useAudio() {
     language,
     title,
     speakers,
+    diarization,
+    translateSpeech,
+    downloadDiarization: () => transfer(true),
     timestamps,
     accent,
     source,
@@ -729,6 +966,7 @@ export function useAudio() {
     stop,
     submit,
     useClip,
+    removed,
     reuse,
   })
 }

@@ -1,4 +1,5 @@
 <script setup lang="ts" generic="T extends Record<string, unknown>">
+import { label as translateUI } from '../words'
 type Field = [
   key: keyof T & string,
   label: string,
@@ -11,7 +12,7 @@ defineProps<{ target: T; fields: Field[] }>()
 </script>
 <template>
   <label v-for="[k, title, min, max, step, hint] in fields" :key="k" class="ft-label">
-    {{ title }}
+    {{ translateUI(title) }}
     <input
       v-model.number="target[k]"
       type="number"

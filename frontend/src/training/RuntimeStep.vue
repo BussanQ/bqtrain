@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { diagnostic } from '../words'
+import { label as translateUI } from '../words'
 import { computed, ref, watch } from 'vue'
 import { BarChart3, Cpu, HardDrive, LoaderCircle, Workflow } from 'lucide-vue-next'
 import { api, confirmAction } from '../api'
@@ -121,6 +123,7 @@ async function probe() {
       'parallel_mode',
       'cpu_processes',
       'parallel_spec',
+      'fsdp2_row_sharded_embedding',
       'offload_layers',
       'packing',
       'is_dataset_image',
@@ -181,7 +184,7 @@ function precision() {
       </button>
     </div>
     <div v-if="issues.length || (f.drafter.enabled && !discrete && capability?.device !== 'mlx')" class="ft-warn">
-      <p v-for="issue in issues" :key="issue">{{ issue }}</p>
+      <p v-for="issue in issues" :key="issue">{{ diagnostic(issue) }}</p>
       <button class="ft-link" @click="reset">恢复设备默认设置</button>
     </div>
     <div class="ft-grid">
@@ -192,7 +195,7 @@ function precision() {
         </select>
         <select v-else v-model="p.parallel_mode">
           <option v-for="m in layouts" :key="m.mode" :title="m.reason" :value="m.mode" :disabled="!m.available">
-            {{ modes[m.mode] || m.mode }}
+            {{ translateUI(modes[m.mode] || m.mode) }}
           </option>
         </select>
       </label>
@@ -202,7 +205,9 @@ function precision() {
       </label>
       <p v-if="!singleOnly && p.parallel_mode === 'ddp'" class="ft-note ft-wide">
         {{
-          discrete ? '每张选定显卡运行一个 NCCL 进程。' : '使用 PyTorch 和 Gloo 在 CPU 上同步梯度。'
+          discrete
+            ? '每张选定显卡运行一个 ' + (capability?.distributed_backend || '分布式') + ' 进程。'
+            : '使用 PyTorch 和 Gloo 在 CPU 上同步梯度。'
         }}每个进程都会加载完整模型，总批次随进程数增加。
       </p>
       <label class="ft-label">
@@ -258,7 +263,7 @@ function precision() {
         {{
           p.gpu_ids.length
             ? '分配顺序 · GPU ' + p.gpu_ids.join(' → GPU ')
-            : ['layer_split', 'ddp'].includes(p.parallel_mode) && !singleOnly
+            : !['auto', 'single'].includes(p.parallel_mode) && !singleOnly
               ? '将使用所有可见显卡。'
               : '默认使用第一张可见显卡。'
         }}
@@ -266,7 +271,7 @@ function precision() {
     </div>
     <div v-if="plan" class="ft-column ft-info">
       <div class="ft-split">
-        <strong>{{ modes[plan.mode] || plan.mode }} · {{ plan.world_size }} 进程</strong>
+        <strong>{{ translateUI(modes[plan.mode] || plan.mode) }} · {{ plan.world_size }} 进程</strong>
         <span>
           {{
             plan.estimate?.required_gb
@@ -281,20 +286,20 @@ function precision() {
         <span v-if="plan.gpu_ids?.length" class="badge">GPU {{ plan.gpu_ids.join('、') }}</span>
         <span v-if="plan.spec" class="ft-code">{{ plan.spec }}</span>
       </div>
-      <p v-if="plan.error" class="ft-error">{{ plan.error.message }}</p>
+      <p v-if="plan.error?.message" class="ft-error">{{ diagnostic(plan.error.message) }}</p>
       <p class="ft-note">{{ plan.reason }}</p>
-      <p v-for="text in plan.warnings" :key="text" class="ft-warn">{{ text }}</p>
+      <p v-for="text in plan.warnings" :key="text" class="ft-warn">{{ diagnostic(text) }}</p>
       <p v-for="text in plan.notes" :key="text" class="ft-note">{{ text }}</p>
       <dl v-if="discrete && plan.estimate?.per_gpu_gb" class="ft-values">
         <template v-for="(gb, k) in plan.estimate.per_gpu_gb" :key="k">
-          <dt>{{ modes[k] || k }}</dt>
+          <dt>{{ translateUI(modes[k] || k) }}</dt>
           <dd>{{ gb == null ? '启动时估算' : fmt(gb, 1) + ' GiB / GPU' }}</dd>
         </template>
       </dl>
       <details v-if="discrete && plan.modes?.length">
         <summary>此模型的并行选项</summary>
         <div v-for="m in plan.modes" :key="m.mode" class="ft-split mode">
-          <span>{{ modes[m.mode] || m.mode }}</span>
+          <span>{{ translateUI(modes[m.mode] || m.mode) }}</span>
           <small v-if="!m.available" :title="m.reason">{{ m.reason || '不可用' }}</small>
           <button
             v-else

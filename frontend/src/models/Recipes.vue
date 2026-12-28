@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import {
   ArrowDownToLine,
@@ -73,6 +74,7 @@ import RecipeColumn from './RecipeColumn.vue'
 import RecipeJob from './RecipeJob.vue'
 import RecipeJson from './RecipeJson.vue'
 import RecipeModels from './RecipeModels.vue'
+import { useRecipeLaunch } from './recipeLaunch'
 import RecipeProcessors from './RecipeProcessors.vue'
 import RecipeRunSetup from './RecipeRunSetup.vue'
 import RecipeSeed from './RecipeSeed.vue'
@@ -138,6 +140,7 @@ const chooser = ref<HTMLInputElement>()
 const history = ref<Execution[]>([])
 const loadingHistory = ref(false)
 const jobs = useRecipeJobs()
+const launch = useRecipeLaunch()
 const { live, current, historical, logs, visible, running, warning } = jobs
 const records = computed(() =>
   library.value.filter((r) => r.name.toLocaleLowerCase().includes(query.value.toLocaleLowerCase().trim()))
@@ -358,7 +361,20 @@ function saveSeed(config: Config | undefined, ui: Config) {
     if (config) p.recipe.seed_config = config
     else delete p.recipe.seed_config
     for (const key of Object.keys(p.ui)) if (key.startsWith('seed_')) delete p.ui[key]
-    Object.assign(p.ui, ui)
+    const { seed_drop_columns = [], ...rest } = ui
+    Object.assign(p.ui, rest)
+    const idx = p.recipe.processors.findIndex(
+      (item) => item.name === 'drop_seed_columns' && item.processor_type === 'drop_columns'
+    )
+    if (idx >= 0 && !seed_drop_columns.length) p.recipe.processors.splice(idx, 1)
+    else if (idx >= 0) p.recipe.processors[idx].column_names = seed_drop_columns
+    else if (seed_drop_columns.length) {
+      p.recipe.processors.push({
+        name: 'drop_seed_columns',
+        processor_type: 'drop_columns',
+        column_names: seed_drop_columns,
+      })
+    }
   })
 }
 function saveModels(value: Recipe) {
@@ -545,6 +561,7 @@ async function run(config: Config) {
   try {
     const value = { ...p, run: config as RecipePayload['run'] }
     if (!(await validate(value, true))) return
+    if (!(await launch.prepare(value.recipe))) return
     p.run = value.run
     const saved = await save()
     if (saved) {
@@ -657,7 +674,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcuts))
     </div>
     <button v-if="recent && live" class="running" @click="selectJob()">
       <LoaderCircle class="spin" :size="16" />
-      {{ live.recipeName || '配方任务' }} · {{ stateNames[live.status] }}
+      {{ live.recipeName || '配方任务' }} · {{ translateUI(stateNames[live.status]) }}
       <span class="push" />
       查看进度
       <ChevronRight :size="16" />
@@ -668,12 +685,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcuts))
       <button v-for="t in templates" :key="t.id" class="panel" @click="create(t.id)">
         <span class="row">
           <span class="mark"><component :is="icons[t.id]" :size="18" /></span>
-          <strong>{{ t.name }}</strong>
+          <strong>{{ translateUI(t.name) }}</strong>
           <span class="push" />
           <ArrowUpRight class="muted" :size="15" />
         </span>
-        <span class="description">{{ t.desc }}</span>
-        <span class="meta">{{ t.tag }} · {{ templatePayload(t.id).recipe.columns.length }} 个生成列</span>
+        <span class="description">{{ translateUI(t.desc) }}</span>
+        <span class="meta">
+          {{ translateUI(t.tag) }} · {{ templatePayload(t.id).recipe.columns.length }} 个生成列
+        </span>
       </button>
     </div>
     <div class="section-title row">
@@ -827,7 +846,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcuts))
     </div>
     <div v-if="!panel && error" class="error-box">
       <CircleAlert :size="16" />
-      {{ error }}
+      {{ translateUI(error) }}
     </div>
     <div v-if="validation.length" class="issues error-box">
       <p v-for="(v, i) in validation" :key="i">
@@ -838,7 +857,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcuts))
     <button v-if="recent && live" class="running" @click="selectJob()">
       <LoaderCircle v-if="running" class="spin" :size="16" />
       <Check v-else :size="16" />
-      {{ live.recipeName || '当前任务' }} · {{ stateNames[live.status] || live.status }}
+      {{ live.recipeName || '当前任务' }} · {{ translateUI(stateNames[live.status] || live.status) }}
       <span v-if="running && live.progress?.percent != null">{{ Number(live.progress.percent).toFixed(1) }}%</span>
       <span v-else-if="live.dataset_rows != null">{{ live.dataset_rows }} 行</span>
       <span class="push" />
@@ -857,7 +876,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcuts))
     />
     <div v-else class="cat-table nodes">
       <div v-for="b in graph" :key="b.kind + '-' + b.index" class="entry">
-        <span class="pill" :class="{ positive: b.kind === 'column' }">{{ b.title }}</span>
+        <span class="pill" :class="{ positive: b.kind === 'column' }">{{ translateUI(b.title) }}</span>
         <div class="push">
           <button class="title" @click="edit(b)">{{ b.detail }}</button>
           <p class="hint truncate">{{ b.description }}</p>
@@ -913,6 +932,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcuts))
       :name="editor.name"
       :payload="payload"
       :busy="busy"
+      :loading="launch.local.loading"
+      @cancel-load="launch.local.cancelLoad"
       :error="error"
       @close="open('')"
       @start="run"
@@ -947,7 +968,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcuts))
           支持 BQTrain 配方与 Data Designer 配置。导入第三方文件时，请检查数据来源、服务端点和 MCP 命令。
         </p>
         <RecipeJson :rows="22" v-model="json" />
-        <div v-if="error" class="error-box">{{ error }}</div>
+        <div v-if="error" class="error-box">{{ translateUI(error) }}</div>
       </form>
       <template #footer>
         <button @click="open('')">取消</button>
@@ -955,7 +976,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcuts))
       </template>
     </CatalogDialog>
     <CatalogDialog v-else-if="panel === 'history'" title="运行记录" @close="open('')">
-      <div v-if="error" class="error-box">{{ error }}</div>
+      <div v-if="error" class="error-box">{{ translateUI(error) }}</div>
       <div v-if="history.length" class="cat-table">
         <div class="entry" v-for="h in history" :key="h.id">
           <span class="mark">
@@ -967,7 +988,9 @@ onBeforeUnmount(() => window.removeEventListener('keydown', shortcuts))
             <div class="meta">
               <span>
                 {{
-                  !terminal(h.status) && live?.jobId !== h.jobId ? '状态未知' : stateNames[h.status] || h.status
+                  !terminal(h.status) && live?.jobId !== h.jobId
+                    ? '状态未知'
+                    : translateUI(stateNames[h.status] || h.status)
                 }}
               </span>
               <span v-if="h.dataset_rows || h.rows">{{ h.dataset_rows || h.rows }} 行</span>

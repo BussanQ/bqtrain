@@ -1,6 +1,8 @@
+import { diagnostic, label } from '../words.ts'
 import { type DeviceFeatures, deviceProblems, variantProblem } from './resources.ts'
 import {
   type Capability,
+  type MediaInfo,
   type TrainForm,
   supportsRoles,
   dataName,
@@ -18,9 +20,17 @@ const decimal = (n: unknown, min: number, max: number) =>
   typeof n === 'number' && Number.isFinite(n) && n >= min && n <= max
 const rate = (n: string | number) => Number(n) > 0 && Number(n) < 1
 const set = (n: unknown) => n != null && n !== ''
-export function validate(f: TrainForm, device = '', cap?: Capability, features?: DeviceFeatures): Issue[] {
+import { repositoryName, localPath } from './catalog.ts'
+export function validate(
+  f: TrainForm,
+  device = '',
+  cap?: Capability,
+  features?: DeviceFeatures,
+  info?: MediaInfo,
+  member = false
+): Issue[] {
   const issues: Issue[] = []
-  const fail = (step: number, message: string) => issues.push({ step, message })
+  const fail = (step: number, message: string) => issues.push({ step, message: diagnostic(message) })
   const { mode, objective, p, media: m } = f
   const media = mode === 'diffusion'
   const mlx = device === 'mlx'
@@ -28,11 +38,44 @@ export function validate(f: TrainForm, device = '', cap?: Capability, features?:
   const rl = isRL(objective)
   if (!(media ? m.base_model : p.model_name).trim()) fail(0, '请选择模型或填写模型标识。')
   if (!dataName(f)?.trim()) fail(1, '请选择训练数据集。')
+  if (
+    !media &&
+    p.model_name.trim() &&
+    !p.model_local_path &&
+    !localPath(p.model_name) &&
+    !repositoryName(p.model_name, 'models')
+  )
+    fail(
+      0,
+      '请填写绝对路径或有效的 Hub 模型标识。每段最多 96 个字符，不能含连续的点或短横线，也不能以 .git 结尾。'
+    )
+  if (!media && f.source === 'hub' && p.hf_dataset.trim() && !repositoryName(p.hf_dataset, 'datasets'))
+    fail(1, '请填写有效的 Hub 数据集标识。每段最多 96 个字符，不能含连续的点或短横线，也不能以 .git 结尾。')
+  if (member && !media) {
+    if (['vision', 'audio', 'decision'].includes(mode))
+      fail(0, '成员训练可选本地文本、偏好与嵌入任务，图像生成请使用媒体训练。')
+    if (f.source === 's3') fail(1, '成员训练仅可使用当前账号内的数据，不支持 S3 凭据。')
+    if (f.source === 'hub' && p.hf_dataset && (!p.dataset_local_path || p.dataset_streaming))
+      fail(1, '请先下载数据集，选择账号内的缓存版本并关闭流式读取。')
+    if (
+      f.trustFingerprint ||
+      p.enable_wandb ||
+      p.enable_tensorboard ||
+      f.drafter.enabled ||
+      (f.objective === 'grpo' && f.grpo.use_vllm)
+    )
+      fail(3, '成员训练不支持自定义代码、外部日志、草稿训练或 vLLM。')
+  }
   if (media) {
-    if (m.model_family === 'wan' && (!integer(m.num_frames, 5, 129) || (m.num_frames - 1) % 4 !== 0))
-      fail(2, '视频采样帧数应在 5 到 129 之间，且为 4 的倍数加 1。')
-    if (['flux', 'sd3', 'wan'].includes(m.model_family) && m.resolution % 16 !== 0)
-      fail(2, '此模型的分辨率应为 16 的倍数。')
+    const id = m.model_family
+    if (id === 'moss-image' && !f.trustFingerprint) fail(0, '请检查并允许此版本的 MOSS 管线。')
+    const family = info?.families.find((f) => f.name === id)
+    const frames = family?.is_video || id === 'wan' ? [family?.min_frames ?? 5, family?.frame_stride ?? 4] : null
+    if (frames && (!integer(m.num_frames, frames[0], 129) || (m.num_frames - frames[0]) % frames[1]))
+      fail(2, '采样帧数从 ' + frames[0] + ' 开始，每次增加 ' + frames[1] + '，最多 129 帧。')
+    const multiple = family?.resolution_multiple || (['', 'sd15', 'sdxl'].includes(id) ? 8 : 16)
+    if (m.resolution % multiple) fail(2, '此模型的分辨率应为 ' + multiple + ' 的倍数。')
+    if (m.sample_every && !m.sample_prompts.some((v) => v.trim())) fail(3, '请填写采样提示词或关闭定期预览。')
     if (!m.output_dir.trim()) fail(0, '请指定输出目录。')
     if (/[\\/]/.test(m.output_dir) || /^\./.test(m.output_dir)) fail(0, '请填写单个新目录名，不能以点开头。')
     if (!integer(m.resolution, 64, 2048) || m.resolution % 8) fail(2, '图像分辨率需为 64 到 2048 间的 8 的倍数。')
@@ -67,6 +110,24 @@ export function validate(f: TrainForm, device = '', cap?: Capability, features?:
 
   if ((mlx || cpu) && (p.model_format === 'gguf' || /[.-]gguf$/i.test(p.model_name)))
     fail(0, 'GGUF 训练需要 CUDA 和 Unsloth，请选择 Safetensors 模型。')
+  if (
+    !full &&
+    !['decision', 'embedding'].includes(mode) &&
+    set(p.loraplus_lr_ratio) &&
+    (!decimal(p.loraplus_lr_ratio, 0, 1024) || p.loraplus_lr_ratio === 0)
+  )
+    fail(2, 'LoRA+ 学习率倍率应大于 0 且不超过 1024。')
+  if (objective === 'cpt') {
+    if (!p.target_modules.some((name) => name.trim() && !['embed_tokens', 'lm_head'].includes(name.trim())))
+      fail(2, '继续预训练至少需要一个投影模块，例如 q_proj')
+    if (
+      set(p.embedding_learning_rate) &&
+      (!decimal(p.embedding_learning_rate, 0, 1) ||
+        p.embedding_learning_rate === 0 ||
+        p.embedding_learning_rate === 1)
+    )
+      fail(2, '嵌入学习率须大于 0 且小于 1。')
+  }
   if (mode === 'embedding' && objective === 'cpt') fail(0, '嵌入模型支持 LoRA 和全量微调。')
   if (mode === 'decision' && p.decision_head === 'd1' && device && !mlx)
     fail(0, 'd1 仅支持 Apple Silicon 上的 LFM3-VL 和 LFM3-Omni。')
@@ -139,6 +200,11 @@ export function validate(f: TrainForm, device = '', cap?: Capability, features?:
     const q = f.preference
     if (objective === 'kto' && p.batch_size < 2 && q.loss_type !== 'apo_zero_unpaired')
       fail(2, 'KTO 每批至少需要两条样本。')
+    if (
+      objective === 'kto' &&
+      [q.desirable_weight, q.undesirable_weight].some((v) => set(v) && (!decimal(v, 0, 100) || v === 0))
+    )
+      fail(2, 'KTO 样本权重应大于 0 且不超过 100。')
     if (set(q.max_prompt_length) && !integer(q.max_prompt_length, 8, Math.min(131072, p.max_seq_length - 1)))
       fail(2, '提示长度需至少 8 个词元，并预留回答空间。')
     if (set(q.beta) && (!decimal(q.beta, 0, 10) || q.beta === 0)) fail(2, '偏好强度应大于 0 且不超过 10。')
@@ -159,8 +225,16 @@ export function validate(f: TrainForm, device = '', cap?: Capability, features?:
       fail(2, 'vLLM 的显存比例应大于 0.05 且小于 0.96。')
     if (g.max_completion_length + (g.max_prompt_length || 1) > p.max_seq_length)
       fail(2, '提示和生成长度之和不得超过序列长度。')
-    if (!g.rewards.length || g.rewards.some((r) => r.type === 'regex_match' && !r.pattern.trim()))
+    if (
+      !g.rewards.length ||
+      g.rewards.length > 8 ||
+      g.rewards.some((r) => r.type === 'regex_match' && !r.pattern.trim())
+    )
       fail(2, '请至少配置一条有效的奖励规则。')
+    if (g.rewards.some((r) => !decimal(r.weight, -100, 100))) fail(2, 'GRPO 奖励权重必须在 -100 到 100 之间')
+    else if (g.rewards.length && g.rewards.every((r) => r.weight === 0))
+      fail(2, '至少一项 GRPO 奖励的权重需要非零')
+    if (set(g.beta) && !decimal(g.beta, 0, 10)) fail(2, 'GRPO 的 KL 系数应在 0 到 10 之间。')
   }
   for (const problem of deviceProblems(f, device, cap, features)) fail(3, problem)
   if (!integer(p.save_steps, 0, 1000000) || !integer(p.save_total_limit, 0, 100))
@@ -192,7 +266,7 @@ export function runSummary(f: TrainForm) {
   const media = f.mode === 'diffusion'
   const model = media ? f.media.base_model : f.p.model_name
   const amount = f.bySteps
-    ? (media ? f.media.train_steps : f.p.max_steps) + ' 步'
-    : (media ? f.media.num_epochs : f.p.num_epochs) + ' 轮'
+    ? (media ? f.media.train_steps : f.p.max_steps) + label(' 步')
+    : (media ? f.media.num_epochs : f.p.num_epochs) + label(' 轮')
   return [shortName(model), shortName(dataName(f)), amount].join(' · ')
 }

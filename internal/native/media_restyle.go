@@ -34,6 +34,8 @@ type restyleJob struct {
 	input, control []byte
 }
 type restyleSource struct {
+	service    *Service
+	pipeline   mediaModel
 	dir, video string
 	files      []string
 	seconds    float64
@@ -45,9 +47,10 @@ func (s *Service) mediaRestyle(w http.ResponseWriter, r *http.Request, tail stri
 	if r.Method == "GET" || r.Method == "HEAD" {
 		if tail == "status" {
 			status := M{"available": true, "setup": M{"active": false}}
-			if mediaBinary("ffmpeg") == "" || mediaBinary("ffprobe") == "" {
-				status["available"], status["reason"] = false, "生成视频需要 FFmpeg 与 ffprobe。配置后可刷新状态，图像序列仍可预览。"
+			if !s.canEncodeRestyle() {
+				status["available"], status["reason"] = false, "请配置含 PyAV 的计算环境或 FFmpeg 和 ffprobe。图像序列仍可预览。"
 			}
+			s.restyleStatus(r, status)
 			return status, nil
 		}
 		h.mu.Lock()
@@ -108,7 +111,7 @@ func (s *Service) mediaRestyle(w http.ResponseWriter, r *http.Request, tail stri
 			os.RemoveAll(dir)
 		}
 	}()
-	src := &restyleSource{dir: dir, params: M{}}
+	src := &restyleSource{dir: dir, params: M{}, service: s}
 	if err = src.read(w, r); err != nil {
 		return nil, err
 	}
@@ -120,8 +123,8 @@ func (s *Service) mediaRestyle(w http.ResponseWriter, r *http.Request, tail stri
 		defer done()
 		return src.preview(ctx)
 	}
-	if mediaBinary("ffmpeg") == "" || mediaBinary("ffprobe") == "" {
-		return nil, errors.New("请配置 FFmpeg 和 ffprobe")
+	if !s.canEncodeRestyle() {
+		return nil, errors.New("请先配置含 PyAV 的计算环境或 FFmpeg 和 ffprobe")
 	}
 	id := randomID()
 	provider := str(src.params, "provider_id")
@@ -141,6 +144,14 @@ func (s *Service) mediaRestyle(w http.ResponseWriter, r *http.Request, tail stri
 			done()
 			return nil, errors.New("风格迁移需要本机 sd-server 的回环地址")
 		}
+	} else if src.params["filter"] == "diffusers" {
+		src.pipeline, err = s.readyTransfer(r)
+		if err != nil {
+			done()
+			return nil, err
+		}
+	}
+	if c != nil || src.pipeline.id != "" {
 		prompt := str(src.params, "prompt")
 		if prompt == "" || strings.Contains(strings.ToLower(prompt), "<lora:") {
 			done()
@@ -157,7 +168,7 @@ func (s *Service) mediaRestyle(w http.ResponseWriter, r *http.Request, tail stri
 		status["seed"] = seed
 	} else if src.params["filter"] != "ink" {
 		done()
-		return nil, errors.New("请选择本机线稿或配置 sd-server")
+		return nil, errors.New("请选择本机线稿、Diffusers 或 sd-server")
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	h.mu.Lock()
@@ -222,7 +233,8 @@ func (src *restyleSource) read(w http.ResponseWriter, r *http.Request) error {
 		key := part.FormName()
 		switch key {
 		case "video", "frames":
-			if src.video != "" || len(frames) >= restyleMax || key == "video" && len(frames) != 0 || part.FileName() == "" {
+			if src.video != "" || len(frames) >= restyleMax || key == "video" && len(frames) != 0 ||
+				part.FileName() == "" {
 				return errors.New("请选择单个视频或 5 至 121 张连续图像")
 			}
 			limit := int64(mediaVideoMax)
@@ -278,14 +290,22 @@ func (src *restyleSource) read(w http.ResponseWriter, r *http.Request) error {
 
 func (src *restyleSource) decode(ctx context.Context) error {
 	if src.video != "" {
-		meta, err := probeMediaVideo(ctx, src.dir, src.video)
-		if err != nil {
-			return err
-		}
-		src.seconds = mediaFloat(meta, "duration_s", 0)
-		filter := fmt.Sprintf("fps=%d,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d", restyleFPS, restyleWidth, restyleHeight, restyleWidth, restyleHeight)
-		if err = ffmpegMedia(ctx, src.dir, src.video, "-an", "-vf", filter, "-frames:v", strconv.Itoa(restyleMax), join(src.dir, "v-%04d.png")); err != nil {
-			return err
+		if src.service != nil && (mediaBinary("ffprobe") == "" || mediaBinary("ffmpeg") == "") {
+			meta, e := src.service.videoCodec(ctx, src.video, src.dir, "restyle-input", nil)
+			if e != nil {
+				return e
+			}
+			src.seconds = mediaFloat(meta, "duration_s", 0)
+		} else {
+			meta, err := probeMediaVideo(ctx, src.dir, src.video)
+			if err != nil {
+				return err
+			}
+			src.seconds = mediaFloat(meta, "duration_s", 0)
+			filter := fmt.Sprintf("fps=%d,scale=%d:%d:force_original_aspect_ratio=increase,crop=%d:%d", restyleFPS, restyleWidth, restyleHeight, restyleWidth, restyleHeight)
+			if err = ffmpegMedia(ctx, src.dir, src.video, "-an", "-vf", filter, "-frames:v", strconv.Itoa(restyleMax), join(src.dir, "v-%04d.png")); err != nil {
+				return err
+			}
 		}
 		names, err := os.ReadDir(src.dir)
 		if err != nil {
@@ -354,7 +374,13 @@ func (src *restyleSource) preview(ctx context.Context) (M, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := M{"width": restyleWidth, "height": restyleHeight, "frames": n, "seconds": float64(n) / restyleFPS, "source_seconds": src.seconds}
+	out := M{
+		"width":          restyleWidth,
+		"height":         restyleHeight,
+		"frames":         n,
+		"seconds":        float64(n) / restyleFPS,
+		"source_seconds": src.seconds,
+	}
 	for key, im := range map[string]image.Image{"frame_jpeg": frame, "edges_jpeg": edges} {
 		var b bytes.Buffer
 		if err = jpeg.Encode(&b, im, &jpeg.Options{Quality: 88}); err != nil {
@@ -364,7 +390,14 @@ func (src *restyleSource) preview(ctx context.Context) (M, error) {
 	}
 	return out, nil
 }
-func (s *Service) processRestyle(ctx context.Context, src *restyleSource, c *connection, status M, update func(M)) (restyleJob, error) {
+
+func (s *Service) processRestyle(
+	ctx context.Context,
+	src *restyleSource,
+	c *connection,
+	status M,
+	update func(M),
+) (restyleJob, error) {
 	var empty restyleJob
 	if err := src.decode(ctx); err != nil {
 		return empty, err
@@ -393,23 +426,51 @@ func (s *Service) processRestyle(ctx context.Context, src *restyleSource, c *con
 			}
 		}
 	}
-	meta := M{"workflow": "restyle", "model": "本机线稿", "engine": "go", "prompt": "黑白线稿", "seed": nil, "steps": nil, "guidance": nil}
+	meta := M{
+		"workflow": "restyle",
+		"model":    "本机线稿",
+		"engine":   "go",
+		"prompt":   "黑白线稿",
+		"seed":     nil,
+		"steps":    nil,
+		"guidance": nil,
+	}
 	update(M{"phase": "generate", "total": 0, "step": 0})
 	if c != nil {
 		meta["engine"], meta["model"], meta["prompt"], meta["seed"] = "sd-server", "Cosmos3 Nano", src.params["prompt"], status["seed"]
-		request := M{"prompt": meta["prompt"], "seed": meta["seed"], "control_frames": controls, "video_frames": n, "fps": restyleFPS, "width": restyleWidth, "height": restyleHeight, "output_format": "avi", "output_compression": 90}
+		request := M{
+			"prompt":             meta["prompt"],
+			"seed":               meta["seed"],
+			"control_frames":     controls,
+			"video_frames":       n,
+			"fps":                restyleFPS,
+			"width":              restyleWidth,
+			"height":             restyleHeight,
+			"output_format":      "avi",
+			"output_compression": 90,
+		}
 		avi, err := c.restyle(ctx, request, src.dir)
 		if err != nil {
 			return empty, err
 		}
-		if _, err = mediaMP4(ctx, src.dir, avi); err != nil {
+		if mediaBinary("ffmpeg") != "" {
+			_, err = mediaMP4(ctx, src.dir, avi)
+		} else {
+			_, err = s.videoCodec(ctx, avi, join(src.dir, "output.mp4"), "mp4", nil)
+		}
+		if err != nil {
+			return empty, err
+		}
+	} else if src.pipeline.id != "" {
+		meta["engine"], meta["model"], meta["prompt"], meta["seed"] = "diffusers", src.pipeline.id, src.params["prompt"], status["seed"]
+		if err := s.renderTransfer(ctx, src, meta, update); err != nil {
 			return empty, err
 		}
 	}
 	update(M{"phase": "export"})
 	var clips restyleJob
 	for _, name := range []string{"input", "control", "output"} {
-		if name == "output" && c != nil {
+		if name == "output" && (c != nil || src.pipeline.id != "") {
 			break
 		}
 		source, filter := name, "null"
@@ -417,7 +478,26 @@ func (s *Service) processRestyle(ctx context.Context, src *restyleSource, c *con
 			source, filter = "control", "negate"
 		}
 		output := join(src.dir, name+".mp4")
-		_, err := mediaExec(ctx, src.dir, "ffmpeg", nil, "-nostdin", "-v", "error", "-framerate", strconv.Itoa(restyleFPS), "-i", join(src.dir, source+"-%04d.png"), "-vf", filter, "-an", "-c:v", "libx264", "-threads", "2", "-pix_fmt", "yuv420p", "-movflags", "+faststart", output)
+		var err error
+		if mediaBinary("ffmpeg") == "" {
+			_, err = s.runWorker(
+				ctx,
+				"media-convert",
+				M{
+					"operation": "restyle-pack",
+					"fps":       restyleFPS,
+					"count":     n,
+					"folder":    src.dir,
+					"track":     source,
+					"negative":  filter == "negate",
+					"output":    output,
+				},
+				nil,
+				nil,
+			)
+		} else {
+			_, err = mediaExec(ctx, src.dir, "ffmpeg", nil, "-nostdin", "-v", "error", "-framerate", strconv.Itoa(restyleFPS), "-i", join(src.dir, source+"-%04d.png"), "-vf", filter, "-an", "-c:v", "libx264", "-threads", "2", "-pix_fmt", "yuv420p", "-movflags", "+faststart", output)
+		}
 		if err != nil {
 			return empty, err
 		}
@@ -479,7 +559,8 @@ func (c connection) restyle(ctx context.Context, m M, dir string) (string, error
 		case "completed":
 			result := obj(job["result"])
 			if mediaURL := str(result, "media_url"); mediaURL != "" {
-				if !strings.HasPrefix(mediaURL, path+"/") || !mediaID.MatchString(strings.TrimPrefix(mediaURL, path+"/")) {
+				if !strings.HasPrefix(mediaURL, path+"/") ||
+					!mediaID.MatchString(strings.TrimPrefix(mediaURL, path+"/")) {
 					return "", badReply
 				}
 				res, err = c.mediaDo(ctx, mediaURL, "", nil)

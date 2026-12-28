@@ -43,6 +43,9 @@ func (s *Service) recipeJobHTTP(w http.ResponseWriter, r *http.Request, p string
 		if j := s.currentRecipe(); j != nil {
 			return j.snapshot(), nil
 		}
+		if r.URL.Query().Get("optional") == "1" {
+			return M{"status": "idle"}, nil
+		}
 		return recipeFailure(w, 404, "没有当前配方任务")
 	}
 	fields := strings.Split(p, "/")
@@ -66,6 +69,9 @@ func (s *Service) recipeJobHTTP(w http.ResponseWriter, r *http.Request, p string
 		return s.recipeData(r, id, j)
 	}
 	if j == nil {
+		if r.URL.Query().Get("optional") == "1" {
+			return M{"status": "idle"}, nil
+		}
 		return recipeFailure(w, 404, "没有当前配方任务")
 	}
 	switch action {
@@ -91,7 +97,10 @@ func (s *Service) recipeJobHTTP(w http.ResponseWriter, r *http.Request, p string
 		}
 		return j.snapshotLocked(), nil
 	case "POST tool-confirm":
-		return s.confirmTool("inference/tool-confirm", M{"approval_id": m["approval_id"], "session_id": j.id, "decision": m["decision"]})
+		return s.confirmTool(
+			"inference/tool-confirm",
+			M{"approval_id": m["approval_id"], "session_id": j.id, "decision": m["decision"]},
+		)
 	}
 	return recipeFailure(w, 404, "未知配方任务接口")
 }
@@ -118,7 +127,12 @@ func (s *Service) recipeArtifact(id, path, processor string) (string, M, error) 
 		if strings.HasPrefix(filepath.Base(path), "recipe_bq_") || processor != "" {
 			return "", nil, badSeed
 		}
-		rs, e := rows(s.db, "SELECT record_json FROM data_recipe_executions WHERE id=? OR (json_valid(record_json) AND json_extract(record_json,'$.jobId')=?)", id, id)
+		rs, e := rows(
+			s.db,
+			"SELECT record_json FROM data_recipe_executions WHERE id=? OR (json_valid(record_json) AND json_extract(record_json,'$.jobId')=?)",
+			id,
+			id,
+		)
 		if e != nil {
 			return "", nil, e
 		}

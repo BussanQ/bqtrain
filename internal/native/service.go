@@ -63,6 +63,29 @@ var pass = errors.New("unknown route")
 var sent = errors.New("stream handled")
 
 type Service struct {
+	power         powerControl
+	desktopClient desktopClientState
+	subscriptions subscriptionHub
+	editors       editorSessions
+	mcpViews      connectorViews
+	mcpAuth       connectorLogins
+	mcpTransport  http.RoundTripper
+	managed       managedState
+	computer      computerState
+	pages         pageTools
+	switchMu      sync.Mutex
+	startup       startupState
+	reminders     reminderState
+	helperPath    string
+	xet           xetProbe
+	compute       *computePool
+	reviews       codeReviews
+	sharing       struct {
+		sync.Mutex
+		slots chan struct{}
+	}
+	member                       *memberPolicy
+	accountsOnline               sync.Map
 	publishedTools               map[string]bool
 	embedding                    embeddingState
 	research                     researchState
@@ -76,7 +99,10 @@ type Service struct {
 	agent                        agentHub
 	public                       *http.Server
 	idle                         time.Duration
+	idleAPIOnly                  bool
+	slots                        slotStore
 	OwnerActive                  func() bool
+	SaveTraining                 func(string, string) error
 	SaveLlamaDir                 func(string) error
 	transfers                    chan struct{}
 	bandwidth                    bandwidth
@@ -88,13 +114,18 @@ type Service struct {
 	root                         string
 	cfg                          hostenv.Config
 	db                           *sql.DB
+	Diagnostic                   func(string, string)
 	log                          func(string)
 	mu                           sync.Mutex
 	wg                           sync.WaitGroup
 	closing                      bool
+	imports                      historyImports
+	developer                    developerOptions
 	settingsMu, scanMu, engineMu sync.Mutex
 	historyMu                    sync.Mutex
 	latest                       hostenv.Release
+	llamaPreview                 hostenv.Release
+	cancelLlama                  context.CancelFunc
 	releaseCheck                 *releaseCheck
 	fetchLatest                  func(context.Context) (hostenv.Release, error)
 	version, versionDir          string
@@ -129,6 +160,23 @@ func openDB(path string) (*sql.DB, error) {
 }
 
 func New(parent context.Context, root string, cfg hostenv.Config, log func(string)) (*Service, error) {
+	return openService(parent, root, cfg, log, nil)
+}
+
+func NewMember(parent context.Context, root string, cfg hostenv.Config, host *Service, id string) (*Service, error) {
+	if host == nil || !host.MemberWorkspaceEnabled(id) {
+		return nil, noAccess
+	}
+	return openService(parent, root, cfg, func(string) {}, &memberPolicy{host: host, id: id})
+}
+
+func openService(
+	parent context.Context,
+	root string,
+	cfg hostenv.Config,
+	log func(string),
+	member *memberPolicy,
+) (*Service, error) {
 	// Keep existing file identities, paths and credentials intact on upgrade.
 	dir, name := "workspace", "bqtrain.db"
 	if _, err := os.Lstat(filepath.Join(root, dir, name)); os.IsNotExist(err) {
@@ -176,8 +224,16 @@ func New(parent context.Context, root string, cfg hostenv.Config, log func(strin
 		return nil, e
 	}
 	s := &Service{
+		compute:   &computePool{},
+		startup:   startupState{helper: make(chan struct{}, 1)},
 		transfers: make(chan struct{}, transferWorkers),
-		root:      root, dataDir: dir, fetchLatest: hostenv.Latest,
+		root:      root, dataDir: dir, fetchLatest: func(ctx context.Context) (hostenv.Release, error) {
+			dir, src := hostenv.LlamaDir(root, hostenv.Config{})
+			if src == "private" && hostenv.LlamaChannel(dir) == hostenv.LlamaOptimized {
+				return hostenv.LatestFor(ctx, hostenv.LlamaOptimized)
+			}
+			return hostenv.Latest(ctx)
+		},
 		cfg:        cfg,
 		ctx:        ctx,
 		cancel:     cancel,
@@ -189,6 +245,10 @@ func New(parent context.Context, root string, cfg hostenv.Config, log func(strin
 		generation: now(),
 		update:     M{"state": "idle"},
 	}
+	if member != nil {
+		s.BindMember(member.host, member.id)
+		s.OwnerActive = func() bool { return member.host.owner() && member.host.MemberWorkspaceEnabled(member.id) }
+	}
 	var last int64
 	if err := db.QueryRow("SELECT COALESCE(MAX(generation),0) FROM bq_download_history").Scan(&last); err != nil {
 		db.Close()
@@ -199,13 +259,18 @@ func New(parent context.Context, root string, cfg hostenv.Config, log func(strin
 	for i := range s.fileLocks {
 		s.fileLocks[i] = make(chan struct{}, 1)
 	}
-	for _, init := range []func() error{s.initDesktop, s.initEmbedding, s.initResearch, s.initTraining, s.importLegacy, s.initWorkspace, s.initDatasets, s.initRecipes, s.initMedia} {
+	for _, init := range []func() error{s.initDesktop, s.initBrowsing, s.initEmbedding, s.initResearch, s.initTraining, s.importLegacy, s.initWorkspace, s.initDatasets, s.initRecipes, s.initMedia, s.initHistoryImport} {
 		if err := init(); err != nil {
 			s.Close()
 			return nil, err
 		}
 	}
+	s.initEngines()
+	s.applyDeveloperOptions(obj(s.get(developerKey, nil)))
 	s.startIdle()
+	if s.member != nil {
+		s.member.host.accountsOnline.Store(s.member.id, s)
+	}
 	return s, nil
 }
 
@@ -216,6 +281,12 @@ func (s *Service) ModelState() (int, bool) {
 }
 
 func (s *Service) Busy() bool {
+	s.managed.Lock()
+	busy := s.managed.cancel != nil
+	s.managed.Unlock()
+	return busy || s.busyWork()
+}
+func (s *Service) busyWork() bool {
 	s.research.Lock()
 	running := len(s.research.running) > 0
 	s.research.Unlock()
@@ -225,7 +296,7 @@ func (s *Service) Busy() bool {
 	if running || indexing || len(s.embedding.gate) > 0 {
 		return true
 	}
-	if s.trainingBusy() || s.mediaBusy() || s.datasetsBusy() || s.recipesBusy() {
+	if s.trainingBusy() || s.mediaBusy() || s.datasetsBusy() || s.recipesBusy() || s.codeRunning() {
 		return true
 	}
 	if s.scheduler != nil && s.scheduler.busy.Load() {
@@ -245,12 +316,24 @@ func (s *Service) Busy() bool {
 }
 
 func (s *Service) Close() {
+	s.computer.stop(true)
+	if s.member != nil {
+		s.member.host.accountsOnline.CompareAndDelete(s.member.id, s)
+	}
 	s.cancel()
 	s.mu.Lock()
 	s.closing = true
 	s.mu.Unlock()
 	s.stopAPI()
+	if s.pages.online != nil {
+		s.pages.online.Close()
+		s.pages.offline.Close()
+	}
 	s.wg.Wait()
+	s.media.api.configure(nil)
+	s.settingsMu.Lock()
+	s.power.stop()
+	s.settingsMu.Unlock()
 	s.mu.Lock()
 	for _, j := range s.runs {
 		if j.expiry != nil {
@@ -283,7 +366,10 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request) bool {
 			fail(w, 500, e)
 			return true
 		}
-		servers, e := rows(s.db, `SELECT id,json_extract(config,'$.display_name') display_name FROM bq_connectors WHERE id GLOB 'bqm-*' ORDER BY rowid`)
+		servers, e := rows(
+			s.db,
+			`SELECT id,json_extract(config,'$.display_name') display_name FROM bq_connectors WHERE id GLOB 'bqm-*' ORDER BY rowid`,
+		)
 		if e != nil {
 			fail(w, 500, e)
 			return true
@@ -305,7 +391,8 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request) bool {
 		return true
 	}
 	// Uploads are streamed by their handlers.
-	if r.Body != nil && r.Body != http.NoBody && r.Method != "GET" && (workspace || sharedJSONRoute(p)) && strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+	if r.Body != nil && r.Body != http.NoBody && r.Method != "GET" && (workspace || sharedJSONRoute(p)) &&
+		strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
 		b, e := io.ReadAll(io.LimitReader(r.Body, (128<<20)+1))
 		if e != nil || len(b) > 128<<20 {
 			http.Error(w, "请求过大或已中断", 413)
@@ -313,11 +400,21 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request) bool {
 		}
 		r.Body = io.NopCloser(bytes.NewReader(b))
 		if len(b) > 0 && (json.Unmarshal(b, &m) != nil || m == nil) {
-			if workspace || strings.HasPrefix(p, "rag/") || strings.HasPrefix(p, "mcp/") || strings.HasPrefix(p, "providers/") || ModelTransfer(p) || strings.HasPrefix(p, "inference/") || strings.HasPrefix(p, "/v1/") {
+			if workspace || strings.HasPrefix(p, "rag/") || strings.HasPrefix(p, "mcp/") ||
+				strings.HasPrefix(p, "providers/") ||
+				ModelTransfer(p) ||
+				strings.HasPrefix(p, "inference/") ||
+				strings.HasPrefix(p, "/v1/") {
 				http.Error(w, "无效 JSON 请求", 400)
 				return true
 			}
 			return false
+		}
+	}
+	if s.member != nil {
+		if err := s.memberInput(r, p, m); err != nil {
+			fail(w, 403, err)
+			return true
 		}
 	}
 	v, e := s.route(w, r, p, m)
@@ -339,7 +436,7 @@ func (s *Service) Handle(w http.ResponseWriter, r *http.Request) bool {
 }
 
 func sharedJSONRoute(p string) bool {
-	for _, prefix := range []string{"rag/", "mcp/", "providers/", "inference/", "/v1/", "hub/", "chat/", "settings/", "llama/", "picker/", "models/"} {
+	for _, prefix := range []string{"account/", "rag/", "mcp/", "providers/", "inference/", "/v1/", "hub/", "chat/", "settings/", "llama/", "picker/", "models/"} {
 		if strings.HasPrefix(p, prefix) {
 			return true
 		}
@@ -348,15 +445,19 @@ func sharedJSONRoute(p string) bool {
 }
 
 func projectLibraryRoute(p string) bool {
-	return p == "chat/projects" || strings.HasPrefix(p, "chat/projects/") || p == "library" || strings.HasPrefix(p, "library/")
+	return p == "chat/projects" || strings.HasPrefix(p, "chat/projects/") || p == "library" ||
+		strings.HasPrefix(p, "library/")
 }
 
 func nativeWorkspacePath(p string) bool {
-	return projectLibraryRoute(p) || mediaRoute(p) || strings.HasPrefix(p, "hub/datasets/") || strings.HasPrefix(p, "data-recipe/")
+	return projectLibraryRoute(p) || mediaRoute(p) || strings.HasPrefix(p, "hub/datasets/") ||
+		strings.HasPrefix(p, "data-recipe/")
 }
 
 func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M) (any, error) {
 	switch {
+	case strings.HasPrefix(p, "account/"):
+		return s.accountModels(r, p, m)
 	case trainingPath(p):
 		return s.trainingHTTP(w, r, p, m)
 	case desktopPath(p):
@@ -370,9 +471,28 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M) (
 	case strings.HasPrefix(p, "data-recipe/"):
 		return s.recipeHTTP(w, r, strings.TrimPrefix(p, "data-recipe/"), m)
 	}
+	if p == "settings/sandbox" || strings.HasPrefix(p, "settings/sandbox/") {
+		return s.sandboxHTTP(r, strings.TrimPrefix(strings.TrimPrefix(p, "settings/sandbox"), "/"), m)
+	}
 	switch p {
+	case "settings/developer":
+		return s.developerSettings(r, m)
+	case "settings/about":
+		return s.about(r, m)
+	case "settings/engine-reminders":
+		return s.engineReminders(r, m)
+	case "settings/startup-compute":
+		return s.startupSettings(r, m)
+	case "settings/training-environment":
+		return s.trainingEnvironment(r, m)
+	case "settings/engines":
+		return s.managedHTTP(r, m)
 	case "settings/default-engine":
 		return s.defaultEngineSettings(r, m)
+	case "settings/claude-desktop":
+		return s.desktopClientAction(r, m)
+	case "settings/agent-clients":
+		return s.clientSettings(r, m)
 	case "settings/native-runtime":
 		return s.runtimeSettings(r, m)
 	case "system", "system/live", "system/hardware":
@@ -385,14 +505,32 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M) (
 		if source == "modelscope" {
 			return M{"status": "ok", "hub_source": "modelscope", "native": true, "modelscope_pages": msPages}, nil
 		}
-		return M{"status": "ok", "hub_source": source, "hub_proxy": "/api/hub/proxy/native", "native": true, "mirror": s.endpoint() != "https://huggingface.co"}, nil
+		return M{
+			"status":     "ok",
+			"hub_source": source,
+			"hub_proxy":  "/api/hub/proxy/native",
+			"native":     true,
+			"mirror":     s.endpoint() != "https://huggingface.co",
+		}, nil
 	}
 	if strings.HasPrefix(p, "rag/") || strings.HasPrefix(p, "mcp/servers/") || p == "settings/web-search" {
 		if !s.owner() {
 			return nil, errors.New("仅桌面属主可用")
 		}
 		if strings.HasPrefix(p, "rag/") {
+			if tail, ok := strings.CutPrefix(p, "rag/documents/"); ok && (r.Method == "GET" || r.Method == "HEAD") {
+				if id, ok := strings.CutSuffix(tail, "/download"); ok {
+					doc, e := one(s.db, "SELECT scope FROM bq_documents WHERE id=?", id)
+					if e != nil || !strings.HasPrefix(str(doc, "scope"), "knowledge-bases/") {
+						return nil, noAccess
+					}
+					return s.sourceDocument(w, r, str(doc, "scope"), id)
+				}
+			}
 			return s.knowledge(r, strings.TrimPrefix(p, "rag/"), m)
+		}
+		if strings.HasPrefix(p, "mcp/servers/builtins/") && strings.HasSuffix(p, "/adapter.zip") {
+			return s.downloadEditorAdapter(w, r, p)
 		}
 		return s.connectors(r, p, m)
 	}
@@ -404,6 +542,12 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M) (
 	case strings.HasPrefix(p, "providers/"):
 		return s.providers(r, strings.TrimPrefix(p, "providers/"), m)
 	case strings.HasPrefix(p, "chat/"):
+		if tail, ok := strings.CutPrefix(p, "chat/threads/"); ok {
+			id, action, _ := strings.Cut(tail, "/")
+			if action == "edits" || strings.HasPrefix(action, "workdir/") {
+				return s.chatDirectory(w, r, id, action, m)
+			}
+		}
 		return s.history(r, p, m)
 	case strings.HasPrefix(p, "hub/"), strings.HasPrefix(p, "models/"):
 		return s.hub(w, r, p, m)

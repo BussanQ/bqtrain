@@ -1,7 +1,9 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { ref, watch } from 'vue'
 import { FlaskConical, Plus, X } from 'lucide-vue-next'
-import { api, alertError, external } from '../api'
+import { api, alertError } from '../api'
+import { link as external } from './browser'
 import { resumeResearch, researchBase, pathID, type Lane } from './generation'
 import type { ResearchRun } from './protocol'
 import SourceCitations from './SourceCitations.vue'
@@ -57,7 +59,7 @@ async function submit(action: 'plan' | 'approve' | 'retry') {
   <section>
     <h3 class="row">
       <FlaskConical :size="16" />
-      {{ status[run.status] || run.status }}
+      {{ translateUI(status[run.status] || run.status) }}
     </h3>
     <p v-if="run.error" class="error">{{ run.error }}</p>
     <form
@@ -107,12 +109,12 @@ async function submit(action: 'plan' | 'approve' | 'retry') {
       <ol>
         <li v-for="(step, i) in plan.steps" :key="i">
           {{ step.title }}
-          <small>{{ status[run.steps?.[i]?.status || ''] || '' }}</small>
+          <small>{{ translateUI(status[run.steps?.[i]?.status || ''] || '') }}</small>
         </li>
       </ol>
     </details>
     <small class="muted" v-if="lane.job?.messageId === run.assistantMessageId && run.status === 'running'">
-      {{ lane.job.phase }}
+      {{ translateUI(lane.job.phase) }}
     </small>
     <details v-if="run.sources?.length && run.status !== 'completed'">
       <summary>网页来源 · {{ run.sources.length }}</summary>

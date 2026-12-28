@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, ref } from 'vue'
 import { HardDrive, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { api, confirmAction, navigate, notify } from '../api'
@@ -40,7 +41,7 @@ const total = computed(() =>
 )
 async function details(c: any) {
   detail.value = await api(root + '/' + esc(c.key) + '/breakdown')
-  view.value = names[c.key] || c.key
+  view.value = translateUI(names[c.key] || c.key)
 }
 function purge() {
   perform(async () => {
@@ -110,12 +111,12 @@ function purge() {
             v-model="selected"
             :disabled="busy || !c.purgeable || !c.present"
             :value="c.key"
-            :aria-label="names[c.key] || c.key"
+            :aria-label="translateUI(names[c.key] || c.key)"
           />
           <div class="col fill">
-            <b>{{ names[c.key] || c.key }}</b>
+            <b>{{ translateUI(names[c.key] || c.key) }}</b>
             <p class="hint mono" v-for="p in c.paths">{{ p }}</p>
-            <p class="hint" v-if="c.blocked_reason">{{ c.blocked_reason }}</p>
+            <p class="hint" v-if="c.blocked_reason">{{ translateUI(c.blocked_reason) }}</p>
           </div>
           <button class="flat-btn" :disabled="!c.present" @click="details(c)">{{ bytes(c.size_bytes) }}</button>
         </div>

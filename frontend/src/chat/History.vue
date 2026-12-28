@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { dayOnly, clockOnly, formattedDate } from '../formatting.ts'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   Archive,
   ArchiveRestore,
@@ -17,18 +18,23 @@ import {
   Trash2,
   X,
 } from 'lucide-vue-next'
-import { api, confirmAction, navigate, notify } from '../api'
+import { api, navigate, route } from '../api'
 import { textOf, type Thread, type Message } from './protocol'
 import type { Chat } from './useChat'
 import Dialog from './Dialog.vue'
 
 const { chat } = defineProps<{ chat: Chat }>()
+import { shortcutFor, editable } from '../shortcuts'
+import { batchChat, bulkCommand } from './chatCommands'
+const batch = ref(chat.panel === 'selectChats')
+const checked = ref(new Set<string>())
 const term = ref('')
 const filter = ref('')
-const mode = ref<'active' | 'archived' | 'sleep'>('active')
+const mode = ref<'active' | 'archived' | 'sleep'>(route.params.archived === '1' ? 'archived' : 'active')
 const selected = ref<Thread>()
 const title = ref('')
 const project = ref('')
+const batchTarget = ref<string>()
 const work = ref(false)
 const snippets = ref(new Map<string, string>())
 const searching = ref(false)
@@ -72,6 +78,7 @@ watch([term, mode, filter], () => {
   clearTimeout(timer)
   snippets.value = new Map()
   selected.value = undefined
+  checked.value.clear()
   const query = term.value.trim().toLocaleLowerCase()
   searching.value = !!query
   if (!query) return
@@ -117,17 +124,16 @@ function select(t: Thread) {
 }
 function date(t: Thread) {
   const d = new Date((mode.value === 'sleep' && t.sleepUntil) || t.updatedAt || t.createdAt)
-  return d.toDateString() === new Date().toDateString()
-    ? d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-    : d.toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' })
+  return dayOnly(d) === dayOnly(new Date()) ? clockOnly(d) : formattedDate(d, { month: 'short', day: 'numeric' })
 }
 async function update(t: Thread, patch: Partial<Thread>) {
   if (work.value) return
   work.value = true
   try {
-    await Promise.all(group(t).map((thread) => chat.patchThread(thread.id, patch)))
-    if (key(t) === (chat.primary.thread && key(chat.primary.thread)) && 'projectId' in patch)
-      chat.projectId = patch.projectId || ''
+    if ('projectId' in patch) {
+      if (t.projectId === patch.projectId && patch.title) await batchChat(chat, 'rename', [t], patch.title)
+      else if (!(await chat.moveThreads(patch.projectId || '', [t], patch.title))) return
+    } else await Promise.all(group(t).map((thread) => chat.patchThread(thread.id, patch)))
     selected.value = undefined
   } catch (e) {
     chat.report(e)
@@ -136,24 +142,82 @@ async function update(t: Thread, patch: Partial<Thread>) {
   }
 }
 async function remove(t: Thread) {
-  if (
-    !(await confirmAction('将删除“' + t.title + '”的消息及关联的对话文档，并保留工具写入的文件。', '删除对话？'))
-  )
-    return
+  if (work.value || !chat.idle) return
   work.value = true
   try {
-    const ids = group(t).map((thread) => thread.id)
-    await api('/api/chat/threads', { ids }, 'DELETE')
-    if (chat.primary.thread && ids.includes(chat.primary.thread.id)) chat.fresh('', false)
-    selected.value = undefined
-    await chat.refreshHistory()
-    notify('对话已删除')
+    if (await batchChat(chat, 'delete', [t])) selected.value = undefined
   } catch (e) {
     chat.report(e)
   } finally {
     work.value = false
   }
 }
+const chosen = computed(() => rows.value.filter((row) => checked.value.has(key(row))))
+function all() {
+  batch.value = true
+  selected.value = undefined
+  checked.value = new Set(rows.value.map(key))
+}
+function clear() {
+  batchTarget.value = undefined
+  batch.value = false
+  checked.value.clear()
+}
+function check(t: Thread) {
+  if (!batch.value) {
+    void chat.openThread(t.id)
+    return
+  }
+  const id = key(t)
+  if (checked.value.has(id)) checked.value.delete(id)
+  else checked.value.add(id)
+}
+async function change(action: string) {
+  if (work.value || !chat.idle) return
+  work.value = true
+  try {
+    if (action === 'move') {
+      if (
+        batchTarget.value !== undefined &&
+        chosen.value.length &&
+        (await chat.moveThreads(batchTarget.value, chosen.value))
+      )
+        clear()
+    } else if (await batchChat(chat, action, chosen.value, '', true)) clear()
+  } catch (e) {
+    chat.report(e)
+  } finally {
+    work.value = false
+  }
+}
+function shortcut(e: KeyboardEvent) {
+  if (
+    !['history', 'selectChats'].includes(chat.panel) ||
+    e.defaultPrevented ||
+    e.isComposing ||
+    e.keyCode === 229 ||
+    e.repeat
+  )
+    return
+  const id = shortcutFor(e)
+  if ((batch.value && e.key === 'Escape') || id === 'clearChatSelection') {
+    clear()
+  } else if (editable(e) && id === 'selectAllChats' && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'a')
+    return
+  else if (id === 'selectAllChats') all()
+  else {
+    const action = bulkCommand(chat, id, chosen.value)
+    if (!action) return
+    void change(action)
+  }
+  e.preventDefault()
+  e.stopImmediatePropagation()
+}
+onMounted(() => {
+  if (batch.value) all()
+  window.addEventListener('keydown', shortcut, true)
+})
+onUnmounted(() => window.removeEventListener('keydown', shortcut, true))
 function create() {
   chat.fresh(filter.value === 'unfiled' ? '' : filter.value, false)
 }
@@ -180,11 +244,60 @@ function create() {
     </div>
     <div class="summary row">
       {{ rows.length }} 条对话
+      <button
+        v-if="!batch"
+        @click="
+          () => {
+            batch = true
+            selected = undefined
+          }
+        "
+      >
+        多选
+      </button>
+      <template v-else>
+        <button @click="all">全选</button>
+        <button @click="clear">退出多选</button>
+      </template>
       <span v-if="searching">· 正在检索正文…</span>
+    </div>
+    <div class="row batch" v-if="batch">
+      <span>选中 {{ chosen.length }} 条</span>
+      <button :disabled="work || !chosen.length" @click="change(mode === 'archived' ? 'restore' : 'archive')">
+        {{ mode === 'archived' ? '恢复' : '归档' }}
+      </button>
+      <button :disabled="work || !chosen.length" @click="change(chosen.every(isPinned) ? 'unpin' : 'pin')">
+        {{ chosen.length && chosen.every(isPinned) ? '取消置顶' : '置顶' }}
+      </button>
+      <button :disabled="work || !chosen.length" @click="change('unread')">标为未读</button>
+      <button :disabled="work || !chosen.length" @click="change('read')">已读</button>
+      <button class="danger" :disabled="work || !chosen.length" @click="change('delete')">删除</button>
+      <div class="row bulk-move">
+        <select v-model="batchTarget" aria-label="批量移动到项目" :disabled="work">
+          <option :value="undefined" disabled>移动到项目…</option>
+          <option value="">移出项目</option>
+          <option v-for="p in chat.projects.filter((p) => !p.archived)" :key="p.id" :value="p.id">
+            {{ p.name }}
+          </option>
+        </select>
+        <button
+          :disabled="work || !chosen.length || batchTarget === undefined || !chat.idle"
+          @click="change('move')"
+        >
+          移动所选
+        </button>
+      </div>
     </div>
     <div v-for="t in rows" :key="t.id" class="entry" :class="{ open: selected?.id === t.id }">
       <div class="row item">
-        <button class="conversation" :disabled="!chat.idle" :title="t.title" @click="chat.openThread(t.id)">
+        <input
+          type="checkbox"
+          v-if="batch"
+          :aria-label="'选择 ' + t.title"
+          :checked="checked.has(key(t))"
+          @change="check(t)"
+        />
+        <button class="conversation" :disabled="!chat.idle" :title="t.title" @click="check(t)">
           <component
             :is="
               isPinned(t) ? Pin : t.pairId ? ArrowRightLeft : t.forkedFromThreadId ? GitFork : MessageSquareText
@@ -202,9 +315,10 @@ function create() {
               }}
             </small>
           </div>
+          <span v-if="t.unread || t.pending" class="badge">{{ t.pending ? '进行中' : '未读' }}</span>
           <time>{{ date(t) }}</time>
         </button>
-        <button class="icon" title="编辑对话" aria-label="编辑对话" @click="select(t)">
+        <button v-if="!batch" class="icon" title="编辑对话" aria-label="编辑对话" @click="select(t)">
           <component :is="selected?.id === t.id ? X : Ellipsis" :size="17" />
         </button>
       </div>
@@ -214,7 +328,9 @@ function create() {
           <div class="row">
             <select v-model="project" aria-label="移动到项目">
               <option value="">未分组</option>
-              <option v-for="p in chat.projects" :key="p.id" :value="p.id">{{ p.name }}</option>
+              <option v-for="p in chat.projects.filter((p) => !p.archived)" :key="p.id" :value="p.id">
+                {{ p.name }}
+              </option>
             </select>
             <button class="secondary" :disabled="!title.trim() || work || chat.busy">
               <Check :size="14" />
@@ -279,6 +395,31 @@ function create() {
   </Dialog>
 </template>
 <style scoped>
+.bulk-move {
+  flex: 1 0 100%;
+  min-width: 0;
+}
+.bulk-move select {
+  flex: 1;
+  min-width: 0;
+}
+.batch {
+  font-size: 12px;
+  flex-wrap: wrap;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--tint);
+  gap: 4px;
+}
+.batch button,
+.summary button {
+  font-size: 12px;
+  padding: 5px 8px;
+}
+.batch span {
+  color: var(--accent);
+}
+
 .backup {
   margin-right: auto;
 }

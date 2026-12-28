@@ -81,7 +81,7 @@ async function lookup<T>(
   const url = source.base ? blobURL(source.base + path) : 'https://huggingface.co' + path
   const response = await fetch(url, {
     signal,
-    credentials: 'omit',
+    credentials: source.base ? 'same-origin' : 'omit',
     cache: 'no-store',
     referrerPolicy: 'no-referrer',
     redirect: 'error',
@@ -108,7 +108,11 @@ async function lookup<T>(
   })
   if (data?._deferred_error) {
     const code = Number(data._deferred_error.status_code)
-    throw failure(source.name, Number.isInteger(code) && code >= 400 && code <= 599 ? code : 500, data._deferred_error)
+    throw failure(
+      source.name,
+      Number.isInteger(code) && code >= 400 && code <= 599 ? code : 500,
+      data._deferred_error
+    )
   }
   const link = response.headers.get('link')?.match(/<([^>]+)>\s*;\s*rel="?next"?/i)
   // Never follow a Link URL. Only reuse the pagination fields with our

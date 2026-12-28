@@ -23,3 +23,27 @@ export function fromRecord(d: RunDetail, resume: boolean) {
   if (run.diffusion) form.media.output_dir = ''
   return form
 }
+
+export type RunSummary = Pick<RunDetail, 'run' | 'config'>
+export function chatArtifact(summary?: RunSummary) {
+  if (!summary) return
+  const { run, config } = summary
+  if (
+    run.diffusion ||
+    !run.artifacts_available ||
+    config.is_embedding ||
+    config.is_decision ||
+    config.is_dataset_image ||
+    config.is_dataset_audio
+  )
+    return
+  return run.artifact_path || run.output_dir
+}
+export function modelChatParams(detail: RunSummary, compare = false) {
+  const model = chatArtifact(detail)
+  if (!model) return
+  const params: Record<string, string> = { model, new: '1' }
+  if (detail.config.training_type !== 'Full Finetuning') params.is_lora = '1'
+  if (compare && detail.run.model_name) params.compare = detail.run.model_name
+  return params
+}

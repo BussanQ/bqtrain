@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, nextTick, ref } from 'vue'
 import { Braces, CopyPlus, Plus, Trash2 } from 'lucide-vue-next'
 import CatalogDialog from './CatalogDialog.vue'
@@ -28,6 +29,40 @@ const used = [...names, ...recipe.model_configs.map((m) => m.alias), ...recipe.p
 const generatedName = (type: string) => uniqueName(type.replace('llm-', '').replaceAll('-', '_'), used)
 const defaultType = props.input ? 'expression' : 'sampler'
 const draft = ref<Column>(clone(existing || columnDefaults(defaultType, generatedName(defaultType), props.input)))
+function normalizeCheck(item: Column) {
+  if (item.column_type !== 'validation') return
+  if (['json', 'markdown'].includes(item.validator_type)) {
+    item.validator_params = { code_lang: item.validator_type }
+    item.validator_type = 'code'
+  }
+  if (item.validator_type === 'local_callable') {
+    const field = item.validator_params?.validation_function || item.validation_function
+    if (typeof field !== 'string') return
+    const parts = field.split(':')
+    if (['unsloth_json_validator', 'unsloth_markdown_validator'].includes(field)) {
+      item.validator_params = { code_lang: field.split('_')[1] }
+    } else if (parts[0] === 'unsloth_oxc_validator' && parts.length >= 2 && parts.length <= 4) {
+      item.validator_params = {
+        code_lang: parts[1],
+        validation_mode: parts[2] || 'syntax',
+        code_shape: parts[3] || 'auto',
+      }
+    } else return
+    item.validator_type = 'code'
+    delete item.validation_function
+  }
+  if (item.validator_type === 'code' && isMap(item.validator_params)) {
+    const p = item.validator_params
+    if (p.code_lang === 'js') p.code_lang = 'javascript'
+    if (p.code_lang === 'ts') p.code_lang = 'typescript'
+    if (['javascript', 'typescript', 'jsx', 'tsx'].includes(p.code_lang)) {
+      p.validation_mode ??= p.mode || 'syntax'
+      p.code_shape ??= 'auto'
+    }
+  }
+  item.batch_size ??= 10
+}
+normalizeCheck(draft.value)
 const raw = ref(false)
 const json = ref<Record<string, any>>({})
 const error = ref('')
@@ -39,11 +74,26 @@ const p = computed(() => draft.value.params)
 const llm = computed(() => type.value.startsWith('llm-'))
 const hasPrompt = computed(() => llm.value || type.value === 'image')
 const needsModel = computed(() => hasPrompt.value || type.value === 'embedding')
+const scriptLang = ['javascript', 'typescript', 'jsx', 'tsx']
+const checkKind = computed({
+  get: () => (draft.value.validator_type === 'remote' ? 'remote' : draft.value.validator_params?.code_lang),
+  set: (lang: string) => {
+    draft.value.validator_type = lang === 'remote' ? 'remote' : 'code'
+    draft.value.validator_params =
+      lang === 'remote'
+        ? { endpoint_url: '', timeout: 30, max_retries: 0 }
+        : scriptLang.includes(lang)
+          ? { code_lang: lang, validation_mode: 'syntax', code_shape: 'auto' }
+          : { code_lang: lang }
+  },
+})
 const sql = ['sql:ansi', 'sql:postgres', 'sql:sqlite', 'sql:mysql', 'sql:tsql', 'sql:bigquery']
 const langs = [
   'python',
   'javascript',
   'typescript',
+  'jsx',
+  'tsx',
   'rust',
   'go',
   'bash',
@@ -82,7 +132,8 @@ const hasKnown = computed(
     typeof type.value === 'string' &&
     Object.hasOwn(columnKinds, type.value) &&
     (type.value !== 'sampler' || isMap(p.value)) &&
-    (type.value !== 'validation' || (draft.value.validator_type === 'code' && isMap(draft.value.validator_params)))
+    (type.value !== 'validation' ||
+      (['code', 'remote'].includes(draft.value.validator_type) && isMap(draft.value.validator_params)))
 )
 function kind(value: string) {
   const name =
@@ -112,6 +163,7 @@ function switchEditor() {
   if (raw.value) {
     if (!form.value?.reportValidity() || !valid(json.value)) return
     draft.value = clone(json.value as Column)
+    normalizeCheck(draft.value)
     if (!hasKnown.value) {
       error.value = '此类型使用 JSON 编辑。'
       return
@@ -154,6 +206,10 @@ function apply(duplicate = false) {
     error.value = '请填写分类选项。使用权重时，每项都要有对应的数值。'
     return
   }
+  if (result.column_type === 'validation' && !result.target_columns?.length) {
+    error.value = '请至少选择一个待校验列。'
+    return
+  }
   if (result.tool_alias === '') delete result.tool_alias
   if (result.system_prompt === '') delete result.system_prompt
   if (duplicate) emit('duplicate', result)
@@ -181,15 +237,15 @@ function apply(duplicate = false) {
         </label>
         <label class="field">
           生成方式
-          <select :value="type" @change="kind(($event.target as HTMLSelectElement).value)">
-            <option v-for="(label, k) in columnKinds" :value="k" :key="k">{{ label }}</option>
+          <select aria-label="生成方式" :value="type" @change="kind(($event.target as HTMLSelectElement).value)">
+            <option v-for="(label, k) in columnKinds" :value="k" :key="k">{{ translateUI(label) }}</option>
           </select>
         </label>
         <template v-if="type === 'sampler'">
           <label class="field">
             分布
             <select :value="subtype" @change="sampler(($event.target as HTMLSelectElement).value)">
-              <option v-for="(label, k) in samplerNames" :key="k" :value="k">{{ label }}</option>
+              <option v-for="(label, k) in samplerNames" :key="k" :value="k">{{ translateUI(label) }}</option>
               <option v-if="!Object.hasOwn(samplerNames, subtype)" :value="subtype">{{ subtype }}</option>
             </select>
           </label>
@@ -283,7 +339,7 @@ function apply(duplicate = false) {
           </template>
           <RecipeJson v-else-if="!numericKeys.length" class="wide" label="采样参数" v-model="draft.params" />
           <label class="field" v-for="k in numericKeys" :key="k">
-            {{ numeric[k] }}
+            {{ translateUI(numeric[k]) }}
             <input
               required
               type="number"
@@ -356,15 +412,90 @@ function apply(duplicate = false) {
         </label>
         <template v-if="type === 'validation'">
           <label class="field">
-            语言
-            <select v-model="draft.validator_params.code_lang">
-              <option v-for="n in ['python', ...sql]" :key="n">{{ n }}</option>
+            校验器
+            <select v-model="checkKind" aria-label="校验器">
+              <option value="python">Python</option>
+              <optgroup label="SQL">
+                <option v-for="n in ['sql', ...sql]" :value="n">{{ n }}</option>
+              </optgroup>
+              <optgroup label="JS / TS">
+                <option v-for="n in scriptLang" :value="n">{{ n }}</option>
+              </optgroup>
+              <option value="json">JSON</option>
+              <option value="markdown">Markdown</option>
+              <option value="remote">远程校验服务</option>
             </select>
           </label>
           <label class="field">
             每批行数
-            <input type="number" required min="1" v-model.number="draft.batch_size" />
+            <input type="number" required min="1" max="10000" v-model.number="draft.batch_size" />
           </label>
+          <template v-if="scriptLang.includes(checkKind)">
+            <label class="field">
+              检查模式
+              <select aria-label="检查模式" v-model="draft.validator_params.validation_mode">
+                <option value="syntax">语法</option>
+                <option value="lint">静态检查</option>
+                <option value="syntax+lint">语法与静态检查</option>
+              </select>
+            </label>
+            <label class="field">
+              代码形式
+              <select aria-label="代码形式" v-model="draft.validator_params.code_shape">
+                <option value="auto">自动识别</option>
+                <option value="module">完整模块</option>
+                <option value="snippet">函数内片段</option>
+              </select>
+            </label>
+            <p class="hint wide">检查语法、未使用变量、不可达语句和常见赋值问题。不会运行生成的代码。</p>
+          </template>
+          <template v-if="checkKind === 'remote'">
+            <label class="field wide">
+              校验服务地址
+              <input
+                type="url"
+                required
+                v-model.trim="draft.validator_params.endpoint_url"
+                placeholder="https://example.org/validate"
+              />
+            </label>
+            <label class="field">
+              超时（秒）
+              <input type="number" min="1" max="3600" v-model.number="draft.validator_params.timeout" />
+            </label>
+            <label class="field">
+              重试次数
+              <input type="number" min="0" max="10" v-model.number="draft.validator_params.max_retries" />
+            </label>
+            <label class="check wide">
+              <input
+                type="checkbox"
+                :checked="!!draft.validator_params.output_schema"
+                @change="
+                  draft.validator_params.output_schema = draft.validator_params.output_schema
+                    ? undefined
+                    : { type: 'object', required: ['data'] }
+                "
+              />
+              验证服务响应结构
+            </label>
+            <RecipeJson
+              class="wide"
+              v-if="draft.validator_params.output_schema"
+              label="响应结构 · JSON Schema"
+              v-model="draft.validator_params.output_schema"
+            />
+            <p class="hint wide">
+              运行时会把下方勾选的列发给校验服务。服务需按输入顺序在 data 数组里逐行返回 is_valid。
+            </p>
+          </template>
+          <label class="check wide">
+            <input type="checkbox" v-model="draft.filter_invalid" />
+            过滤校验失败的行并跳过后续步骤
+          </label>
+          <span class="hint wide" v-if="!draft.filter_invalid">
+            默认保留全部记录，可从本列的 is_valid 查看结果。
+          </span>
           <div class="field wide">
             待校验列
             <div class="wrap-row">
@@ -372,7 +503,7 @@ function apply(duplicate = false) {
                 <input type="checkbox" :value="n" v-model="draft.target_columns" />
                 {{ n }}
               </label>
-              <span v-if="!names.length" class="hint">先创建代码列，再选择待校验列。</span>
+              <span v-if="!names.length" class="hint">先添加数据来源，再选择待校验列。</span>
             </div>
           </div>
         </template>
@@ -425,7 +556,7 @@ function apply(duplicate = false) {
           只作中间变量，从最终数据中移除此列
         </label>
       </div>
-      <p v-if="error" class="error-box">{{ error }}</p>
+      <p v-if="error" class="error-box">{{ translateUI(error) }}</p>
     </form>
     <template #footer>
       <button v-if="existing" class="danger" @click="emit('remove')">

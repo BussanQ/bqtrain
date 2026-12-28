@@ -19,7 +19,9 @@ import (
 )
 
 func workspaceBaseName(name string) bool {
-	if name == "." || len(name) > 255 || !filepath.IsLocal(name) || !fs.ValidPath(name) || strings.ContainsAny(name, "/\\:") || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+	if name == "." || len(name) > 255 || !filepath.IsLocal(name) || !fs.ValidPath(name) ||
+		strings.ContainsAny(name, "/\\:") ||
+		strings.IndexFunc(name, unicode.IsControl) >= 0 {
 		return false
 	}
 	// Some local volumes ignore suffixes or format characters in filenames.
@@ -132,7 +134,13 @@ func workspaceType(name string) string {
 	return "application/octet-stream"
 }
 
-func serveWorkspaceFile(w http.ResponseWriter, r *http.Request, f io.ReadSeeker, name, contentType string, inline bool) (any, error) {
+func serveWorkspaceFile(
+	w http.ResponseWriter,
+	r *http.Request,
+	f io.ReadSeeker,
+	name, contentType string,
+	inline bool,
+) (any, error) {
 	// Never render a document with active content in the gateway's origin.
 	switch contentType {
 	case "image/png", "image/gif", "image/jpeg", "image/bmp", "image/webp", "image/avif",
@@ -301,7 +309,12 @@ func listProjectFiles(root *os.Root, path string, hidden bool, chosen bool) (M, 
 				truncated = true
 				break
 			}
-			v := M{"name": d.Name(), "hidden": strings.HasPrefix(d.Name(), "."), "kind": "dir", "fingerprint": workspaceFingerprint(stat)}
+			v := M{
+				"name":        d.Name(),
+				"hidden":      strings.HasPrefix(d.Name(), "."),
+				"kind":        "dir",
+				"fingerprint": workspaceFingerprint(stat),
+			}
 			if !stat.IsDir() {
 				v["kind"] = "file"
 				v["size"] = stat.Size()
@@ -356,7 +369,10 @@ func searchProjectFiles(ctx context.Context, root *os.Root, q string, limit int,
 		}
 		info, e := d.Info()
 		if e == nil && info.Mode().IsRegular() {
-			hits = append(hits, M{"path": path, "name": d.Name(), "size": info.Size(), "fingerprint": workspaceFingerprint(info)})
+			hits = append(
+				hits,
+				M{"path": path, "name": d.Name(), "size": info.Size(), "fingerprint": workspaceFingerprint(info)},
+			)
 		}
 		return nil
 	})
@@ -405,6 +421,9 @@ func (s *Service) projectFiles(w http.ResponseWriter, r *http.Request, p M, acti
 		return nil, e
 	}
 	defer root.Close()
+	return workspaceFiles(w, r, p, root, action, m)
+}
+func workspaceFiles(w http.ResponseWriter, r *http.Request, p M, root *os.Root, action string, m M) (any, error) {
 	q := r.URL.Query()
 	path := q.Get("path")
 	if path == "" {
@@ -471,7 +490,8 @@ func (s *Service) projectFiles(w http.ResponseWriter, r *http.Request, p M, acti
 		_, e = writeWorkspaceFile(dir, name, strings.NewReader(text), 2_000_000, version)
 	case "DELETE files":
 		info, err := dir.Lstat(name)
-		if err != nil || !(info.Mode().IsRegular() || info.IsDir()) || workspaceFingerprint(info) != q.Get("fingerprint") {
+		if err != nil || !(info.Mode().IsRegular() || info.IsDir()) ||
+			workspaceFingerprint(info) != q.Get("fingerprint") {
 			return nil, projectConflict
 		}
 		e = dir.Remove(name)

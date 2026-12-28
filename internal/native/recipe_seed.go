@@ -29,7 +29,8 @@ func (s *Service) recipeSeedHTTP(w http.ResponseWriter, r *http.Request, action 
 	}
 	if r.Method == "DELETE" {
 		parts := strings.Split(action, "/")
-		if len(parts) == 3 && parts[0] == "unstructured-file" && seedID.MatchString(parts[1]) && seedID.MatchString(parts[2]) {
+		if len(parts) == 3 && parts[0] == "unstructured-file" && seedID.MatchString(parts[1]) &&
+			seedID.MatchString(parts[2]) {
 			block, e := s.datasetDir(join(recipeDocs, parts[1]), false)
 			if e != nil {
 				return nil, badSeed
@@ -82,7 +83,14 @@ func (s *Service) recipeSeedHTTP(w http.ResponseWriter, r *http.Request, action 
 		if err != nil {
 			return nil, err
 		}
-		return M{"dataset_name": name, "resolved_path": key, "columns": columns, "preview_rows": data, "subset": subset, "split": split}, nil
+		return M{
+			"dataset_name":  name,
+			"resolved_path": key,
+			"columns":       columns,
+			"preview_rows":  data,
+			"subset":        subset,
+			"split":         split,
+		}, nil
 	case "inspect-upload":
 		if (m["content_base64"] != nil) == (m["file_ids"] != nil) {
 			return nil, errors.New("请提供单个文件内容或一组已上传的文件")
@@ -98,7 +106,8 @@ func (s *Service) recipeSeedHTTP(w http.ResponseWriter, r *http.Request, action 
 		}
 		block := str(m, "block_id")
 		files := list(m["file_ids"])
-		if !seedID.MatchString(block) || len(files) == 0 || len(files) > 256 || m["file_names"] != nil && len(list(m["file_names"])) != len(files) {
+		if !seedID.MatchString(block) || len(files) == 0 || len(files) > 256 ||
+			m["file_names"] != nil && len(list(m["file_names"])) != len(files) {
 			return nil, badSeed
 		}
 		paths := []any{}
@@ -109,12 +118,23 @@ func (s *Service) recipeSeedHTTP(w http.ResponseWriter, r *http.Request, action 
 			}
 			paths = append(paths, join(s.recipeDocsDir(), block, file+".extracted.txt"))
 		}
-		cfg := M{"paths": paths, "chunk_size": m["unstructured_chunk_size"], "chunk_overlap": m["unstructured_chunk_overlap"]}
+		cfg := M{
+			"paths":         paths,
+			"chunk_size":    m["unstructured_chunk_size"],
+			"chunk_overlap": m["unstructured_chunk_overlap"],
+		}
 		samples, total, e := s.documentSeeds(r.Context(), cfg, size)
 		if e != nil {
 			return nil, e
 		}
-		return M{"dataset_name": block, "resolved_paths": paths, "resolved_path": paths[0], "columns": documentSeedColumns, "preview_rows": samples, "total_rows": total}, nil
+		return M{
+			"dataset_name":   block,
+			"resolved_paths": paths,
+			"resolved_path":  paths[0],
+			"columns":        documentSeedColumns,
+			"preview_rows":   samples,
+			"total_rows":     total,
+		}, nil
 	}
 	return recipeFailure(w, 404, "未知种子接口")
 }
@@ -143,11 +163,29 @@ func (s *Service) uploadRecipeDocument(w http.ResponseWriter, r *http.Request) (
 	if e != nil {
 		return nil, e
 	}
-	return s.storeRecipeDocument(r.Context(), block, name, raw)
+	return s.storeRecipeInput(
+		r.Context(),
+		block,
+		documentInput{
+			name:     name,
+			raw:      raw,
+			ocr:      r.PostFormValue("ocr") == "true",
+			language: r.PostFormValue("ocr_language"),
+			caption:  r.PostFormValue("caption") == "true",
+			model:    r.PostFormValue("vision_model"),
+		},
+	)
 }
 
 func (s *Service) storeRecipeDocument(ctx context.Context, block, name string, raw []byte) (M, error) {
-	text, e := extractDocumentText(ctx, name, raw)
+	return s.storeRecipeInput(ctx, block, documentInput{name: name, raw: raw})
+}
+func (s *Service) storeRecipeInput(ctx context.Context, block string, in documentInput) (M, error) {
+	name, raw := in.name, in.raw
+	if !documentExtension(name) && !imageDocument(name) {
+		return nil, errors.New("不支持此种子文档类型")
+	}
+	text, e := s.documentBody(ctx, in)
 	if e != nil {
 		return nil, e
 	}
@@ -202,8 +240,18 @@ func (s *Service) inspectRecipeLegacy(w http.ResponseWriter, r *http.Request, m 
 			return nil, e
 		}
 		path := join(s.recipeDocsDir(), id, str(item, "file_id")+".extracted.txt")
-		data, total, e := s.documentSeeds(r.Context(), M{"path": path, "chunk_size": m["unstructured_chunk_size"], "chunk_overlap": m["unstructured_chunk_overlap"]}, size)
-		return M{"dataset_name": name, "resolved_path": path, "preview_rows": data, "columns": documentSeedColumns, "total_rows": total}, e
+		data, total, e := s.documentSeeds(
+			r.Context(),
+			M{"path": path, "chunk_size": m["unstructured_chunk_size"], "chunk_overlap": m["unstructured_chunk_overlap"]},
+			size,
+		)
+		return M{
+			"dataset_name":  name,
+			"resolved_path": path,
+			"preview_rows":  data,
+			"columns":       documentSeedColumns,
+			"total_rows":    total,
+		}, e
 	}
 	// A legacy upload must pass exactly the same checks as a dataset upload.
 	var body bytes.Buffer
@@ -243,7 +291,9 @@ func (s *Service) documentSeeds(ctx context.Context, source M, preview int) ([]M
 	if source["chunk_overlap"] != nil {
 		overlap = num(source, "chunk_overlap")
 	}
-	if width < 1 || width > 20000 || overlap < 0 || overlap >= width || source["chunk_size"] != nil && !recipeTime(source, "chunk_size") || source["chunk_overlap"] != nil && !recipeTime(source, "chunk_overlap") {
+	if width < 1 || width > 20000 || overlap < 0 || overlap >= width ||
+		source["chunk_size"] != nil && !recipeTime(source, "chunk_size") ||
+		source["chunk_overlap"] != nil && !recipeTime(source, "chunk_overlap") {
 		return nil, 0, errors.New("分块长度应为 1 至 20000，重叠长度需要小于分块长度")
 	}
 	paths := list(source["paths"])
@@ -262,7 +312,8 @@ func (s *Service) documentSeeds(ctx context.Context, source M, preview int) ([]M
 		path, _ := v.(string)
 		block := filepath.Base(filepath.Dir(path))
 		id, ok := strings.CutSuffix(filepath.Base(path), ".extracted.txt")
-		if !ok || !seedID.MatchString(block) || !seedID.MatchString(id) || path != join(s.recipeDocsDir(), block, id+".extracted.txt") {
+		if !ok || !seedID.MatchString(block) || !seedID.MatchString(id) ||
+			path != join(s.recipeDocsDir(), block, id+".extracted.txt") {
 			return nil, 0, badSeed
 		}
 		text, name, e := s.recipeDocument(block, id)
@@ -306,7 +357,8 @@ func (s *Service) recipeDocument(block, id string) (string, string, error) {
 	}
 	defer meta.Close()
 	var info M
-	if json.NewDecoder(io.LimitReader(meta, 8192)).Decode(&info) != nil || !workspaceBaseName(str(info, "original_filename")) {
+	if json.NewDecoder(io.LimitReader(meta, 8192)).Decode(&info) != nil ||
+		!workspaceBaseName(str(info, "original_filename")) {
 		return "", "", badSeed
 	}
 	f, e := openWorkspaceFile(dir, id+".extracted.txt")
@@ -321,7 +373,7 @@ func (s *Service) recipeDocument(block, id string) (string, string, error) {
 	return string(raw), str(info, "original_filename"), nil
 }
 
-func (s *Service) recipeSeeds(ctx context.Context, p *recipe.Plan, want int) ([]M, error) {
+func (s *Service) recipeSeeds(ctx context.Context, p *recipe.Plan, want int, progress func(M)) ([]M, error) {
 	if p.Seed == nil {
 		return []M{nil}, nil
 	}
@@ -338,14 +390,17 @@ func (s *Service) recipeSeeds(ctx context.Context, p *recipe.Plan, want int) ([]
 		data, _, err = s.documentSeeds(ctx, source, limit)
 		columns = documentSeedColumns
 	case "github_repo":
-		data, err = githubSeeds(ctx, source, limit)
+		reader := &githubReader{get: providerClient.Do, token: githubSeedToken(), emit: progress}
+		data, err = reader.seeds(ctx, source, limit)
 		columns = githubSeedColumns
 	case "local", "hf":
 		path := str(source, "path")
 		if source["seed_type"] == "local" && !filepath.IsAbs(path) {
 			return nil, badSeed
 		}
-		if source["seed_type"] == "hf" && !strings.HasPrefix(path, "hf://datasets/") && !strings.HasPrefix(path, "datasets/") && !validRepo(path) {
+		if source["seed_type"] == "hf" && !strings.HasPrefix(path, "hf://datasets/") &&
+			!strings.HasPrefix(path, "datasets/") &&
+			!validRepo(path) {
 			return nil, badSeed
 		}
 		data, columns, err = s.datasetSeed(ctx, path, str(source, "subset"), str(source, "split"), limit)

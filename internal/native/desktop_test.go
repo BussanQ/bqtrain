@@ -23,8 +23,8 @@ func TestDesktopAPIKeys(t *testing.T) {
 	}))
 	defer upstream.Close()
 	a, b := &server{
-		base:  upstream.URL,
-		file:  "/private/a.gguf",
+		base: upstream.URL,
+		file: "/private/a.gguf", repo: "Team/alpha",
 		alias: "child",
 		id:    "a",
 	}, &server{
@@ -134,6 +134,12 @@ func TestDesktopAPIKeys(t *testing.T) {
 	if n := len(list(call(second, "", 200)["data"])); n != 0 {
 		t.Fatal("disjoint allowlists expanded access")
 	}
+	agentAPI(t, s, "PATCH", acct, M{"models": []string{"team/*"}}, 200)
+	call(first, "primary", 200)
+	call(second, "primary", 404)
+	agentAPI(t, s, "PATCH", acct, M{"models": []string{"Team/alpha"}}, 200)
+	call(first, "primary", 200)
+	agentAPI(t, s, "PATCH", acct, M{"models": []string{"Tea*/*"}}, 400)
 	call(first, "other", 404)
 	call(second, "primary", 404)
 	call(second, "other", 404)
@@ -344,7 +350,8 @@ func TestDesktopInferenceMCP(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer guest.cleanup()
-	if v, e := guest.rpc("tools/call", M{"name": "list_models"}, false); e != nil || strings.Contains(encode(v), srv.publicID()) {
+	if v, e := guest.rpc("tools/call", M{"name": "list_models"}, false); e != nil ||
+		strings.Contains(encode(v), srv.publicID()) {
 		t.Fatal(v, e)
 	}
 	if v, e := guest.rpc("tools/call", M{"name": "generate_text", "arguments": M{"model": srv.publicID(), "prompt": "hello"}}, false); e != nil ||

@@ -12,24 +12,33 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
+
 	"time"
+
+	"bqtrain/internal/hostenv"
 )
 
 type trainingState struct {
+	python atomic.Pointer[string]
 	sync.Mutex
-	device       string
-	cards        []M
-	gpuSelectors []string
-	jobs         [2]*trainingJob
-	export       *exportJob
-	checkpoint   string
-	loadID       string
-	loadOptions  M
-	preview      chan struct{}
-	scoring      bool
-	scorePID     int
+	device        string
+	cards         []M
+	gpuSelectors  []string
+	jobs          [2]*trainingJob
+	pending       *startAttempt
+	failedRequest string
+	failedAt      time.Time
+	export        *exportJob
+	checkpoint    string
+	loadID        string
+	loadOptions   M
+	preview       chan struct{}
+	scoring       bool
+	scorePID      int
 }
 type trainingJob struct {
+	trainingStart                             time.Time
 	lossSum                                   float64
 	lossCount                                 int
 	id, request, phase, message, problem, dir string
@@ -37,13 +46,17 @@ type trainingJob struct {
 	pid                                       int
 	pids                                      []int
 	started                                   int64
-	details, run, plan, offload               M
+	details, run, plan                        M
+	offload                                   map[int]M
 	changed                                   chan struct{}
 	cancel                                    context.CancelFunc
 }
 
 func (j *trainingJob) signal() { close(j.changed); j.changed = make(chan struct{}) }
 func (t *trainingState) busy() bool {
+	if t.pending != nil {
+		return true
+	}
 	for _, j := range t.jobs {
 		if j != nil && j.active {
 			return true
@@ -120,7 +133,20 @@ func (s *Service) TrainingSummary() string {
 func (s *Service) initTraining() error {
 	t := &s.training
 	t.preview = make(chan struct{}, 1)
-	t.device, t.cards, t.gpuSelectors = trainingDevice(s.ctx)
+	s.sharing.slots = make(chan struct{}, 2)
+	if s.member != nil {
+		host := &s.member.host.training
+		t.device, t.cards, t.gpuSelectors = host.device, host.cards, host.gpuSelectors
+	} else {
+		t.device, t.cards, t.gpuSelectors = trainingDevice(s.ctx)
+		installed := hostenv.InstalledTrainingFlavor(s.TrainingPython())
+		if installed == "rocm" || installed == "xpu" || installed == "cpu" {
+			t.device, t.cards, t.gpuSelectors = "cpu", []M{}, nil
+		}
+		if installed != "cpu" {
+			s.torchAccelerators()
+		}
+	}
 	_, e := s.db.Exec(`
  CREATE TABLE IF NOT EXISTS bq_train_runs(
  id TEXT PRIMARY KEY, request TEXT UNIQUE, media INTEGER NOT NULL, started INTEGER NOT NULL,
@@ -128,15 +154,19 @@ func (s *Service) initTraining() error {
  CREATE INDEX IF NOT EXISTS bq_train_time ON bq_train_runs(media,started DESC);
  CREATE TABLE IF NOT EXISTS bq_train_metrics(
  id TEXT REFERENCES bq_train_runs(id) ON DELETE CASCADE, step INTEGER, point TEXT NOT NULL, PRIMARY KEY(id,step));
+ `+trainingActivitySQL+`
  UPDATE bq_train_runs SET record=json_set(record,'$.status','failed','$.error_message','上次训练意外中断，可从已保存的检查点恢复','$.ended_at',?)
  WHERE json_extract(record,'$.status')='running';`, time.Now().Unix())
+	if e == nil {
+		_, e = s.db.Exec(sharingSchema)
+	}
 	return e
 }
 func trainingPath(p string) bool {
 	return strings.HasPrefix(p, "train/") || strings.HasPrefix(p, "export/") || strings.HasPrefix(p, "models/config/") ||
 		p == "models/checkpoints" ||
 		p == "models/export-size" ||
-		p == "models/remote-code-scan" ||
+		p == "models/remote-code-approval" || p == "models/remote-code-scan" ||
 		strings.HasPrefix(p, "settings/generation-presets/training") ||
 		p == "datasets/upload"
 }
@@ -147,8 +177,27 @@ func (s *Service) trainingHTTP(w http.ResponseWriter, r *http.Request, p string,
 	if strings.HasPrefix(p, "export/") || p == "models/checkpoints" || p == "models/export-size" {
 		return s.exportHTTP(r, p, m)
 	}
+	if p == "train/catalog" {
+		return s.trainingCatalog(r, m)
+	}
+	if p == "train/verify-sources" && r.Method == http.MethodPost {
+		report, _, err := s.verifyTrainingAccess(r, str(m, "model"), str(m, "dataset"))
+		return report, err
+	}
+	if p == "train/local-models" {
+		return s.trainingLocalModels(r)
+	}
+	if p == "train/source-status" {
+		return s.trainingSources(r, m)
+	}
+	if p == "train/cache-status" && r.Method == "POST" {
+		return s.trainingCacheStatus(r, m)
+	}
 	if p == "datasets/upload" && r.Method == "POST" {
 		return s.datasetUpload(w, r)
+	}
+	if p == "models/remote-code-approval" {
+		return s.authorizeCode(r, m)
 	}
 	if strings.HasPrefix(p, "models/config/") || p == "models/remote-code-scan" {
 		return s.trainingModel(r, p, m)
@@ -173,6 +222,11 @@ func (s *Service) trainingHTTP(w http.ResponseWriter, r *http.Request, p string,
 	}
 	t := &s.training
 	switch r.Method + " " + route {
+	case "POST step-guidance":
+		if kind != 0 {
+			return nil, pass
+		}
+		return trainStepGuidance(m)
 	case "GET status":
 		return s.trainingStatus(kind, r.URL.Query().Get("brief") == "true")
 	case "POST start":
@@ -202,6 +256,9 @@ func (s *Service) trainingHTTP(w http.ResponseWriter, r *http.Request, p string,
 	return s.trainingSetup(r, route, m)
 }
 func (j *trainingJob) stop(save bool) error {
+	if j.pid == 0 {
+		save = false
+	}
 	if !j.active {
 		return errors.New("训练已结束")
 	}
@@ -233,8 +290,24 @@ func (s *Service) startRequest(r *http.Request, path string) (any, error) {
 	t := &s.training
 	t.Lock()
 	defer t.Unlock()
+	if pending := t.pending; pending != nil && pending.key == key {
+		switch r.Method + " " + action {
+		case "GET ":
+			return pending.status(), nil
+		case "POST cancel":
+			pending.cancelled = true
+			pending.cancel()
+			return pending.status(), nil
+		default:
+			return nil, pass
+		}
+	}
 	var id string
 	if e := s.db.QueryRow("SELECT id FROM bq_train_runs WHERE request=?", key).Scan(&id); e != nil {
+		if e == sql.ErrNoRows && key == t.failedRequest && time.Since(t.failedAt) < 5*time.Minute &&
+			(r.Method == "GET" && action == "" || r.Method == "POST" && action == "cancel") {
+			return M{"state": "rejected", "start_request_id": key, "message": "训练准备未完成"}, nil
+		}
 		return nil, errors.New("未找到启动请求")
 	}
 	v := M{"job_id": id, "state": "accepted", "message": "已受理"}
@@ -270,7 +343,7 @@ func safeTrainingConfig(m M) M {
 			strings.Contains(key, "apikey") ||
 			strings.Contains(key, "credential") ||
 			key == "authorization" ||
-			key == "trustremotecode" ||
+			key == "releasemodels" || key == "trustremotecode" ||
 			key == "approvedremotecodefingerprint" ||
 			key == "startrequestid" {
 			continue
@@ -294,6 +367,15 @@ func safeTrainingValue(v any) any {
 }
 
 func (s *Service) startTraining(ctx context.Context, kind int, m M) (any, error) {
+	return s.admitTraining(ctx, kind, m, s.validateTraining)
+}
+
+func (s *Service) admitTraining(
+	ctx context.Context,
+	kind int,
+	m M,
+	validate func(context.Context, int, M) error,
+) (response any, startErr error) {
 	t := &s.training
 	key := str(m, "start_request_id")
 	if key == "" {
@@ -314,22 +396,48 @@ func (s *Service) startTraining(ctx context.Context, kind int, m M) (any, error)
 	if id, e := lookup(); e != nil || id != "" {
 		return result(id), e
 	}
-	if e := s.validateTraining(ctx, kind, m); e != nil {
-		return nil, e
-	}
 	t.Lock()
-	defer t.Unlock()
+	if existing := t.pending; existing != nil && existing.key == key {
+		t.Unlock()
+		return existing.wait(ctx, kind)
+	}
 	if id, e := lookup(); e != nil || id != "" {
+		t.Unlock()
 		return result(id), e
 	}
 	if t.busy() {
+		t.Unlock()
 		return nil, errors.New("已有训练或导出任务正在执行")
 	}
+	checking, cancel := context.WithCancel(ctx)
+	unbind := context.AfterFunc(s.ctx, cancel)
+	defer unbind()
+	attempt := &startAttempt{key: key, kind: kind, done: make(chan struct{}), cancel: cancel}
+	t.pending = attempt
+	if t.failedRequest == key {
+		t.failedRequest = ""
+	}
+	t.Unlock()
+	validation := validate(checking, kind, m)
+	t.Lock()
+	defer t.Unlock()
+	defer func() { t.finishAttempt(attempt, response, startErr) }()
+	if attempt.cancelled {
+		return nil, errors.New("已取消训练准备")
+	}
+	if err := checking.Err(); err != nil {
+		return nil, err
+	}
+	if validation != nil {
+		return nil, validation
+	}
 	// Recheck after acquiring the same lock as artifact deletion.
+	initialStep := 0
 	if path := str(m, "resume_from_checkpoint"); path != "" {
 		if e := s.validateCheckpoint(path, kind, m); e != nil {
 			return nil, e
 		}
+		initialStep = num(configAt(join(path, "bq_state.json")), "step")
 	}
 	if e := s.ctx.Err(); e != nil {
 		return nil, e
@@ -422,13 +530,15 @@ func (s *Service) startTraining(ctx context.Context, kind int, m M) (any, error)
 		changed: make(chan struct{}),
 		run:     run,
 		details: M{
+			"eval_steps":    m["eval_steps"],
 			"parallel_mode": m["parallel_mode"],
 			"world_size":    m["world_size"],
 			"backend":       backend,
 			"job_id":        id,
-			"step":          0,
-			"total_steps":   steps,
-			"output_dir":    out,
+			"initial_step":  initialStep, "streaming": m["dataset_streaming"] == true,
+			"step":        0,
+			"total_steps": steps,
+			"output_dir":  out,
 		},
 	}
 	t.jobs[kind] = j
@@ -448,71 +558,97 @@ func (s *Service) train(ctx context.Context, j *trainingJob, m M) {
 	if j.media {
 		op = "diffusion"
 	}
-	result, e := s.runTrainingGroup(ctx, op, m, func(rank, pid int) {
-		t.Lock()
-		j.pids[rank] = pid
-		if rank == 0 {
-			j.pid = pid
-		}
-		t.Unlock()
-	}, func(event M) error {
-		t.Lock()
-		defer t.Unlock()
-		if msg := str(event, "message"); msg != "" && !j.stopping {
-			j.message = msg
-		}
-		if p := str(event, "phase"); p != "" {
-			j.phase = p
-		}
-		switch event["event"] {
-		case "progress":
-			step := num(event, "step")
-			if step < num(j.details, "step") {
-				return errors.New("训练步数异常")
+	var result M
+	release, e := s.trainingLease(ctx, j, m)
+	if e == nil {
+		defer release()
+		result, e = s.runTrainingGroup(ctx, op, m, func(rank, pid int) {
+			t.Lock()
+			j.pids[rank] = pid
+			if rank == 0 {
+				j.pid = pid
 			}
-			for _, k := range []string{"step", "total_steps", "loss", "epoch", "learning_rate", "grad_norm", "eval_loss", "num_tokens", "rl_metrics", "memory_peaks"} {
-				if event[k] != nil {
-					j.details[k] = event[k]
+			t.Unlock()
+		}, func(event M) error {
+			t.Lock()
+			defer t.Unlock()
+			if event["event"] == "offload" {
+				if !j.media {
+					j.recordOffload(event)
 				}
+				return nil
 			}
-			elapsed := time.Now().Unix() - j.started
-			j.details["elapsed_seconds"] = elapsed
-			if step > 0 {
-				j.details["eta_seconds"] = float64(elapsed) * float64(max(0, num(j.details, "total_steps")-step)) / float64(step)
-			}
-			for _, k := range []string{"gpu_peak_allocated_bytes", "gpu_peak_reserved_bytes", "host_peak_rss_bytes", "host_peak_commit_bytes"} {
-				if n := num(obj(event["memory_peaks"]), k); n > num(j.run, k) {
-					j.run[k] = n
+			if event["event"] == "byte_meter" {
+				if j.phase == "loading_model" || j.phase == "loading_dataset" {
+					j.details["transfer"] = M{
+						"bytes_done":       event["bytes_done"],
+						"bytes_total":      event["bytes_total"],
+						"bytes_per_second": event["bytes_per_second"],
+						"eta_seconds":      event["eta_seconds"],
+					}
+					j.signal()
 				}
+				return nil
 			}
-			j.run["final_step"], j.run["final_loss"], j.run["total_steps"] = step, j.details["loss"], j.details["total_steps"]
-			j.run["step"], j.run["loss"] = step, j.details["loss"]
-			if j.media {
-				if loss, ok := event["loss"].(float64); ok {
-					j.lossSum += loss
-					j.lossCount++
-					j.run["avg_loss"] = j.lossSum / float64(j.lossCount)
+			if msg := str(event, "message"); msg != "" && !j.stopping {
+				j.message = msg
+			}
+			if p := str(event, "phase"); p != "" {
+				if p != j.phase {
+					delete(j.details, "transfer")
 				}
-				j.run["updated_at"] = time.Now().Unix()
+				if p == "training" && j.trainingStart.IsZero() {
+					j.trainingStart = time.Now()
+				}
+				j.phase = p
 			}
-			if _, err := s.db.Exec(`INSERT INTO bq_train_metrics(id,step,point) VALUES (?,?,?) ON CONFLICT(id,step) DO UPDATE SET point=json_patch(point,excluded.point)`, j.id, step, encode(event)); err != nil {
-				return err
+			switch event["event"] {
+			case "progress":
+				step := num(event, "step")
+				if step < num(j.details, "step") {
+					return errors.New("训练步数异常")
+				}
+				metricSteps := maps.Clone(obj(j.details["metric_steps"]))
+				for _, k := range []string{"step", "total_steps", "loss", "epoch", "learning_rate", "grad_norm", "eval_loss", "video_loss", "audio_loss", "num_tokens", "rl_metrics", "memory_peaks"} {
+					if event[k] != nil {
+						j.details[k] = event[k]
+						metricSteps[k] = step
+					}
+				}
+				j.details["metric_steps"] = metricSteps
+				j.measureRate(time.Now(), step)
+				for _, k := range []string{"gpu_peak_allocated_bytes", "gpu_peak_reserved_bytes", "host_peak_rss_bytes", "host_peak_commit_bytes"} {
+					if n := num(obj(event["memory_peaks"]), k); n > num(j.run, k) {
+						j.run[k] = n
+					}
+				}
+				j.run["final_step"], j.run["final_loss"], j.run["total_steps"] = step, j.details["loss"], j.details["total_steps"]
+				j.run["step"], j.run["loss"] = step, j.details["loss"]
+				if j.media {
+					if loss, ok := event["loss"].(float64); ok {
+						j.lossSum += loss
+						j.lossCount++
+						j.run["avg_loss"] = j.lossSum / float64(j.lossCount)
+					}
+					j.run["updated_at"] = time.Now().Unix()
+				}
+				if _, err := s.db.Exec(`INSERT INTO bq_train_metrics(id,step,point) VALUES (?,?,?) ON CONFLICT(id,step) DO UPDATE SET point=json_patch(point,excluded.point)`, j.id, step, encode(event)); err != nil {
+					return err
+				}
+			case "checkpoint":
+				step := num(event, "step")
+				path := join(j.dir, fmt.Sprintf("checkpoint-%d", step))
+				if step > 0 && checkpointReady(path) {
+					j.run["checkpoint_step"], j.run["checkpoint_path"], j.run["can_resume"] = step, path, true
+					j.run["artifacts_available"] = true
+				}
+			case "sample":
+				j.run["samples"] = append(j.run["samples"].([]M), event)
 			}
-		case "checkpoint":
-			step := num(event, "step")
-			path := join(j.dir, fmt.Sprintf("checkpoint-%d", step))
-			if step > 0 && checkpointReady(path) {
-				j.run["checkpoint_step"], j.run["checkpoint_path"], j.run["can_resume"] = step, path, true
-				j.run["artifacts_available"] = true
-			}
-		case "offload":
-			j.offload = event
-		case "sample":
-			j.run["samples"] = append(j.run["samples"].([]M), event)
-		}
-		j.signal()
-		return s.persistTraining(j)
-	})
+			j.signal()
+			return s.persistTraining(j)
+		})
+	}
 	if e == nil && result["stopped"] != true && !j.media && obj(m["drafter"])["enabled"] == true {
 		var stopped bool
 		stopped, e = s.trainDrafter(ctx, j, m)
@@ -569,6 +705,10 @@ func (s *Service) persistTraining(j *trainingJob) error {
 func (s *Service) trainingStatus(kind int, brief bool) (M, error) {
 	t := &s.training
 	t.Lock()
+	if state := t.validating(kind); state != nil {
+		t.Unlock()
+		return state, nil
+	}
 	j := t.jobs[kind]
 	if j == nil {
 		t.Unlock()

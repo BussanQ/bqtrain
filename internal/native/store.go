@@ -31,14 +31,20 @@ CREATE TABLE IF NOT EXISTS credential_secrets(credential_kind TEXT NOT NULL,scop
 func (s *Service) get(k string, fallback any) any {
 	var raw string
 	var v any
-	if s.db.QueryRow("SELECT value_json FROM app_settings WHERE key=?", k).Scan(&raw) == nil && json.Unmarshal([]byte(raw), &v) == nil && v != nil {
+	if s.db.QueryRow("SELECT value_json FROM app_settings WHERE key=?", k).Scan(&raw) == nil &&
+		json.Unmarshal([]byte(raw), &v) == nil &&
+		v != nil {
 		return v
 	}
 	return fallback
 }
 
 func (s *Service) set(k string, v any) error {
-	_, e := s.db.Exec("INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,datetime('now')) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at", k, encode(v))
+	_, e := s.db.Exec(
+		"INSERT INTO app_settings(key,value_json,updated_at) VALUES(?,?,datetime('now')) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+		k,
+		encode(v),
+	)
 	return e
 }
 
@@ -83,7 +89,8 @@ type secretStore interface {
 func (s *Service) secret(store secretStore, kind, scope, save string) (string, error) {
 	var nonce, data []byte
 	if save == "" {
-		e := store.QueryRow("SELECT nonce,ciphertext FROM credential_secrets WHERE credential_kind=? AND scope_id=? AND format_version=1", kind, scope).Scan(&nonce, &data)
+		e := store.QueryRow("SELECT nonce,ciphertext FROM credential_secrets WHERE credential_kind=? AND scope_id=? AND format_version=1", kind, scope).
+			Scan(&nonce, &data)
 		if e == sql.ErrNoRows {
 			return "", nil
 		}
@@ -143,7 +150,13 @@ func (s *Service) secret(store secretStore, kind, scope, save string) (string, e
 	nonce = make([]byte, a.NonceSize())
 	rand.Read(nonce)
 	data = a.Seal(nil, nonce, []byte(save), aad)
-	_, e = store.Exec("INSERT OR REPLACE INTO credential_secrets VALUES(?,?,1,?,?,datetime('now'),datetime('now'))", kind, scope, nonce, data)
+	_, e = store.Exec(
+		"INSERT OR REPLACE INTO credential_secrets VALUES(?,?,1,?,?,datetime('now'),datetime('now'))",
+		kind,
+		scope,
+		nonce,
+		data,
+	)
 	return save, e
 }
 
@@ -193,6 +206,8 @@ func (s *Service) settings(r *http.Request, p string, m M) (any, error) {
 	var key, field string
 	var def any
 	switch p {
+	case "settings/keep-awake":
+		return s.powerSettings(r, m)
 	case "settings/hugging-face-token":
 		if r.Method == "DELETE" {
 			_, e := s.db.Exec("DELETE FROM credential_secrets WHERE credential_kind='hf_token' AND scope_id='default'")
@@ -238,6 +253,14 @@ func (s *Service) settings(r *http.Request, p string, m M) (any, error) {
 			return m, s.set("hub_source", m["source"])
 		}
 		return nil, pass
+	case "settings/training-charts":
+		return s.trainingCharts(r, m)
+	case "settings/client-access":
+		return s.clientPolicy(r, m)
+	case "settings/model-profile-transfer":
+		return s.modelTransfer(r, m)
+	case "settings/model-profiles":
+		return s.profilesHTTP(r, m)
 	case "settings/openai-auto-switch/overrides":
 		if put {
 			all := obj(s.get(overrides, nil))
@@ -245,8 +268,15 @@ func (s *Service) settings(r *http.Request, p string, m M) (any, error) {
 			if m["remove"] == true {
 				delete(all, k)
 			} else {
-				delete(m, "model_id")
-				all[k] = m
+				if k == "" || len(k) > 8192 {
+					return nil, noAccess
+				}
+				tuning := launchTuning(m)
+				if e := validateNumbers(tuning); e != nil {
+					return nil, e
+				}
+				tuning["always_use"] = m["always_use"] != false
+				all[k] = tuning
 			}
 			if e := s.set(overrides, all); e != nil {
 				return nil, e
@@ -268,8 +298,13 @@ func (s *Service) settings(r *http.Request, p string, m M) (any, error) {
 		return M{"minutes": s.get("first_token_timeout_minutes", 20), "max_minutes": 10080}, nil
 	case "settings/model-memory":
 		out := M{"mlock_applicable": true}
-		for _, f := range []string{"keep_resident", "no_ram_reserve"} {
-			if put {
+		for _, f := range []string{"keep_resident", "no_ram_reserve", "allow_oversized_load"} {
+			if put && m[f] != nil {
+				if _, ok := m[f].(bool); !ok ||
+					f == "allow_oversized_load" && location(r.Context()).Remote &&
+						m[f] != s.get("model_memory_"+f, false) {
+					return nil, noAccess
+				}
 				if e := s.set("model_memory_"+f, m[f]); e != nil {
 					return nil, e
 				}
@@ -278,6 +313,11 @@ func (s *Service) settings(r *http.Request, p string, m M) (any, error) {
 		}
 		return out, nil
 	case "settings/vram-budget":
+		if put && m["fraction"] != nil {
+			if e := validateRange(m, "fraction", 0.1, 1, false); e != nil {
+				return nil, e
+			}
+		}
 		key, field, def = "vram_budget_fraction", "fraction", 0.9
 	case "settings/multi-model":
 		key, field, def = "multi_model_mode", "mode", "off"
@@ -302,8 +342,13 @@ func (s *Service) settings(r *http.Request, p string, m M) (any, error) {
 	case "settings/pinned-models":
 		key, field, def = "model_picker_pinned", "pinned", []string{}
 	case "settings/download-transport":
-		if put && m["mode"] == "xet" {
-			return nil, errors.New("本机不支持原生 Xet 协议，请选择 HTTP 或自动")
+		if put {
+			if m["mode"] != "auto" && m["mode"] != "http" && m["mode"] != "xet" {
+				return nil, errors.New("无效传输方式")
+			}
+			if ok, reason := s.xetReady(); m["mode"] == "xet" && !ok {
+				return nil, errors.New(reason)
+			}
 		}
 		key, field, def = "download_transport_mode", "mode", "auto"
 	case "settings/download-speed-limit":
@@ -359,9 +404,13 @@ func (s *Service) settings(r *http.Request, p string, m M) (any, error) {
 	}
 	if key == "download_transport_mode" {
 		out["native_models"] = true
-		out["xet_available"] = false
+		available, reason := s.xetReady()
+		out["xet_available"] = available
 		out["auto_resolves_to"] = "http"
-		out["xet_unavailable_reason"] = "本机通过 HTTP 下载，包括 Xet 托管文件，不使用原生 Xet 加速。"
+		if available {
+			out["auto_resolves_to"] = "xet"
+		}
+		out["xet_unavailable_reason"] = reason
 	}
 	return out, nil
 }

@@ -10,8 +10,6 @@ import (
 	"runtime"
 	"strings"
 	"time"
-
-	"bqtrain/internal/hostenv"
 )
 
 //go:embed inference_worker.py
@@ -28,12 +26,12 @@ func (s *Service) mlxPython() string {
 	if _, err := os.Stat(py); err == nil {
 		return py
 	}
-	return hostenv.Interpreter(s.root, s.cfg)
+	return s.TrainingPython()
 }
 
 func mlxEnv() []string {
 	env := []string{"HF_HUB_OFFLINE=1", "HF_HUB_DISABLE_TELEMETRY=1", "TOKENIZERS_PARALLELISM=false"}
-	for _, k := range []string{"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL"} {
+	for _, k := range []string{"PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ZE_AFFINITY_MASK", "ONEAPI_DEVICE_SELECTOR", "LD_LIBRARY_PATH", "SystemRoot", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "TEMP", "TMP"} {
 		if v := os.Getenv(k); v != "" {
 			env = append(env, k+"="+v)
 		}
@@ -71,4 +69,31 @@ print(version("mlx-lm"))`)
 		return "", errors.New("无法导入 mlx-lm、采样组件或 MLX，请检查解释器、依赖和 Metal 环境")
 	}
 	return strings.TrimSpace(string(b)), nil
+}
+
+func pythonEngine(id string) bool {
+	return id == "mlx-lm" || id == "mlx-vlm" || id == "transformers"
+}
+func probeApple(ctx context.Context, py, engine string) (string, error) {
+	if engine != "mlx-vlm" {
+		return probeMLX(ctx, py)
+	}
+	if err := checkPython(py); err != nil {
+		return "", err
+	}
+	ctx, stop := context.WithTimeout(ctx, 50*time.Second)
+	defer stop()
+	cmd := exec.CommandContext(
+		ctx,
+		py,
+		"-IB",
+		"-c",
+		"from importlib.metadata import version; from mlx_vlm import load,stream_generate;print(version('mlx-vlm'))",
+	)
+	cmd.Env = mlxEnv()
+	buf, err := cmd.Output()
+	if err != nil {
+		return "", errors.New("请安装独立的 mlx-vlm 并检查 Metal 环境")
+	}
+	return strings.TrimSpace(string(buf)), nil
 }

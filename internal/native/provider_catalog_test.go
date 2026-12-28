@@ -14,10 +14,14 @@ func TestProviderMediaCatalog(t *testing.T) {
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/v1/models":
-			if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer fixture-key" || r.Header.Get("X-Extra") != "fixture" {
+			if r.Method != "GET" || r.Header.Get("Authorization") != "Bearer fixture-key" ||
+				r.Header.Get("X-Extra") != "fixture" {
 				t.Error("model listing lost its credentials")
 			}
-			fmt.Fprint(w, `{"data":[{"id":"vision","magpie_label":"Vision","modalities":{"input":["image","video"],"output":["text"]}}]}`)
+			fmt.Fprint(
+				w,
+				`{"data":[{"id":"vision","magpie_label":"Vision","modalities":{"input":["image","video"],"output":["text"]}}]}`,
+			)
 		case "/mcp/magpie/image":
 			var msg M
 			if r.Method != "POST" || json.NewDecoder(r.Body).Decode(&msg) != nil || msg["method"] != "tools/list" ||
@@ -39,12 +43,14 @@ func TestProviderMediaCatalog(t *testing.T) {
 		}
 	}))
 	defer h.Close()
-	c := connection{M{"base_url": h.URL + "/v1", "extra_headers": M{"X-Extra": "fixture"}}, "fixture-key"}
+	c := connection{config: M{"base_url": h.URL + "/v1", "extra_headers": M{"X-Extra": "fixture"}}, key: "fixture-key"}
 	if chat, err := c.models(t.Context()); err != nil || encode(chat) != `[{"id":"vision"}]` || calls.Load() != 0 {
 		t.Fatal(chat, err)
 	}
 	catalog, err := c.providerCatalog(t.Context())
-	if err != nil || encode(catalog["image_models"]) != `["demo/art","demo/draw"]` || encode(catalog["video_models"]) != "[]" || catalog["media_warning"] != nil {
+	if err != nil || encode(catalog["image_models"]) != `["demo/art","demo/draw"]` ||
+		encode(catalog["video_models"]) != "[]" ||
+		catalog["media_warning"] != nil {
 		t.Fatal(catalog, err)
 	}
 	catalog, err = c.providerCatalog(t.Context())
@@ -79,7 +85,9 @@ func TestProviderMediaCapabilities(t *testing.T) {
 	mediaResponse(t, s, "PUT", path, M{"display_name": "updated"})
 	mediaCall(t, s, "PUT", path, M{"video_models": []any{nil}}, 400)
 	ps, err := s.mediaProviders()
-	if err != nil || len(ps) != 1 || encode(ps[0]["image_models"]) != `["render"]` || ps[0]["has_video_catalog"] != true || encode(ps[0]["video_models"]) != "[]" {
+	if err != nil || len(ps) != 1 || encode(ps[0]["image_models"]) != `["render"]` ||
+		ps[0]["has_video_catalog"] != true ||
+		encode(ps[0]["video_models"]) != "[]" {
 		t.Fatal(ps, err)
 	}
 }

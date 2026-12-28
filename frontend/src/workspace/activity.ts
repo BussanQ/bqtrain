@@ -2,6 +2,8 @@
  * with the final item on the previous page. Track those IDs across requests. */
 export type TaskResult = {
   id: string
+  trainingJob?: string
+  media?: boolean
   taskTitle: string
   taskNotify: 'all' | 'failures' | 'none'
   finishedAt: number
@@ -14,6 +16,9 @@ export type ActivityPage = {
   more: boolean
   runs: TaskResult[]
   activeRuns: number
+  trainingCursor?: number
+  training?: { job: string; media: number; status: 'completed' | 'failed'; finishedAt: number }[]
+  moreTraining?: boolean
   nextRunAt?: number | null
 }
 export class ActivityCursor {

@@ -13,7 +13,10 @@ import {
 import { message } from './session'
 import { shortName } from './config'
 
-const active = (run?: RunState) => run?.phase === 'loading' || run?.phase === 'exporting'
+import { label } from '../words'
+import { outputLabel } from './exporting'
+const active = (run?: RunState) =>
+  run?.phase === 'queued' || run?.phase === 'loading' || run?.phase === 'exporting'
 type LogPage = { entries: { seq: number; stream: string; line: string }[]; cursor: number }
 const statusPath = '/api/export/status'
 const check = (op: Operation) => {
@@ -176,7 +179,7 @@ export function useExport() {
       await refresh()
     }
   }
-  async function start(input: ExportForm) {
+  async function start(input: ExportForm, release: { id: string; pid: number }[] = []) {
     if (locked.value) return
     const host = engine.value?.base
     const f: ExportForm = JSON.parse(JSON.stringify(input))
@@ -189,12 +192,15 @@ export function useExport() {
     failure.value = ''
     let pending: RunState | undefined
     try {
-      const details = items.map((i) => i.label + ' → ' + i.path + (i.repo ? '\n发布到 ' + i.repo : '')).join('\n')
+      const details = items
+        .map((i) => outputLabel(i.label) + ' → ' + i.path + (i.repo ? '\n' + label('发布到 ') + i.repo : ''))
+        .join('\n')
       const consent = await confirmAction(
         '来源  ' +
           source +
           '\n' +
           details +
+          (release.length ? '\n开始前卸载 ' + release.map((x) => x.id).join('、') : '') +
           (isText && f.reap && (f.original || f.merged || f.gguf)
             ? '\nREAP 校准数据  ' + f.dataset + '\n裁剪比例  ' + Math.round(f.sparsity * 100) + '%'
             : '') +
@@ -214,6 +220,8 @@ export function useExport() {
       if (state.is_export_active || active(state.run) || host !== engine.value?.base)
         throw new Error('导出服务状态已变化，请稍后再试')
       const request = requestFor(f)
+      if (release.length)
+        Object.assign(request.body, { release_models: release.map(({ id, pid }) => ({ id, pid })) })
       const opId = request.body.op_id
       if (!opId) throw new Error('无法创建导出任务标识')
       activeId.value = opId

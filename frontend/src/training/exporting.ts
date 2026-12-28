@@ -1,4 +1,8 @@
 import { compact, id, shortName } from './config.ts'
+import { label } from '../words.ts'
+
+// Identifiers and saved output labels are stable across UI languages.
+export const outputLabel = (text: string) => text.split(' · ').map(label).join(' · ')
 
 export type SourceKind = 'text' | 'diffusion' | 'q4nx'
 export const formats = {
@@ -152,7 +156,7 @@ export interface Output {
 }
 export interface RunState {
   id: string
-  phase: 'loading' | 'exporting' | 'success' | 'error' | 'cancelled'
+  phase: 'queued' | 'loading' | 'exporting' | 'success' | 'error' | 'cancelled'
   steps_done: number
   steps_total: number
   outputs: (Output | null)[]

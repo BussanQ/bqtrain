@@ -22,7 +22,20 @@ var trainingWorker goembed.FS
 
 // A worker has one operation, no HTTP service and no DB access. Model libraries
 // may print arbitrary diagnostics, so only framed events update job state.
-func (s *Service) runWorker(ctx context.Context, op string, payload M, started func(int), consume func(M) error) (M, error) {
+func (s *Service) runWorker(
+	ctx context.Context,
+	op string,
+	payload M,
+	started func(int),
+	consume func(M) error,
+) (M, error) {
+	if op == "preview" || op == "decision" {
+		release, e := s.compute.reserve(ctx, op, false, false, nil)
+		if e != nil {
+			return nil, e
+		}
+		defer release()
+	}
 	return s.runRank(ctx, op, payload, started, consume, trainingRank{})
 }
 
@@ -34,7 +47,7 @@ func (s *Service) runRank(
 	consume func(M) error,
 	rank trainingRank,
 ) (M, error) {
-	py := hostenv.Interpreter(s.root, s.cfg)
+	py := s.TrainingPython()
 	compress := op == "compress" || op == "compression-probe"
 	if path := os.Getenv("BQTRAIN_COMPRESSION_PYTHON"); compress && path != "" {
 		if st, err := os.Stat(path); err != nil || !filepath.IsAbs(path) || !st.Mode().IsRegular() {
@@ -68,6 +81,10 @@ func (s *Service) runRank(
 	cmd := exec.CommandContext(ctx, py, "-IBu", join(temp, "main.py"), op)
 	cmd.Dir = temp
 	endpoint := s.endpoint()
+	if stamp, ok := payload["_verified_hub"].(*verifiedTrainingHub); ok &&
+		(stamp.endpoint != endpoint || s.source() != "huggingface") {
+		return nil, errors.New("模型源已更改，请重新打开仓库或切回原来源")
+	}
 	cmd.Env = append(workerEnvironment(py, s.root, s.cache(), endpoint), rank.environment()...)
 	prepareMCP(cmd)
 	cmd.WaitDelay = 4 * time.Second
@@ -75,7 +92,22 @@ func (s *Service) runRank(
 	req, _ := http.NewRequestWithContext(ctx, "GET", "/", nil)
 	req.Header.Set("X-HF-Token", str(payload, "hf_token"))
 	var token string
-	if op == "decision" || compress {
+	if s.member != nil {
+		cmd.Env = append(
+			cmd.Env,
+			"HOME="+s.root,
+			"USERPROFILE="+s.root,
+			"XDG_CACHE_HOME="+join(s.root, ".cache"),
+			"HF_HUB_DISABLE_IMPLICIT_TOKEN=1",
+			"HF_DATASETS_OFFLINE=1",
+			"WANDB_DISABLED=true",
+			"TORCH_FORCE_WEIGHTS_ONLY_LOAD=1",
+		)
+	}
+	if op == "render" || op == "transfer" || op == "media-convert" || op == "upscale" || op == "transcribe" ||
+		op == "decision" ||
+		compress ||
+		s.member != nil {
 		cmd.Env = append(cmd.Env, "HF_HUB_OFFLINE=1", "TRANSFORMERS_OFFLINE=1")
 	} else if op != "runtime" {
 		token, e = s.auth(req, endpoint)
@@ -84,23 +116,36 @@ func (s *Service) runRank(
 		}
 	}
 	backend := s.training.device
+	if op == "render" || op == "transfer" {
+		ids, e := s.training.renderDevices(payload)
+		if e != nil {
+			return nil, e
+		}
+		if ids != "" {
+			cmd.Env = append(cmd.Env, acceleratorMask(backend, ids)...)
+		}
+	}
 	if op == "train" || op == "diffusion" || op == "draft" {
 		backend = s.training.backend(payload)
 		if op == "draft" && backend == "mlx" {
 			backend = "cpu"
 		}
-		if backend == "cuda" {
+		if isAccelerator(backend) {
 			devices, err := s.training.workerDevices(payload)
 			if err != nil {
 				return nil, err
 			}
-			cmd.Env = append(cmd.Env, "CUDA_VISIBLE_DEVICES="+devices)
+			cmd.Env = append(cmd.Env, acceleratorMask(backend, devices)...)
 			if op == "train" {
 				cmd.Env = append(cmd.Env, unslothEnvironment(payload)...)
 			}
 		}
 	}
-	input := M{"config": payload, "backend": backend, "token": token, "parent": os.Getpid()}
+	review, err := s.workerReview(op, payload, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	input := M{"config": payload, "backend": backend, "token": token, "parent": os.Getpid(), "review": review}
 	cmd.Stdin = strings.NewReader(encode(input))
 	pipe, e := cmd.StdoutPipe()
 	if e != nil {
@@ -128,6 +173,11 @@ func (s *Service) runRank(
 		return hostenv.SafeLine(line)
 	}
 	scanner := bufio.NewScanner(pipe)
+	training := op == "train" || op == "diffusion"
+	if training {
+		scanner.Split(splitTrainingLines)
+	}
+	var lastMeter time.Time
 	scanner.Buffer(make([]byte, 65536), 16<<20)
 	var result M
 	var last, problem string
@@ -135,8 +185,21 @@ func (s *Service) runRank(
 	for scanner.Scan() {
 		line := scanner.Text()
 		if !strings.HasPrefix(line, "BQ_EVENT ") {
+			if training && strings.Contains(line, "B/s") {
+				if meter := trainingMeter(line); meter != nil {
+					if consume != nil &&
+						(time.Since(lastMeter) >= 250*time.Millisecond || meter["bytes_done"] == meter["bytes_total"]) {
+						lastMeter = time.Now()
+						if consumeErr = consume(meter); consumeErr != nil {
+							break
+						}
+					}
+					continue
+				}
+			}
 			if strings.TrimSpace(line) != "" {
 				last = clean(line)
+				s.workerLog(op, rank.index, last)
 			}
 			continue
 		}
@@ -147,6 +210,7 @@ func (s *Service) runRank(
 		}
 		if msg := str(event, "message"); msg != "" {
 			event["message"] = clean(msg)
+			s.workerLog(op, rank.index, str(event, "message"))
 		}
 		switch event["event"] {
 		case "result":
@@ -196,7 +260,7 @@ func workerEnvironment(py, root, cache, endpoint string) []string {
 		"HF_HUB_DISABLE_TELEMETRY=1", "TOKENIZERS_PARALLELISM=false", "UNSLOTH_DISABLE_STATISTICS=1",
 		"PYTORCH_ENABLE_MPS_FALLBACK=1",
 	}
-	for _, key := range []string{"HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SystemRoot", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "CUDA_HOME", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "LD_LIBRARY_PATH", "HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE"} {
+	for _, key := range []string{"HOME", "USER", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SystemRoot", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "CUDA_HOME", "CUDA_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ZE_AFFINITY_MASK", "ONEAPI_DEVICE_SELECTOR", "SYCL_DEVICE_FILTER", "ONEAPI_ROOT", "ROCM_HOME", "HIP_PATH", "LD_LIBRARY_PATH", "HF_HUB_OFFLINE", "HF_DATASETS_OFFLINE"} {
 		if val, ok := os.LookupEnv(key); ok {
 			env = append(env, key+"="+val)
 		}
@@ -208,6 +272,16 @@ func workerEnvironment(py, root, cache, endpoint string) []string {
 // No arbitrary user-supplied environment variable is passed to the worker.
 func unslothEnvironment(m M) []string {
 	env := []string{"UNSLOTH_DEFAULT_PACKING=0"}
+	if l, e := parseLayout(str(m, "parallel_mode"), str(m, "parallel_spec"), num(m, "world_size")); e == nil &&
+		l.Spec != "" {
+		env = append(env, "UNSLOTH_PARALLEL="+l.Spec)
+		if l.Shard && m["fsdp2_row_sharded_embedding"] == true {
+			env = append(env, "UNSLOTH_FSDP2_ROW_SHARDED_EMBEDDING=1")
+		}
+		if l.Interleaved {
+			env = append(env, "UNSLOTH_PP_KEEP_REPLICA=0")
+		}
+	}
 	if str(m, "rl_method") == "grpo" {
 		switch cap := str(obj(m["grpo"]), "kl_cap"); cap {
 		case "clamp", "linear", "none":

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, defineAsyncComponent, nextTick, reactive, ref, shallowRef, watch } from 'vue'
 import {
   ArrowLeft,
@@ -31,9 +32,11 @@ import { fmt } from './metrics'
 import { fromRecord, getDetail } from './records'
 import { message, useTraining } from './session'
 import { validate } from './validation'
-import { trainingBackend } from './resources'
+import { trainingBackend, discreteDevice } from './resources'
 import DevicePanel from './DevicePanel.vue'
 import ModelStep from './ModelStep.vue'
+import SourceSummary from './SourceSummary.vue'
+import { user } from '../web'
 import './training.css'
 const DataStep = defineAsyncComponent(() => import('./DataStep.vue'))
 const TuneStep = defineAsyncComponent(() => import('./TuneStep.vue'))
@@ -43,6 +46,8 @@ const Presets = defineAsyncComponent(() => import('./Presets.vue'))
 const Monitor = defineAsyncComponent(() => import('./Monitor.vue'))
 
 const names = ['基础模型', '训练数据', '训练参数', '运行设置']
+import ComputePlan from './ComputePlan.vue'
+const releaseModels = ref<{ id: string; pid: number }[]>([])
 const s = reactive(useTraining())
 const form = ref(newForm())
 const p = computed(() => form.value.p)
@@ -54,31 +59,64 @@ const host = ref<HTMLElement>()
 const step = ref(0)
 const presets = ref(false)
 const attempted = ref(false)
+const uploading = ref(false)
 const generation = ref(0)
 const restoring = ref(false)
+let revision = 0
+watch([form, releaseModels], () => revision++, { deep: true, flush: 'sync' })
 const backend = computed(() => trainingBackend(form.value, s.device))
-const issues = computed(() => validate(form.value, backend.value, s.capability, s.features))
+const issues = computed(() =>
+  validate(form.value, backend.value, s.capability, s.features, info.value, !!user.value && !user.value.owner)
+)
 const modelName = computed(() => (media.value ? m.value.base_model : p.value.model_name))
 const selectedData = computed(() => dataName(form.value))
+const sampleRows = ref<number>()
+watch(
+  () => [
+    form.value,
+    form.value.source,
+    p.value.hf_dataset,
+    p.value.dataset_local_path,
+    p.value.subset,
+    p.value.train_split,
+    p.value.dataset_streaming,
+    p.value.local_datasets.join('\0'),
+  ],
+  () => {
+    sampleRows.value = undefined
+  },
+  { flush: 'sync' }
+)
 const batch = computed(() =>
   media.value
-    ? m.value.train_batch_size * m.value.gradient_accumulation_steps
+    ? m.value.train_batch_size * m.value.gradient_accumulation_steps * m.value.num_gpus
     : p.value.batch_size * p.value.gradient_accumulation_steps
 )
-const worldSize = computed(() =>
-  !media.value &&
-  ['text', 'vision'].includes(form.value.mode) &&
-  !isRL(form.value.objective) &&
-  p.value.parallel_mode === 'ddp'
-    ? backend.value === 'cuda'
-      ? p.value.gpu_ids.length || s.capability?.gpus.length || 1
-      : p.value.cpu_processes
-    : 1
-)
+const worldSize = computed(() => {
+  if (media.value || !['text', 'vision'].includes(form.value.mode) || isRL(form.value.objective)) return 1
+  const pms = p.value
+  const workers = discreteDevice(backend.value)
+    ? pms.gpu_ids.length || s.capability?.gpus.length || 1
+    : pms.cpu_processes
+  if (['ddp', 'fsdp2', 'ep'].includes(pms.parallel_mode)) return workers
+  if (pms.parallel_mode !== 'custom') return 1
+  const modelRanks = pms.parallel_spec.split(/[,;]/).reduce((n, s) => {
+    const [key, value] = s.split('=')
+    return ['tp', 'cp', 'pp'].includes(
+      key
+        .trim()
+        .toLowerCase()
+        .replace(/_size$/, '')
+    )
+      ? n * (Number(value) || 1)
+      : n
+  }, 1)
+  return Math.max(1, Math.floor(workers / modelRanks))
+})
 const length = computed(() =>
   form.value.bySteps
-    ? fmt(media.value ? m.value.train_steps : p.value.max_steps) + ' 步'
-    : fmt(media.value ? m.value.num_epochs : p.value.num_epochs) + ' 轮'
+    ? fmt(media.value ? m.value.train_steps : p.value.max_steps) + translateUI(' 步')
+    : fmt(media.value ? m.value.num_epochs : p.value.num_epochs) + translateUI(' 轮')
 )
 const restricted = computed(() => s.health?.chat_only && !s.health.hardware_detecting && !s.health.cpu_training)
 const currentIssues = computed(() => issues.value.filter((i) => i.step === step.value))
@@ -119,6 +157,10 @@ function scroll() {
   void nextTick(() => host.value?.closest('.pane')?.scrollTo({ top: 0, behavior: 'instant' }))
 }
 function move(n: number) {
+  if (uploading.value && n !== step.value) {
+    notify('请先完成或取消数据文件上传。', 'info')
+    return
+  }
   step.value = n
   scroll()
 }
@@ -150,6 +192,10 @@ function next() {
   move(step.value + 1)
 }
 async function submit() {
+  if (uploading.value) {
+    notify('请先完成或取消数据文件上传。', 'info')
+    return
+  }
   attempted.value = true
   if (issues.value.length) {
     move(issues.value[0].step)
@@ -158,7 +204,8 @@ async function submit() {
   }
   if (s.pending || s.active || restricted.value || !statusReady.value) return
   try {
-    await s.start(form.value)
+    const snapshot = revision
+    await s.start(form.value, releaseModels.value, () => snapshot === revision)
     if (s.showing || s.error) scroll()
   } catch (e) {
     alertError(e)
@@ -221,9 +268,11 @@ watch(
     } else if (params.run) {
       restoring.value = true
       const host = engine.value?.base
+      const snapshot = revision
       try {
         const detail = await getDetail(params.run, params.mode === 'diffusion')
         if (route.key !== key || engine.value?.base !== host) return
+        if (snapshot !== revision) throw new Error('训练草稿已变更，已保留你的最新编辑。请重新选择历史记录。')
         const resume = params.restore === 'resume'
         replace(fromRecord(detail, resume))
         if (media.value && !m.value.output_dir) m.value.output_dir = 'lora-' + id().slice(-8)
@@ -291,7 +340,11 @@ watch(
       <Presets v-if="presets" :form="form" @apply="replace" @close="presets = false" />
       <div v-if="restricted" class="ft-warn banner">
         <strong>当前服务没有可用的训练环境</strong>
-        <p>{{ s.health?.chat_only_hint || s.health?.chat_only_detail || s.health?.chat_only_reason }}</p>
+        <p>
+          {{
+            translateUI(s.health?.chat_only_hint || s.health?.chat_only_detail || s.health?.chat_only_reason || '')
+          }}
+        </p>
         <button class="ft-link" @click="navigate('runtime')">查看运行环境</button>
         <button class="ft-link" @click="s.detect(true)">重新检测</button>
       </div>
@@ -315,7 +368,7 @@ watch(
                 <Check v-if="step > index && !issues.some((i) => i.step === index)" :size="13" />
                 <template v-else>{{ index + 1 }}</template>
               </span>
-              {{ label }}
+              {{ translateUI(label) }}
             </button>
           </nav>
           <div v-if="attempted && currentIssues.length" class="ft-warn">
@@ -330,6 +383,7 @@ watch(
               <button class="ft-link" @click="loadMedia">重试</button>
             </div>
             <MediaStep
+              :gpu-count="s.capability?.gpus.length"
               :key="generation"
               :form="form"
               :step="step"
@@ -344,10 +398,23 @@ watch(
                 v-if="step === 0"
                 :form="form"
                 :host="s.device"
+                :cards="s.capability?.gpus"
                 :device="form.mode === 'decision' ? s.device : backend"
               />
-              <DataStep v-else-if="step === 1" :form="form" />
-              <TuneStep v-else-if="step === 2" :form="form" :device="backend" />
+              <DataStep
+                v-else-if="step === 1"
+                :form="form"
+                @rows="sampleRows = $event"
+                @uploading="uploading = $event"
+              />
+              <TuneStep
+                v-else-if="step === 2"
+                :form="form"
+                :device="backend"
+                :rows="sampleRows"
+                :parallel="worldSize"
+                @inspect="move(1)"
+              />
               <RuntimeStep
                 v-else
                 :form="form"
@@ -363,11 +430,16 @@ watch(
               上一步
             </button>
             <span v-else />
-            <button v-if="step < 3" class="secondary" @click="next">
+            <button v-if="step < 3" class="secondary" :disabled="uploading" @click="next">
               下一步
               <ChevronRight :size="15" />
             </button>
-            <button v-else class="primary" :disabled="!statusReady || restricted || s.active" @click="submit">
+            <button
+              v-else
+              class="primary"
+              :disabled="uploading || !statusReady || restricted || s.active"
+              @click="submit"
+            >
               <Play :size="15" />
               {{ form.resume ? '恢复训练' : '开始训练' }}
             </button>
@@ -384,7 +456,7 @@ watch(
             </div>
             <dl class="ft-values">
               <dt>类型</dt>
-              <dd>{{ modes[form.mode] }}</dd>
+              <dd>{{ translateUI(modes[form.mode]) }}</dd>
               <dt>模型</dt>
               <dd :class="{ 'ft-neutral': !modelName }" :title="modelName">
                 {{ modelName ? shortName(modelName) : '待选择' }}
@@ -413,14 +485,15 @@ watch(
                 <dd>{{ fmt(p.max_seq_length) }}</dd>
               </template>
             </dl>
-            <button v-if="step < 3" class="primary ft-fill" @click="next">
-              {{ names[step + 1] }}
+            <SourceSummary v-if="!media" :form="form" :issues="issues.length" :backend="backend" />
+            <button v-if="step < 3" class="primary ft-fill" :disabled="uploading" @click="next">
+              {{ translateUI(names[step + 1]) }}
               <ArrowRight :size="15" />
             </button>
             <button
               v-else
               class="primary ft-fill"
-              :disabled="!statusReady || restricted || s.active"
+              :disabled="uploading || !statusReady || restricted || s.active"
               @click="submit"
             >
               <Play :size="15" />
@@ -429,14 +502,15 @@ watch(
             <button
               v-if="step < 3"
               class="ft-link"
-              :disabled="!statusReady || restricted || s.active"
+              :disabled="uploading || !statusReady || restricted || s.active"
               @click="submit"
             >
               <Play :size="13" />
-              按当前配置{{ form.resume ? '恢复' : '启动' }}
+              {{ form.resume ? '按当前配置恢复' : '按当前配置启动' }}
             </button>
             <p v-if="s.health?.hardware_detecting" class="ft-note">正在检测可用训练环境…</p>
           </section>
+          <ComputePlan v-model="releaseModels" :model="modelName" />
           <DevicePanel
             :hardware="s.hardware"
             :device="s.device"

@@ -169,8 +169,8 @@ export function useRecipeJobs() {
     const token = generation
     recovering = true
     try {
-      const snap = await api<Config>(prefix + '/jobs/current')
-      if (token !== generation || disposed) return
+      const snap = await api<Config>(prefix + '/jobs/current' + (openId ? '' : '?optional=1'))
+      if (token !== generation || disposed || snap.status === 'idle') return
       const current = normalizeExecution(snap)
       const match = live.value?.jobId === current.jobId
       if (!match) attach(current)

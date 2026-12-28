@@ -13,30 +13,17 @@ type Embedding = {
   device: string
 }
 const endpoint = '/api/settings/embedding-model'
-const speechEndpoint = '/api/settings/stt-device'
-const speechDevice = ref('auto')
 const model = ref<Embedding>()
 const folder = ref('')
 let suggested = route.params.model
 const device = ref('cpu')
 const { loading, error, reload } = useLoad(async () => {
-  const [next, speech] = await Promise.all([api<Embedding>(endpoint), api<{ device: string }>(speechEndpoint)])
-  model.value = next
-  speechDevice.value = speech.device
+  model.value = await api<Embedding>(endpoint)
   folder.value = suggested || model.value.path || ''
   suggested = ''
   device.value = model.value.device
 })
 const { busy, perform } = useAction()
-function changeSpeechDevice(event: Event) {
-  const choice = (event.target as HTMLSelectElement).value
-  perform(async () => {
-    speechDevice.value = (await api<{ device: string }>(speechEndpoint, { device: choice }, 'PUT')).device
-    notify('新的设备偏好将在下次加载语音模型时生效')
-  }).finally(() => {
-    ;(event.target as HTMLSelectElement).value = speechDevice.value
-  })
-}
 async function browse() {
   const path = await pick('directory', '选择本地嵌入模型或适配器目录')
   if (path) folder.value = path
@@ -59,7 +46,7 @@ function apply(action: 'select' | 'reset' | 'unload') {
 </script>
 <template>
   <div class="stack">
-    <SettingsHead title="嵌入与语音" :loading="loading" :errors="error ? { 本机: error } : {}" @refresh="reload" />
+    <SettingsHead title="嵌入模型" :loading="loading" :errors="error ? { 本机: error } : {}" @refresh="reload" />
     <section class="panel stack">
       <div class="between">
         <h2>知识库检索</h2>
@@ -106,23 +93,6 @@ function apply(action: 'select' | 'reset' | 'unload') {
         <button class="primary" :disabled="busy || !folder" @click="apply('select')">
           {{ busy ? '处理中…' : '验证并加载' }}
         </button>
-      </div>
-    </section>
-    <section class="panel stack">
-      <h2>语音与转写</h2>
-      <label>
-        本机 Whisper 默认设备
-        <select :value="speechDevice" :disabled="busy || loading" @change="changeSpeechDevice">
-          <option value="auto">自动选择</option>
-          <option value="cpu">仅使用 CPU</option>
-        </select>
-      </label>
-      <p class="hint">
-        下次加载 whisper.cpp 模型时生效。可以在语音工作区为单个模型另选设备。此设置不影响在线转写服务。
-      </p>
-      <div class="row">
-        <button class="secondary" @click="navigate('media', { type: 'audio' })">语音工作区</button>
-        <button class="secondary" @click="navigate('settings', { tab: 'providers' })">模型提供商</button>
       </div>
     </section>
   </div>

@@ -50,7 +50,8 @@ func TestRuntimeSelection(t *testing.T) {
 	if err := os.WriteFile(active, []byte("training-abc\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if Interpreter(root, Config{}) != external || InstalledPython(root) != private || Interpreter(root, Config{Python: private}) != private {
+	if Interpreter(root, Config{}) != external || InstalledPython(root) != private ||
+		Interpreter(root, Config{Python: private}) != private {
 		t.Fatal("interpreter priority mismatch")
 	}
 	if err := os.WriteFile(active, []byte("training-abc/../training-abc"), 0600); err != nil {
@@ -58,5 +59,44 @@ func TestRuntimeSelection(t *testing.T) {
 	}
 	if InstalledPython(root) != "" {
 		t.Fatal("accepted malformed active marker")
+	}
+}
+
+func TestDedicatedWorkspacePath(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	old := filepath.Join(home, ".unsloth", "studio")
+	if e := os.MkdirAll(old, 0700); e != nil {
+		t.Fatal(e)
+	}
+	for _, p := range []string{"relative", home, filepath.Dir(home), old, filepath.Join(old, "nested", "new"), filepath.Join(home, "new\ninvalid")} {
+		t.Setenv("BQTRAIN_HOME", p)
+		if dir, err := Root(); err == nil {
+			t.Errorf("accepted %q as %q", p, dir)
+		}
+	}
+	valid := filepath.Join(home, "training", "new")
+	t.Setenv("BQTRAIN_HOME", valid)
+	if dir, err := Root(); err != nil || dir != valid {
+		t.Fatal(dir, err)
+	}
+	if _, err := os.Stat(valid); !os.IsNotExist(err) {
+		t.Fatal("path validation created a directory")
+	}
+	alias := filepath.Join(home, "alias")
+	if err := os.Symlink(old, alias); err != nil {
+		t.Skip("cannot create test symlinks")
+	}
+	t.Setenv("BQTRAIN_HOME", filepath.Join(alias, "future", "workspace"))
+	if _, err := Root(); err == nil {
+		t.Fatal("followed a parent symlink into a different app")
+	}
+	t.Setenv("BQTRAIN_HOME", "")
+	if err := os.Symlink(old, filepath.Join(home, ".bqtrain")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Root(); err == nil {
+		t.Fatal("default workspace must not point to another app")
 	}
 }

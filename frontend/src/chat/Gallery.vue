@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { openPicture } from './pictures'
+import { label as translateUI } from '../words'
 import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import {
   Archive,
@@ -19,14 +21,14 @@ import {
   Trash2,
   Upload,
 } from 'lucide-vue-next'
-import { alertError, api, blobURL, confirmAction, copy, download, nativeOwner, notify } from '../api'
+import { route, alertError, api, blobURL, confirmAction, copy, download, nativeOwner, notify } from '../api'
 import type { Project } from './protocol'
 import { assetPath, extension, galleryPath, mediaPath, mediumLabel, type Medium, type MediaRecord } from './media'
 import Dialog from './Dialog.vue'
 import ClipTools from './ClipTools.vue'
 
 const props = defineProps<{ kind: Medium; revision: number; active?: boolean }>()
-const emit = defineEmits<{ reuse: [record: MediaRecord]; use: [record: MediaRecord] }>()
+const emit = defineEmits<{ removed: [ids: string[]]; reuse: [record: MediaRecord]; use: [record: MediaRecord] }>()
 const items = ref<MediaRecord[]>([])
 const archived = ref(false)
 const focus = ref<MediaRecord>()
@@ -39,7 +41,7 @@ const adding = ref(false)
 const error = ref('')
 const limit = 24
 const root = computed(() => mediaPath(props.kind) + '/gallery')
-const label = computed(() => mediumLabel[props.kind])
+const label = computed(() => translateUI(mediumLabel[props.kind]))
 const icon = computed(() => (props.kind === 'image' ? FileImage : props.kind === 'audio' ? Music2 : FileVideo))
 const selected = computed(() => items.value.findIndex((r) => r.id === focus.value?.id))
 const imported = ref<HTMLInputElement>()
@@ -101,6 +103,17 @@ watch(
 )
 watch([page, archived, () => props.kind], refresh)
 watch(
+  () => route.key,
+  () => {
+    if (route.page === 'media' && route.params.type === props.kind && route.params.archived === '1') {
+      page.value = 0
+      archived.value = true
+      focus.value = undefined
+    }
+  },
+  { immediate: true }
+)
+watch(
   () => props.active,
   (a) => {
     if (a) void refresh()
@@ -132,6 +145,34 @@ async function patch(record: MediaRecord, flags: Partial<MediaRecord>) {
     alertError(e)
   }
 }
+const groupURL = (id: string) => mediaPath('audio') + '/gallery/group/' + encodeURIComponent(id)
+async function removeGroup(id: string) {
+  try {
+    const path = groupURL(id)
+    const group = await api<{ clips: MediaRecord[] }>(path)
+    const archived = group.clips.filter((c) => c.archived).length
+    if (
+      !(await confirmAction(
+        '此操作会删除整组 ' +
+          group.clips.length +
+          ' 条音轨及资源库记录' +
+          (archived ? '，含 ' + archived + ' 条已归档音轨' : '') +
+          '。来源录音和项目中的副本会保留。',
+        '删除整组音轨？'
+      ))
+    )
+      return
+    await api(path + '?confirmed=true&count=' + group.clips.length, undefined, 'DELETE')
+    emit(
+      'removed',
+      group.clips.map((c) => c.id)
+    )
+    focus.value = undefined
+    await refresh()
+  } catch (e) {
+    alertError(e)
+  }
+}
 async function remove(record: MediaRecord) {
   if (
     !(await confirmAction(
@@ -144,6 +185,7 @@ async function remove(record: MediaRecord) {
     return
   try {
     await api(galleryPath(props.kind, record.id), undefined, 'DELETE')
+    emit('removed', [record.id])
     focus.value = undefined
     await refresh()
   } catch (e) {
@@ -184,7 +226,7 @@ function use(record: MediaRecord, reuse = false) {
 <template>
   <section class="gallery">
     <div class="between head">
-      <h3>{{ nativeOwner() ? label + '记录' : '生成记录' }}</h3>
+      <h3>{{ nativeOwner() ? translateUI(mediumLabel[props.kind] + '记录') : '生成记录' }}</h3>
       <div class="row">
         <button
           :class="{ enabled: !archived }"
@@ -216,7 +258,11 @@ function use(record: MediaRecord, reuse = false) {
             :accept="kind === 'image' ? 'image/png,image/jpeg,image/gif,image/webp' : kind + '/*'"
             @change="importFile"
           />
-          <button :disabled="importing" @click="imported?.click()" :title="'导入本机' + label">
+          <button
+            :disabled="importing"
+            @click="imported?.click()"
+            :title="translateUI('导入本机' + mediumLabel[props.kind])"
+          >
             <Upload :size="13" />
             {{ importing ? '导入中' : '导入' }}
           </button>
@@ -229,7 +275,15 @@ function use(record: MediaRecord, reuse = false) {
     <p v-if="error" class="danger">{{ error }}</p>
     <div v-else-if="!items.length" class="empty">
       <component :is="icon" :size="26" />
-      <p>{{ loading ? '正在读取' : archived ? '没有已归档的' + label : '生成的' + label + '会保存在这里' }}</p>
+      <p>
+        {{
+          loading
+            ? '正在读取'
+            : archived
+              ? '没有已归档的' + label
+              : translateUI('生成的' + mediumLabel[props.kind] + '会保存在这里')
+        }}
+      </p>
     </div>
     <div v-else class="collection" :class="{ audio: kind === 'audio' }">
       <article v-for="r in items" :key="r.id" :title="r.prompt">
@@ -238,7 +292,9 @@ function use(record: MediaRecord, reuse = false) {
           <video v-else preload="metadata" :src="blobURL(file(r.id))" playsinline muted />
         </button>
         <div class="info">
-          <button class="truncate" @click="choose(r)">{{ r.prompt || r.workflow || r.model }}</button>
+          <button class="truncate" @click="choose(r)">
+            {{ r.role && r.role !== 'output' ? r.role + ' · ' : '' }}{{ r.prompt || r.workflow || r.model }}
+          </button>
           <button
             class="icon"
             :title="r.pinned ? '取消置顶' : '置顶'"
@@ -264,7 +320,20 @@ function use(record: MediaRecord, reuse = false) {
     </div>
     <Dialog v-if="focus" :title="label + '详情'" :width="720" @close="focus = undefined">
       <div class="stack">
-        <img v-if="kind === 'image'" class="preview" :src="blobURL(file(focus.id))" :alt="focus.prompt" />
+        <img
+          v-if="kind === 'image'"
+          class="preview"
+          :src="blobURL(file(focus.id))"
+          :alt="focus.prompt"
+          :data-name="focus.id + extension.image"
+          :data-path="file(focus.id)"
+          data-picture
+          tabindex="0"
+          role="button"
+          @click="openPicture($event)"
+          @keydown.enter="openPicture($event)"
+          @keydown.space="openPicture($event)"
+        />
         <video v-else-if="kind === 'video'" class="preview" controls :src="blobURL(file(focus.id))" playsinline />
         <audio v-else controls :src="blobURL(file(focus.id))" />
         <div class="row">
@@ -280,6 +349,25 @@ function use(record: MediaRecord, reuse = false) {
         <div class="row" v-if="focus.prompt">
           <p class="prompt">{{ focus.prompt }}</p>
           <button class="icon" title="复制提示词" @click="copy(focus.prompt)"><Copy :size="14" /></button>
+        </div>
+        <div class="row actions" v-if="kind === 'audio'">
+          <button
+            v-if="focus.source"
+            @click="download(galleryPath('audio', focus.id) + '/source/file', 'source.wav').catch(alertError)"
+          >
+            保存来源录音
+          </button>
+          <template v-if="focus.group_id && (focus.group_count || 0) > 1">
+            <span>{{ focus.group_index }} / {{ focus.group_count }} · {{ focus.role }}</span>
+            <button
+              @click="
+                download(groupURL(focus.group_id) + '/file', 'tracks-' + focus.group_id + '.zip').catch(alertError)
+              "
+            >
+              下载整组 ZIP
+            </button>
+            <button class="danger" @click="removeGroup(focus.group_id)">删除整组</button>
+          </template>
         </div>
         <ClipTools v-if="kind === 'video'" :key="focus.id" :item="focus" @close="focus = undefined" />
         <div v-if="adding" class="row">

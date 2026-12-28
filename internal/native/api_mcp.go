@@ -8,17 +8,18 @@ import (
 	"maps"
 	"net/http"
 	"strings"
+
+	"bqtrain/internal/hostenv"
 )
 
-// The public MCP adapter is deliberately limited to the inference permission
-// already granted to the bearer. It never dispatches to the desktop router.
+// The MCP catalog is filtered by both host publication and the bearer scope.
 type inferenceTool struct {
 	name, description, endpoint string
 	properties                  M
 	required                    []string
 }
 
-var inferenceTools = []inferenceTool{
+var inferenceTools = append([]inferenceTool{
 	{"list_models", "List the local models authorized for this client.", "/v1/models", M{}, []string{}},
 	{"generate_text", "Send a text prompt to one of the loaded chat models.", "/v1/chat/completions", M{
 		"model":      M{"type": "string", "minLength": 1},
@@ -29,7 +30,7 @@ var inferenceTools = []inferenceTool{
 		"model": M{"type": "string", "minLength": 1},
 		"input": M{"type": "string", "minLength": 1, "maxLength": 32768},
 	}, []string{"model", "input"}},
-}
+}, operationTools()...)
 
 func (s *Service) mcpAccess(r *http.Request, m M) (M, error) {
 	s.mu.Lock()
@@ -68,7 +69,15 @@ func (s *Service) mcpAccess(r *http.Request, m M) (M, error) {
 	}
 	tools := []M{}
 	for _, tool := range inferenceTools {
-		tools = append(tools, M{"name": tool.name, "enabled": s.publishedTools[tool.name]})
+		tools = append(
+			tools,
+			M{
+				"name":        tool.name,
+				"enabled":     s.publishedTools[tool.name],
+				"description": tool.description,
+				"full":        !inferenceOnly(tool.name),
+			},
+		)
 	}
 	return M{"enabled": s.publishedTools != nil, "url": url, "tools": tools}, nil
 }
@@ -129,14 +138,14 @@ func (s *Service) serveMCP(w http.ResponseWriter, r *http.Request, grant apiGran
 			result["result"] = M{
 				"protocolVersion": mcpVersion,
 				"capabilities":    M{"tools": M{}},
-				"serverInfo":      M{"name": "BQTrain", "version": "0.4.0"},
+				"serverInfo":      M{"name": "BQTrain", "version": hostenv.AppVersion},
 			}
 		case call.Method == "ping":
 			result["result"] = M{}
 		case call.Method == "tools/list":
 			tools := []M{}
 			for _, tool := range inferenceTools {
-				if enabled[tool.name] {
+				if enabled[tool.name] && (inferenceOnly(tool.name) || grant.full) {
 					schema := M{
 						"type":                 "object",
 						"properties":           tool.properties,
@@ -149,7 +158,7 @@ func (s *Service) serveMCP(w http.ResponseWriter, r *http.Request, grant apiGran
 			result["result"] = M{"tools": tools}
 		case call.Method == "tools/call":
 			name := str(call.Params, "name")
-			if !enabled[name] {
+			if !enabled[name] || !inferenceOnly(name) && !grant.full {
 				bad(-32602, "Unknown or disabled tool")
 				break
 			}
@@ -198,6 +207,17 @@ func (s *Service) callInferenceTool(r *http.Request, g apiGrant, name string, ar
 			return "Unsupported argument", true
 		}
 	}
+	for _, key := range tool.required {
+		if args[key] == nil {
+			return "Missing " + key, true
+		}
+	}
+	if tool.endpoint == "action" {
+		if !g.full {
+			return "Insufficient access", true
+		}
+		return s.controlTool(r, name, args)
+	}
 	req.URL.Path = tool.endpoint
 	payload := M{"model": str(args, "model")}
 	switch name {
@@ -218,6 +238,8 @@ func (s *Service) callInferenceTool(r *http.Request, g apiGrant, name string, ar
 		payload["max_tokens"], payload["messages"] = limit, []M{{"role": "user", "content": prompt}}
 	case "embed_text":
 		payload["input"] = str(args, "input")
+	case "system_one":
+		payload = args
 	}
 	req.Body = io.NopCloser(strings.NewReader(encode(payload)))
 	output := &capturedReply{header: http.Header{}}

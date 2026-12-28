@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -29,7 +30,9 @@ func readGGUFHeader(path string, check *splashGGUF) (M, error) {
 		Version         uint32
 		Tensors, Fields uint64
 	}
-	if read(&head) != nil || string(head.Magic[:]) != "GGUF" || head.Version < 2 || head.Version > 3 || head.Fields > 100000 || head.Tensors == 0 && (check == nil || check.count == 1 || check.part != 0) {
+	if read(&head) != nil || string(head.Magic[:]) != "GGUF" || head.Version < 2 || head.Version > 3 ||
+		head.Fields > 100000 ||
+		head.Tensors == 0 && (check == nil || check.count == 1 || check.part != 0) {
 		return nil, invalid
 	}
 	if check != nil && (head.Version != 3 || head.Tensors > 16384 || head.Fields > 16384) {
@@ -77,7 +80,8 @@ func readGGUFHeader(path string, check *splashGGUF) (M, error) {
 		if read(&kind) != nil || kind > 12 {
 			return nil, invalid
 		}
-		if check != nil && (key == "general.alignment" || key == "split.count" || key == "split.no" || key == "split.tensors.count") {
+		if check != nil &&
+			(key == "general.alignment" || key == "split.count" || key == "split.no" || key == "split.tensors.count") {
 			var v uint32
 			switch kind {
 			case 2:
@@ -98,7 +102,9 @@ func readGGUFHeader(path string, check *splashGGUF) (M, error) {
 		}
 		switch kind {
 		case 8:
-			keep := key == "tokenizer.chat_template" || key == "general.architecture" || key == "general.type" || check != nil && (key == "tokenizer.ggml.model" || key == "tokenizer.ggml.pre")
+			keep := key == "tokenizer.chat_template" || key == "general.architecture" || key == "general.type" ||
+				key == "adapter.type" ||
+				check != nil && (key == "tokenizer.ggml.model" || key == "tokenizer.ggml.pre")
 			v, e := text(keep)
 			if e != nil {
 				return nil, invalid
@@ -115,7 +121,8 @@ func readGGUFHeader(path string, check *splashGGUF) (M, error) {
 			if key == "tokenizer.ggml.tokens" && k == 8 {
 				info["splash_vocab"] = int(n)
 			}
-			if check != nil && (key == "tokenizer.ggml.token_type" && (k == 4 || k == 5) || key == "tokenizer.ggml.merges" && k == 8) {
+			if check != nil &&
+				(key == "tokenizer.ggml.token_type" && (k == 4 || k == 5) || key == "tokenizer.ggml.merges" && k == 8) {
 				info[key] = int(n)
 			}
 			if (k == 4 || k == 5) && n > 0 && n <= 256 && strings.Contains(key, ".attention.head_count") {
@@ -189,8 +196,12 @@ func estimate(v weight, meta, m M) M {
 		n = window(meta)
 	}
 	if v.format == "mlx" || v.format == "safetensors" {
-		m = M{}
+		if m["text_precision"] == "int4" && meta["quantized"] != true {
+			v.size = v.size/4 + v.size/16
+		}
+		m = M{"mlx_kv_quant": m["mlx_kv_quant"], "spec_draft_model": m["spec_draft_model"]}
 	}
+	var draftSize int64
 	if v.format == "gguf" {
 		var files []string
 		if m["disable_vision"] != true {
@@ -213,6 +224,9 @@ func estimate(v weight, meta, m M) M {
 		for _, path := range files {
 			if st, e := os.Stat(path); e == nil && st.Mode().IsRegular() {
 				v.size += st.Size()
+				if path == str(m, "spec_draft_model") {
+					draftSize = st.Size()
+				}
 			}
 		}
 	}
@@ -226,6 +240,10 @@ func estimate(v weight, meta, m M) M {
 		kvheads = heads
 	}
 	size := 2.0
+	if bits, err := strconv.ParseFloat(strings.TrimPrefix(str(m, "mlx_kv_quant"), "tq"), 64); err == nil && bits >= 2 &&
+		bits <= 8 {
+		size = float64(bits)/8 + 0.0625
+	}
 	switch str(m, "cache_type_kv") {
 	case "f32":
 		size = 4
@@ -236,10 +254,25 @@ func estimate(v weight, meta, m M) M {
 	case "q5_0", "q5_1":
 		size = 0.75
 	}
-	if num(meta, "attention.head_count") <= 0 || kvheads > 1<<20 || dim > 1<<20 || num(meta, "block_count") > 1<<16 || kvheads < 0 || dim < 0 || num(meta, "block_count") < 0 {
+	if num(meta, "attention.head_count") <= 0 || kvheads > 1<<20 || dim > 1<<20 || num(meta, "block_count") > 1<<16 ||
+		kvheads < 0 ||
+		dim < 0 ||
+		num(meta, "block_count") < 0 {
 		dim = 0
 	}
-	kv := int64(2 * float64(dim) * float64(kvheads) * float64(num(meta, "block_count")) * float64(n) * float64(max(1, num(m, "n_parallel"))) * size)
+	kv := int64(
+		2 * float64(
+			dim,
+		) * float64(
+			kvheads,
+		) * float64(
+			num(meta, "block_count"),
+		) * float64(
+			n,
+		) * float64(
+			max(1, num(m, "n_parallel")),
+		) * size,
+	)
 	compute := int64(4 * max(512, num(m, "n_ubatch")) * num(meta, "embedding_length") * 4)
 	total := v.size + kv + compute
 	gpu := total
@@ -256,6 +289,7 @@ func estimate(v weight, meta, m M) M {
 		"gpu_bytes":          gpu,
 		"n_ctx":              n,
 		"context_is_pinned":  fixed,
+		"draft_bytes":        draftSize,
 		"drafter_kv_unsized": str(m, "spec_draft_model") != "",
 		"adapters_unsized":   len(list(m["llama_extra_args"])) > 0,
 	}

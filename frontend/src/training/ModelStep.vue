@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, ref, watch } from 'vue'
 import {
   Box,
@@ -33,10 +34,36 @@ import { fmt, size } from './metrics'
 import { enc, message } from './session'
 import RemoteCode from './RemoteCode.vue'
 
-const props = defineProps<{ form: TrainForm; device: string; host: string }>()
+import TrainingHub from './TrainingHub.vue'
+import TrainingMemory from './TrainingMemory.vue'
+import { modelBudget, repositoryName, type CatalogRow, type Footprint } from './catalog'
+import type { Capability } from './config'
+const props = defineProps<{ form: TrainForm; device: string; host: string; cards?: Capability['gpus'] }>()
+const budget = computed(() => modelBudget(props.form, props.device, props.cards))
+const selectedEstimate = ref<Footprint>()
+const selectedName = ref('')
+const sources: Record<string, string> = {
+  bqtrain: '训练与导出',
+  models_dir: '模型文件夹',
+  hf_cache: 'Hub 缓存',
+  lmstudio: 'LM Studio',
+  ollama: 'Ollama',
+  omlx: 'oMLX',
+  hermes: 'Hermes',
+  custom: '自定义目录',
+}
+const locationFilter = ref('')
+function chooseOnline(row: CatalogRow) {
+  changeModel(row.id)
+  selectedName.value = row.id
+  selectedEstimate.value = row.memory
+  if (row.format === 'gguf') p.value.model_format = 'gguf'
+}
 const f = computed(() => props.form)
 const p = computed(() => f.value.p)
 type ModelInfo = {
+  repo_id?: string
+  memory?: Footprint
   is_vision?: boolean
   is_audio?: boolean
   is_embedding?: boolean
@@ -56,6 +83,10 @@ type ModelInfo = {
   training_gguf_file?: string
 }
 const info = ref<ModelInfo>()
+const replacements = ref<{ key: string; from: string; to: string }[]>([])
+function shown(value: unknown) {
+  return typeof value === 'string' ? value : (JSON.stringify(value) ?? '—')
+}
 const reading = ref(false)
 const failure = ref('')
 const locals = ref<LocalModel[]>([])
@@ -64,8 +95,10 @@ const search = ref('')
 const browsing = ref(false)
 const scanning = ref(false)
 const options = computed(() =>
-  locals.value.filter((m) =>
-    [m.display_name, m.path, m.model_id].join(' ').toLowerCase().includes(search.value.trim().toLowerCase())
+  locals.value.filter(
+    (m) =>
+      (!locationFilter.value || m.source === locationFilter.value) &&
+      [m.display_name, m.path, m.model_id].join(' ').toLowerCase().includes(search.value.trim().toLowerCase())
   )
 )
 const gguf = computed(() => ggufModel(f.value))
@@ -84,12 +117,17 @@ watch(
   () => [p.value.model_name, p.value.model_local_path, f.value.hfToken],
   () => {
     readSeq++
+    replacements.value = []
     failure.value = ''
     info.value = undefined
     reading.value = false
-  }
+  },
+  { flush: 'sync' }
 )
 function changeModel(name: string, item?: LocalModel) {
+  if (!item && name.startsWith('https://')) name = repositoryName(name, 'models') || name
+  selectedName.value = name
+  selectedEstimate.value = item?.memory
   Object.assign(p.value, {
     model_name: name,
     model_local_path: item?.source === 'hf_cache' ? item.path : '',
@@ -116,12 +154,9 @@ async function local() {
   scanning.value = true
   localError.value = ''
   try {
-    const [local, cache, gguf] = await Promise.all([
-      api<{ models: LocalModel[] }>('/api/hub/local'),
-      api<{ cached: LocalModel[] }>('/api/hub/cached-models'),
-      api<{ cached: LocalModel[] }>('/api/hub/cached-gguf'),
-    ])
-    locals.value = [...local.models, ...cache.cached, ...gguf.cached]
+    const result = await api<{ models: LocalModel[] }>('/api/train/local-models')
+    locals.value = result.models
+    if (!locals.value.some((m) => m.source === locationFilter.value)) locationFilter.value = ''
   } catch (e) {
     localError.value = message(e)
   } finally {
@@ -146,11 +181,20 @@ async function read() {
       'GET',
       headers(f.value.hfToken)
     )
-    if (s !== readSeq) return
+    if (s !== readSeq || current !== p.value) return
+    if (
+      !current.model_local_path &&
+      !current.model_name.includes('/') &&
+      response.repo_id &&
+      repositoryName(response.repo_id, 'models')
+    ) {
+      selectedName.value = current.model_name = response.repo_id
+    }
     info.value = response
     f.value.decisionLayout = response.decision_layout || ''
     if (f.value.mode === 'decision' && response.decision_layout === 'clef')
       current.decision_head = 'clef_checkpoint'
+    if (f.value.mode === 'decision' && response.decision_layout === 'laya') current.decision_head = 'laya'
     if (response.training_gguf_quant && !current.gguf_variant) current.gguf_variant = response.training_gguf_quant
   } catch (e) {
     if (s === readSeq) failure.value = message(e)
@@ -164,8 +208,18 @@ function apply() {
   const training = cfg.config?.training || {}
   const adapter = cfg.config?.lora || {}
   const current = f.value
+  const snapshot = () =>
+    ({
+      ...current.p,
+      mode: current.mode,
+      variant: current.variant,
+      bySteps: current.bySteps,
+      warmupBySteps: current.warmupBySteps,
+    }) as Json
+  const before = snapshot()
   if (cfg.is_decision) {
     current.mode = 'decision'
+    if (cfg.decision_layout === 'laya') current.p.decision_head = 'laya'
     if (cfg.decision_layout === 'clef') current.p.decision_head = 'clef_checkpoint'
   } else if (cfg.is_embedding) current.mode = 'embedding'
   else if (cfg.is_vision) current.mode = 'vision'
@@ -214,6 +268,10 @@ function apply() {
   if (current.objective === 'full') current.p.learning_rate = current.mode === 'decision' ? '2.5e-5' : '2e-5'
   if (force16Bit(current)) current.p.load_in_4bit = false
   else if (cfg.bnb_4bit) current.p.load_in_4bit = true
+  const after = snapshot()
+  replacements.value = Object.entries(after)
+    .filter(([k, v]) => shown(before[k]) !== shown(v))
+    .map(([key, v]) => ({ key, from: shown(before[key]), to: shown(v) }))
   notify('已应用模型建议的参数')
 }
 function objective(obj: Objective) {
@@ -252,14 +310,21 @@ function objective(obj: Objective) {
       <label class="ft-label">
         任务类型
         <select v-model="f.mode">
-          <option v-for="(name, key) in modes" :key="key" :value="key">{{ name }}</option>
+          <option v-for="(name, key) in modes" :key="key" :value="key">{{ translateUI(name) }}</option>
         </select>
       </label>
-      <label v-if="host === 'mlx' && f.mode === 'text' && !isRL(f.objective)" class="ft-label ft-wide">
+      <label
+        v-if="['mlx', 'rocm', 'cuda', 'xpu'].includes(host) && f.mode === 'text' && !isRL(f.objective)"
+        class="ft-label ft-wide"
+      >
         文本训练后端
-        <select v-model="p.training_backend" :disabled="p.parallel_mode === 'ddp'">
-          <option value="auto">{{ p.parallel_mode === 'ddp' ? 'PyTorch · CPU 分布式' : '自动 · MLX' }}</option>
-          <option value="cpu">PyTorch · CPU（适用于 MLX 未适配的架构）</option>
+        <select v-model="p.training_backend" @change="p.gpu_ids = []">
+          <option value="auto">
+            {{
+              p.parallel_mode === 'ddp' && host === 'mlx' ? 'PyTorch · CPU 分布式' : '自动 · ' + host.toUpperCase()
+            }}
+          </option>
+          <option value="cpu">PyTorch · CPU</option>
         </select>
       </label>
       <div class="ft-label ft-wide">
@@ -289,7 +354,18 @@ function objective(obj: Objective) {
           </button>
         </div>
       </div>
+      <TrainingHub kind="models" :token="f.hfToken" :budget="budget" @choose="chooseOnline" />
+      <TrainingMemory
+        :budget="budget"
+        :estimate="info?.memory || (selectedName === p.model_name ? selectedEstimate : undefined)"
+      />
       <div v-if="browsing" class="ft-wide ft-box ft-column">
+        <select v-model="locationFilter" aria-label="筛选本机模型位置">
+          <option value="">所有本机位置</option>
+          <option v-for="source in new Set(locals.map((m) => m.source))" :key="source" :value="source">
+            {{ translateUI(sources[source] || source) }}
+          </option>
+        </select>
         <input v-model="search" type="search" placeholder="搜索本机模型名称或路径" aria-label="搜索本机模型" />
         <p v-if="localError" class="ft-error">{{ localError }}</p>
         <p v-else-if="scanning" class="ft-note">正在扫描模型…</p>
@@ -298,11 +374,18 @@ function objective(obj: Objective) {
           <button
             v-for="m in options"
             :key="m.path + m.id"
-            :title="m.capabilities?.train_block_reason || m.path"
+            :title="m.capabilities?.train_block_reason ? translateUI(m.capabilities.train_block_reason) : m.path"
             :disabled="m.capabilities?.can_train === false"
             @click="changeModel(m.load_id || m.id, m)"
           >
-            <span class="truncate">{{ m.display_name }}</span>
+            <div class="local-line">
+              <span class="truncate">{{ m.display_name }}</span>
+              <small>{{ translateUI(sources[m.source] || m.source) }}</small>
+              <small v-if="m.capabilities?.train_block_reason">
+                {{ translateUI(m.capabilities.train_block_reason) }}
+              </small>
+              <TrainingMemory v-else :budget="budget" :estimate="m.memory" />
+            </div>
             <span class="badge">{{ m.model_format }}</span>
             <small>{{ size(m.size_bytes) }}</small>
           </button>
@@ -330,6 +413,15 @@ function objective(obj: Objective) {
           应用推荐
         </button>
       </div>
+      <details class="ft-wide ft-detail" v-if="replacements.length">
+        <summary>应用推荐后已变更的参数 · {{ replacements.length }}</summary>
+        <dl class="ft-values">
+          <template v-for="field in replacements" :key="field.key">
+            <dt>{{ field.key }}</dt>
+            <dd>{{ field.from }} → {{ field.to }}</dd>
+          </template>
+        </dl>
+      </details>
       <p v-if="device === 'mlx' && f.mode === 'text' && f.objective === 'full'" class="ft-warn ft-wide">
         MLX 全量微调使用 FP32 保存训练参数和优化器状态。请使用未量化基座，并为梯度、优化器及激活值预留统一内存。
       </p>
@@ -382,6 +474,7 @@ function objective(obj: Objective) {
           决策任务
           <select v-model="p.decision_head">
             <option value="">标签分类 · Transformers</option>
+            <option value="laya" :disabled="device === 'cpu'">Laya · 结构化决策</option>
             <option value="clef" :disabled="device === 'cpu'">新增 Clef 决策头</option>
             <option value="clef_checkpoint" :disabled="device === 'cpu'">已有本机 Clef 检查点</option>
             <option value="d1" :disabled="device !== 'mlx'">d1 · MLX</option>
@@ -441,8 +534,8 @@ function objective(obj: Objective) {
         @click="objective(m.key)"
       >
         <component :is="m.icon" :size="17" />
-        <strong>{{ objectives[m.key] }}</strong>
-        <small>{{ m.note }}</small>
+        <strong>{{ translateUI(objectives[m.key]) }}</strong>
+        <small>{{ translateUI(m.note) }}</small>
       </button>
     </div>
     <template v-if="f.mode === 'text'">
@@ -472,7 +565,18 @@ function objective(obj: Objective) {
   grid-template-columns: minmax(0, 1fr) auto auto;
   text-align: left;
 }
+.local-line {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+.list button {
+  height: auto;
+  padding: 7px 9px;
+}
 .list small {
-  white-space: nowrap;
+  color: var(--muted);
+  font-size: 11px;
+  white-space: normal;
 }
 </style>

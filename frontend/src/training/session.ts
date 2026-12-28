@@ -1,8 +1,11 @@
+import { label, diagnostic } from '../words'
+import { clockOnly } from '../formatting.ts'
 import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, shallowRef, watch } from 'vue'
-import { alertError, api, confirmAction, engine, notify, route, stream } from '../api'
+import { alertError, api, ApiError, canManageHost, confirmAction, engine, notify, route, stream } from '../api'
 import { type Capability, type Hardware, type Health, type TrainForm, trainPayload } from './config'
 import { type Live, type MediaLive, type Progress, fmt } from './metrics'
 import { type DeviceFeatures, discreteDevice, trainingBackend, cpuOptimizer } from './resources'
+import type { Offload } from './offload'
 import { runSummary } from './validation'
 
 interface StartResult {
@@ -36,16 +39,17 @@ export function useTraining() {
   const llm = shallowRef<Live>()
   const media = shallowRef<MediaLive>()
   const progress = shallowRef<Progress>()
-  const offload = shallowRef<Record<string, unknown>>()
+  const offload = shallowRef<Offload>()
   const showing = ref<'language' | 'media' | ''>('')
   const pending = ref(false)
   const pendingID = ref('')
+  let cancelRequest = ''
   const stopping = ref('')
   const saving = ref(false)
   const error = ref('')
   const connection = ref('')
   const history = ref<string[]>([])
-  const mediaActive = computed(() => !!media.value?.active)
+  const mediaActive = computed(() => !!media.value?.active || media.value?.start_request_state === 'pending')
   const llmActive = computed(
     () => !!llm.value?.is_training_running || llm.value?.start_request_state === 'pending'
   )
@@ -78,7 +82,7 @@ export function useTraining() {
   function record(text: string) {
     if (!text || text === lastMessage) return
     lastMessage = text
-    history.value = [...history.value.slice(-149), new Date().toLocaleTimeString('zh-CN') + '   ' + text]
+    history.value = [...history.value.slice(-149), clockOnly(new Date(), true) + '   ' + text]
   }
   function syncStream(jobId: string) {
     if (sseJob === jobId) return
@@ -117,6 +121,17 @@ export function useTraining() {
     if (!current(g) || t !== statusTicket) return
     if (a.status === 'fulfilled') llm.value = a.value
     if (b.status === 'fulfilled') media.value = b.value
+    if (a.status === 'fulfilled' && llmActive.value && llm.value?.job_id && !mediaActive.value) {
+      const id = llm.value.job_id
+      void api<Offload>('/api/train/offload')
+        .then((report) => {
+          if (current(g) && statusTicket === t && id === llm.value?.job_id)
+            offload.value = report.job_id === id && report.active ? report : undefined
+        })
+        .catch(() => {
+          if (current(g) && statusTicket === t) offload.value = undefined
+        })
+    } else offload.value = undefined
     connection.value =
       a.status === 'rejected' ? message(a.reason) : b.status === 'rejected' ? message(b.reason) : ''
     if (llmActive.value || mediaActive.value) {
@@ -149,7 +164,7 @@ export function useTraining() {
     if (showing.value) {
       if (snapshot.value?.message && snapshot.value.message !== lastPhaseMessage) {
         lastPhaseMessage = snapshot.value.message
-        record(lastPhaseMessage)
+        record(diagnostic(lastPhaseMessage))
       }
       const step = point.value?.step
       if (step && lastStep !== step) {
@@ -192,11 +207,6 @@ export function useTraining() {
       !capability.value || force || health.value?.hardware_detecting
         ? api<Capability>('/api/train/parallel/capabilities').then((v) => {
             if (valid()) capability.value = v
-          })
-        : null,
-      llmActive.value
-        ? api<Record<string, unknown>>('/api/train/offload').then((v) => {
-            if (valid()) offload.value = v
           })
         : null,
     ])
@@ -269,12 +279,13 @@ export function useTraining() {
   async function acknowledge(id: string) {
     if (id) await api('/api/train/start-requests/' + enc(id) + '/acknowledge', {}).catch(() => {})
   }
-  async function start(form: TrainForm) {
+  async function start(form: TrainForm, release: { id: string; pid: number }[] = [], isCurrent = () => true) {
     if (active.value) return
     const isMedia = form.mode === 'diffusion'
     const payload = trainPayload(form, true)
     // Detach reactive arrays before the confirmation dialog opens.
     const body = JSON.parse(JSON.stringify(payload))
+    if (release.length) body.release_models = release.map(({ id, pid }) => ({ id, pid }))
     const backend = trainingBackend(form, device.value)
     const torchCPU = !isMedia && backend === 'cpu'
     if (torchCPU) {
@@ -282,20 +293,59 @@ export function useTraining() {
       body.optim = cpuOptimizer(body.optim)
     }
     const base = engine.value?.base
+    function ensureCurrent() {
+      if (!isCurrent()) throw new Error(label('训练配置已修改，请确认最新参数后再启动。'))
+    }
+    if (!isMedia && canManageHost() && (body.dataset_local_path || body.model_local_path)) {
+      const { model_name, model_local_path, hf_dataset, dataset_local_path } = body
+      const state = await api<Record<string, boolean>>('/api/train/cache-status', {
+        model_name,
+        model_local_path,
+        hf_dataset,
+        dataset_local_path,
+      })
+      if (!live || base !== engine.value?.base || active.value) return
+      ensureCurrent()
+      const missing = ['model', 'dataset'].filter((group) => state[group + '_missing'])
+      if (missing.length) {
+        if (form.resume || form.trustFingerprint || missing.some((group) => !state[group + '_can_download']))
+          throw new Error(label('原始缓存已不可用，请恢复缓存或重新选择训练来源。'))
+        const detail = missing.map((group) =>
+          group === 'model'
+            ? label('模型缓存已移除') + ' · ' + model_name
+            : label('数据集缓存已移除') + ' · ' + hf_dataset
+        )
+        if (
+          !(await confirmAction(
+            [...detail, label('仅本次切换到对应的 Hub 仓库并按需下载？当前版本可能与原缓存不同。')].join('\n'),
+            '原始缓存不可用'
+          ))
+        )
+          return
+        if (!live || base !== engine.value?.base || active.value) return
+        ensureCurrent()
+        for (const group of missing) {
+          delete body[group + '_local_path']
+          body[group + '_known_cached'] = false
+        }
+      }
+    }
     const warning = [
       runSummary(form),
-      body.parallel_mode === 'ddp' ? 'DDP 将为每个进程加载完整基座，请检查可用内存。' : '',
-      'Go 将启动独立计算进程，并按需下载模型和数据集。已驻留的推理模型仍会占用内存。',
+      body.parallel_mode === 'ddp' ? label('DDP 将为每个进程加载完整基座，请检查可用内存。') : '',
+      label('Go 将等待已提交的本机计算完成后启动训练，并按需下载模型和数据集。'),
+      release.length ? label('开始前卸载 ') + release.map((x) => x.id).join('、') : label('保留现有的推理模型。'),
       torchCPU
-        ? '此任务使用 CPU 和 ' + body.optim + ' 训练，模型将按非量化精度加载。'
-        : '计算后端 · ' + backend.toUpperCase(),
-      form.p.enable_wandb && !isMedia ? '已启用 W&B，训练信息将发送至外部服务。' : '',
-      form.source === 's3' && !isMedia ? '将使用已配置的 S3 访问权限读取数据。' : '',
+        ? label('此任务使用 CPU 和 ') + body.optim + label(' 训练，模型将按非量化精度加载。')
+        : label('计算后端 · ') + backend.toUpperCase(),
+      form.p.enable_wandb && !isMedia ? label('已启用 W&B，训练信息将发送至外部服务。') : '',
+      form.source === 's3' && !isMedia ? label('将使用已配置的 S3 访问权限读取数据。') : '',
     ]
       .filter(Boolean)
       .join('\n')
     if (!(await confirmAction(warning, form.resume ? '从检查点恢复训练？' : '开始训练？'))) return
     if (base !== engine.value?.base || active.value || !live) return
+    ensureCurrent()
     error.value = ''
     pending.value = true
     try {
@@ -305,41 +355,47 @@ export function useTraining() {
       if (exp.is_export_active || ['loading', 'exporting'].includes(exp.run?.phase || ''))
         throw new Error('正在导出模型。请等待导出完成，避免训练释放导出进程。')
       if (!live || base !== engine.value?.base) return
+      ensureCurrent()
+      cancelRequest = ''
+      if (!isMedia && canManageHost()) body.verify_hub_sources = true
       pendingID.value = body.start_request_id || ''
       let res: StartResult
       try {
         res = await api<StartResult>(isMedia ? '/api/train/diffusion/start' : '/api/train/start', body)
       } catch (e) {
-        if (!body.start_request_id || base !== engine.value?.base) throw e
+        if (cancelRequest === body.start_request_id) return
+        if (!body.start_request_id || base !== engine.value?.base || (e instanceof ApiError && e.status < 500))
+          throw e
         const state = await api<RequestState>('/api/train/start-requests/' + enc(body.start_request_id)).catch(
           () => null
         )
-        if (!state || state.state === 'rejected') throw e
+        if (!state) throw new Error(label('暂时无法确认训练是否已启动。请先查看训练记录再重试，避免重复提交。'))
+        if (state.state === 'rejected') throw e
         res = { job_id: state.job_id, status: state.state, message: state.message }
       }
       if (base !== engine.value?.base) return
       if (res.status === 'error') throw new Error(res.error || res.message || '启动训练失败。')
       showing.value = isMedia ? 'media' : 'language'
       lastKind.value = showing.value
-      if (!isMedia && res.status !== 'pending') void acknowledge(body.start_request_id)
+      if (res.status !== 'pending') void acknowledge(body.start_request_id)
       notify(res.status === 'pending' ? '已提交训练请求' : '训练任务已启动')
     } catch (e) {
       if (base !== engine.value?.base) return
       error.value = message(e)
-      if (pendingID.value) void acknowledge(pendingID.value)
       alertError(e)
     } finally {
       if (base === engine.value?.base) {
         await refresh()
         pendingID.value = ''
         pending.value = false
+        if (!active.value && !job.value) showing.value = ''
       }
     }
   }
   async function stop(save = true) {
     const jobId = job.value
     const requestID =
-      pendingID.value || (llm.value?.start_request_state === 'pending' ? llm.value.start_request_id : '')
+      pendingID.value || (snapshot.value?.start_request_state === 'pending' ? snapshot.value.start_request_id : '')
     const isMedia = monitorMedia.value
     const base = engine.value?.base
     if ((!jobId && !requestID) || (stopping.value && (save || !saving.value))) return
@@ -351,7 +407,7 @@ export function useTraining() {
           : save
             ? '将在下一个安全步骤停止，等待检查点写入完成。'
             : '尚未写入的训练进度将会丢失。',
-        title
+        label(title)
       ))
     )
       return
@@ -360,6 +416,7 @@ export function useTraining() {
     stopping.value = jobId || requestID || ''
     try {
       if (requestID) {
+        cancelRequest = requestID
         const res = await api<RequestState>('/api/train/start-requests/' + enc(requestID) + '/cancel', {})
         if (res.state === 'accepted') throw new Error('任务已开始，请在监控面板停止训练。')
       } else if (isMedia) {
@@ -370,6 +427,7 @@ export function useTraining() {
       } else await api('/api/train/stop', { save, expected_job_id: jobId })
       notify('已发送停止请求', 'info')
     } catch (e) {
+      if (requestID === cancelRequest) cancelRequest = ''
       stopping.value = ''
       alertError(e)
     } finally {

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import {
   computed,
   onActivated,
@@ -42,10 +43,13 @@ import {
   type Platform,
   type SourceKind,
 } from './exporting'
+import ComputePlan from './ComputePlan.vue'
+const releaseModels = ref<{ id: string; pid: number }[]>([])
 import { useExport } from './exportSession'
 import { fmt, pct, size } from './metrics'
 import { enc, message } from './session'
 import Formats from './Formats.vue'
+import { outputLabel } from './exporting'
 import RemoteCode from './RemoteCode.vue'
 import './training.css'
 
@@ -55,6 +59,7 @@ const sources = {
   q4nx: 'AMD Q4NX',
 }
 const phases = {
+  queued: '等待本机计算资源',
   loading: '加载检查点',
   exporting: '正在导出',
   success: '导出完成',
@@ -282,7 +287,7 @@ async function exportLogs() {
                 :aria-pressed="f.source === k"
                 @click="changeSource(k)"
               >
-                {{ label }}
+                {{ translateUI(label) }}
               </button>
             </div>
           </div>
@@ -543,6 +548,7 @@ async function exportLogs() {
         </section>
       </fieldset>
       <aside class="ft-rail">
+        <ComputePlan v-if="!s.busy" v-model="releaseModels" :model="source" />
         <section class="panel ft-column">
           <div class="ft-split">
             <h3>导出计划</h3>
@@ -555,15 +561,15 @@ async function exportLogs() {
             <dd>{{ items.length }} 组</dd>
           </dl>
           <div v-for="item in items" :key="item.key" class="item">
-            <strong>{{ item.label }}</strong>
+            <strong>{{ outputLabel(item.label) }}</strong>
             <small>{{ item.path || '等待选择来源' }}</small>
             <small v-if="item.repo" class="ft-ok">{{ item.repo }}</small>
           </div>
           <p v-if="s.unavailable || (s.failure && run?.error !== s.failure)" role="alert" class="ft-error">
             {{ s.unavailable || s.failure }}
           </p>
-          <p v-if="error && !s.busy" class="ft-note">{{ error }}</p>
-          <button class="primary ft-fill" :disabled="disabled" @click="s.start(f)">
+          <p v-if="error && !s.busy" class="ft-note">{{ translateUI(error) }}</p>
+          <button class="primary ft-fill" :disabled="disabled" @click="s.start(f, releaseModels)">
             <LoaderCircle v-if="s.busy || s.asking" :size="16" class="ft-spin" />
             <Download v-else :size="16" />
             {{ s.busy ? '导出中…' : s.asking ? '正在准备…' : text && f.push ? '导出并发布' : '开始导出' }}
@@ -586,7 +592,7 @@ async function exportLogs() {
             <LoaderCircle v-if="s.busy" :size="17" class="ft-spin" />
             <CheckCircle2 v-else-if="run?.phase === 'success'" :size="17" />
             <CircleAlert v-else :size="17" />
-            {{ run ? phases[run.phase] : '正在导出' }}
+            {{ translateUI(run ? phases[run.phase] : '正在导出') }}
           </h3>
           <template v-if="run">
             <div class="ft-split">
@@ -598,7 +604,7 @@ async function exportLogs() {
             <div class="ft-meter"><i :style="{ width: pct(run.steps_done, run.steps_total) + '%' }" /></div>
             <div v-for="(r, i) in results" :key="i" class="item">
               <div class="ft-row">
-                <strong class="ft-rest">{{ r.label }}</strong>
+                <strong class="ft-rest">{{ outputLabel(r.label) }}</strong>
                 <button v-if="r.file" class="icon" title="复制路径" @click="copy(r.file)">
                   <ClipboardCopy :size="14" />
                 </button>
@@ -606,7 +612,7 @@ async function exportLogs() {
               <small v-if="r.file">{{ r.file }}</small>
               <small v-if="r.extra">{{ r.extra }}</small>
             </div>
-            <p v-if="run.error" class="ft-error">{{ run.error }}</p>
+            <p v-if="run.error" class="ft-error">{{ translateUI(run.error) }}</p>
           </template>
           <details v-if="s.logs.length || s.logError" class="ft-detail">
             <summary>

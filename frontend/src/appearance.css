@@ -1,0 +1,187 @@
+:root[data-accent='berry'] {
+  --accent: #a32e70;
+  --accent-hover: #852459;
+  --tint: #fae4f0;
+}
+:root[data-accent='forest'] {
+  --accent: #4c681d;
+  --accent-hover: #364c12;
+  --tint: #e6f1d7;
+}
+:root[data-accent='winter'] {
+  --accent: #24627c;
+  --accent-hover: #1e455d;
+  --tint: #ddf0f6;
+  --nav: #eaf3f7;
+}
+:root[data-accent='gold'] {
+  --accent: #8f590e;
+  --accent-hover: #724409;
+  --tint: #faf0d9;
+}
+:root[data-accent='mono'] {
+  --accent: #38393c;
+  --accent-hover: #1d1e20;
+  --tint: #e8e8e8;
+}
+:root[data-theme='dark'][data-accent='berry'] {
+  --accent: #ff9ac7;
+  --accent-hover: #ffb6d5;
+  --tint: #48293b;
+}
+:root[data-theme='dark'][data-accent='forest'] {
+  --accent: #b8da89;
+  --accent-hover: #c8e6a3;
+  --tint: #303d26;
+}
+:root[data-theme='dark'][data-accent='winter'] {
+  --accent: #8bd1ef;
+  --accent-hover: #a9dff7;
+  --tint: #1b3847;
+  --nav: #18242c;
+}
+:root[data-theme='dark'][data-accent='gold'] {
+  --accent: #f4c469;
+  --accent-hover: #ffda97;
+  --tint: #3d3627;
+}
+:root[data-theme='dark'][data-accent='mono'] {
+  --accent: #fafafa;
+  --accent-hover: #d2d2d2;
+  --tint: #303332;
+}
+:root:not(.bq-smooth) {
+  -webkit-font-smoothing: auto;
+}
+:root:not(.bq-pointer) button:not(:disabled),
+:root:not(.bq-pointer) a {
+  cursor: default;
+}
+:root.bq-outline :is(button, input, select, textarea) {
+  outline: 1px solid color-mix(in srgb, var(--text) 18%, transparent);
+  outline-offset: -1px;
+}
+:root.bq-reduced_motion *,
+:root.bq-reduced_motion *::before,
+:root.bq-reduced_motion *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+#app :is(h1, h2, h3, h4) {
+  font-family: var(--heading-font, inherit);
+}
+#app .chat :is(.feed .bubble, .markdown, .composer textarea, .hero h1) {
+  font-family: var(--chat-font, inherit);
+}
+#app .chat .feed .answer .markdown,
+#app .chat .bubble,
+#app .chat .composer textarea {
+  font-size: var(--chat-size);
+}
+#app .chat .novel .feed .answer .markdown,
+#app .chat .novel .bubble {
+  font-size: calc(var(--chat-size) + 2px);
+}
+:root :is(.markdown pre code, code.mono, textarea.mono, pre.code) {
+  font-size: var(--code-size);
+  font-variant-ligatures: none;
+  direction: ltr;
+  text-align: left;
+}
+:root.bq-ligatures :is(.markdown pre code, code.mono, textarea.mono, pre.code) {
+  font-variant-ligatures: common-ligatures contextual;
+}
+:root.bq-wrap .markdown pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+:root.bq-line_numbers .markdown .snippet code {
+  counter-reset: code-row;
+  display: block;
+}
+:root.bq-line_numbers .markdown .code-line {
+  display: inline-block;
+  min-width: 100%;
+  vertical-align: top;
+  position: relative;
+  padding-inline-start: 4em;
+  counter-increment: code-row;
+}
+:root.bq-line_numbers .markdown .code-line::before {
+  content: counter(code-row);
+  position: absolute;
+  inset-inline-start: 0;
+  width: 3em;
+  text-align: right;
+  color: var(--muted);
+  opacity: 0.76;
+  user-select: none;
+}
+:root.bq-wrap.bq-line_numbers .markdown .code-line {
+  width: 100%;
+}
+:root[data-width='wide'] {
+  --chat-width: 1120px;
+}
+:root[data-width='full'] {
+  --chat-width: 100%;
+}
+:root[data-attachments='chips'] .assets .asset :is(video, img, audio),
+:root[data-attachments='auto'] .assets.many .asset :is(video, img, audio) {
+  display: none;
+}
+:root[data-attachments='chips'] .assets .asset,
+:root[data-attachments='auto'] .assets.many .asset {
+  border-radius: 18px;
+  max-width: 175px;
+}
+:root.bq-background #app .chat-stage .chat {
+  isolation: isolate;
+}
+:root.bq-background #app .chat-stage .chat::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  background: var(--chat-image) center / var(--image-size) var(--repeat);
+  filter: blur(var(--blur));
+  opacity: var(--opacity);
+}
+:root.bq-glass #app :is(.chat .composer, .topbar, .panel, .work-panel) {
+  background: color-mix(in srgb, var(--surface) var(--glass-opacity), transparent);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+:root.bq-frost #app .compose-box::before {
+  content: '';
+  position: absolute;
+  z-index: 1;
+  top: -4px;
+  height: 7px;
+  left: 15px;
+  right: 15px;
+  background: linear-gradient(90deg, #d2edff, #f1faff 26%, #eff8ff 63%, #c7ebff);
+  box-shadow: 0 1px 3px #689abd66;
+  border-radius: 80% 45% 60% 35%;
+  pointer-events: none;
+}
+:root.bq-frost #app .compose-box::after {
+  content: '❄';
+  color: #6397ba;
+  position: absolute;
+  right: 22px;
+  top: -12px;
+  font-size: 17px;
+  line-height: 1;
+  z-index: 2;
+  text-shadow: 0 1px 3px #fff;
+  pointer-events: none;
+}
+@supports (zoom: 1) {
+  body {
+    zoom: var(--bq-zoom, 1);
+  }
+}

@@ -1,5 +1,11 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { profile, profileName, refreshProfile, setProfile } from './profile'
+import ProfileImage from './workspace/ProfileImage.vue'
+import WorkspaceTour from './workspace/WorkspaceTour.vue'
+import { refreshVoice, clearVoice } from './chat/voiceOptions'
+import { pictureView } from './chat/pictures'
+import { resourceMenu, resourceScope, resetResourceMenu } from './chat/resourceMenu'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch, defineAsyncComponent } from 'vue'
 import {
   ArrowUpRight,
   Check,
@@ -11,6 +17,7 @@ import {
   Loader2,
   PanelLeft,
   Search,
+  Snowflake,
   X,
   MessageSquare,
   RotateCw,
@@ -32,8 +39,38 @@ import {
   toastHosts,
 } from './api'
 import { live, prefs, refreshLive } from './preferences'
-import { groups, pages, extra, targets, views } from './navigation'
+import { refreshAppearance, clearAppearance, appearance, season, quickStyle, watchSeason } from './appearance'
+import FloatingMonitor from './workspace/FloatingMonitor.vue'
+import PersonalMenu from './workspace/PersonalMenu.vue'
+import { visibleGroups, pages, overflowPages, targets, views } from './navigation'
 import ServicePrompt from './workspace/ServicePrompt.vue'
+import BrowserPanel from './chat/BrowserPanel.vue'
+import {
+  panel as browserPanel,
+  browserEnabled,
+  changeView,
+  tabCommand,
+  resetBrowserTabs,
+  openPanel,
+} from './chat/browser'
+import { label } from './language'
+import { toastCorner } from './display'
+import { useAppUpdates, availableVersion } from './workspace/appUpdates'
+import { useEngineReminders, availableUpdates } from './workspace/reminders'
+import {
+  shortcutKeys,
+  displayKey,
+  captureKeys,
+  dispatchCommand,
+  editable,
+  shortcutFor,
+  stroke,
+  refreshCommands,
+  clearCommands,
+} from './shortcuts'
+import PageFind from './workspace/PageFind.vue'
+import { browserMode, signOut, user, restricted, folderRequest } from './web'
+import ServerFolderDialog from './models/ServerFolderDialog.vue'
 import Activity from './workspace/Activity.vue'
 
 const error = ref('')
@@ -41,20 +78,44 @@ const loading = computed(() => !error.value && (!engine.value || engine.value.ph
 const current = computed(() => pages.find((p) => p.id === route.page) || pages[0])
 const currentParent = computed(() => pages.find((p) => p.children?.some((child) => child.id === route.page)))
 function activeNav(id: string) {
-  return id === route.page ||
+  return (
+    id === route.page ||
     (id === currentParent.value?.id && prefs.collapsedMenus[id]) ||
-    (id === 'more' && extra.some((page) => page.id === route.page))
+    (id === 'more' && overflowPages.value.some((page) => page.id === route.page))
+  )
 }
 const needsService = computed(() => current.value.id !== 'runtime' && (!connected() || engine.value?.ownerLocked))
-const sessionKey = computed(() => [engine.value?.base,engine.value?.ownerLocked].join(':'))
+const sessionKey = computed(() => [engine.value?.base, engine.value?.ownerLocked].join(':'))
 const trainingLabel = computed(() => {
   const job = live.training
   if (!prefs.requestStats || !job) return ''
   return (job.total_steps ?? 0) > 0
-    ? job.label + ' · ' + (job.step || 0) + ' / ' + job.total_steps
-    : job.label + '准备中'
+    ? label(job.label) + ' · ' + (job.step || 0) + ' / ' + job.total_steps
+    : label(job.label) + ' · ' + label('准备中')
 })
 const pane = ref<HTMLElement>()
+const finding = ref(false)
+const tour = ref(false)
+watch(resourceScope, () => resetResourceMenu(true), { flush: 'sync' })
+watch(
+  () => route.key,
+  () => {
+    resetResourceMenu()
+    finding.value = false
+    tour.value = route.params.tour === '1'
+  }
+)
+watch(
+  [() => (connected() && !engine.value?.ownerLocked ? engine.value?.base : ''), () => user.value?.id],
+  ([base]) => {
+    clearCommands()
+    resetBrowserTabs()
+    clearAppearance()
+    if (base) void refreshAppearance().catch(alertError)
+    if (base) void refreshCommands().catch(() => {})
+  },
+  { immediate: true }
+)
 const palette = ref(false),
   term = ref(''),
   search = ref<HTMLInputElement>(),
@@ -64,7 +125,7 @@ const history = ref<{ page: string; params: Record<string, string> }[]>([])
 const index = ref(-1)
 let travel = false
 const folded = computed(() => prefs.folded)
-const mac = computed(() => engine.value?.platform === 'darwin')
+const mac = computed(() => !browserMode && engine.value?.platform === 'darwin')
 const gpu = computed(() => live.system?.gpu?.devices?.[0])
 const phaseNames = {
   running: '已连接',
@@ -74,14 +135,16 @@ const phaseNames = {
   error: '启动失败',
   stopped: '未连接',
 }
-const status = computed(() => (engine.value ? phaseNames[engine.value.phase] : '准备中'))
-const systemName = computed(() => ('本机 Go 网关'))
+const status = computed(() => label(engine.value ? phaseNames[engine.value.phase] : '准备中'))
+const systemName = computed(() =>
+  browserMode ? user.value?.name + ' · ' + label('网页版') : label('本机 Go 网关')
+)
 const backend = computed(() => String(live.hw?.device_backend || live.system?.device_backend || '').toUpperCase())
 const links = computed(() => {
   const q = term.value.trim().toLowerCase()
   return [
     ...pages.map((p) => ({ ...p, act: () => navigate(p.id) })),
-    ...targets.map((p) => ({ ...p, act: () => navigate('settings', { tab: p.tab }) })),
+    ...targets.map((p) => ({ ...p, title: label(p.title), act: () => navigate('settings', { tab: p.tab }) })),
     {
       id: 'voice',
       icon: AudioLines,
@@ -110,7 +173,11 @@ const links = computed(() => {
       keywords: '历史对话',
       act: () => navigate('chat', { thread: t.id }),
     })),
-  ].filter((p) => (p.title + p.keywords + p.id).toLowerCase().includes(q))
+  ].filter(
+    (p) =>
+      (!restricted.value || !['voice', 'video', 'restyle'].includes(p.id)) &&
+      (p.title + p.keywords + p.id).toLowerCase().includes(q)
+  )
 })
 async function showPalette() {
   palette.value = true
@@ -144,8 +211,21 @@ function back(delta: number) {
   }
 }
 function shortcut(e: KeyboardEvent) {
-  if (e.isComposing || document.querySelector('dialog[open], [aria-modal="true"]')) return
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+  if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return
+  const capture = captureKeys.value
+  if (capture) {
+    if (e.key === 'Tab' && !e.altKey && !e.ctrlKey && !e.metaKey) {
+      capture('Escape', e)
+      return
+    }
+    e.preventDefault()
+    e.stopImmediatePropagation()
+    if (!e.repeat) capture(stroke(e, true), e)
+    return
+  }
+  const id = shortcutFor(e)
+  if (document.querySelector('dialog[open], [aria-modal="true"]')) return
+  if (id === 'openCommandPalette') {
     e.preventDefault()
     if (palette.value) closeMenu()
     else showPalette()
@@ -167,26 +247,141 @@ function shortcut(e: KeyboardEvent) {
     }
     return
   }
+  if (!id || e.repeat || id === 'sendMessage') return
   if (
-    (e.ctrlKey || e.metaKey) &&
-    e.key.toLowerCase() === 'b' &&
-    !(e.target as HTMLElement)?.closest('input,textarea,[contenteditable=true]')
-  ) {
+    editable(e) &&
+    [
+      'toggleSidebar',
+      'approveToolRequest',
+      'declineToolRequest',
+      'selectAllChats',
+      'deleteSelectedChats',
+    ].includes(id)
+  )
+    return
+  if (id === 'stopGeneration' && finding.value) {
+    finding.value = false
     e.preventDefault()
-    prefs.folded = !prefs.folded
+    return
+  }
+  if (dispatchCommand(id, e)) {
+    e.preventDefault()
+    e.stopPropagation()
+    return
+  }
+  const destinations: Record<string, string> = {
+    switchToChat: 'chat',
+    switchToProjects: 'projects',
+    switchToHub: 'models',
+    switchToTrain: 'train',
+    switchToRuns: 'runs',
+    switchToLibrary: 'library',
+    switchToMonitor: 'monitor',
+    switchToRecipes: 'recipes',
+    switchToExport: 'export',
+    switchToVideo: 'media',
+    switchToAudio: 'media',
+    switchToImages: 'media',
+  }
+  if (id in destinations) {
+    const next = destinations[id]
+    if (!pages.some((p) => p.id === next)) return
+    navigate(
+      next,
+      next === 'media'
+        ? { type: id === 'switchToAudio' ? 'audio' : id === 'switchToVideo' ? 'video' : 'image' }
+        : {}
+    )
+  } else
+    switch (id) {
+      case 'toggleSidebar':
+        prefs.folded = !prefs.folded
+        break
+      case 'openSettings':
+        navigate('settings')
+        break
+      case 'openKeyboardShortcuts':
+        navigate('settings', { tab: 'shortcuts' })
+        break
+      case 'findInPage':
+        finding.value = true
+        nextTick(() => document.querySelector<HTMLInputElement>('.page-find input')?.select())
+        break
+      case 'newChat':
+        navigate('chat', { new: '1' })
+        break
+      case 'newTemporaryChat':
+        navigate('chat', { temporary: '1' })
+        break
+      case 'newStandaloneChat':
+        navigate('chat', { standalone: '1' })
+        break
+      case 'searchChats':
+        navigate('chat', { history: '1' })
+        break
+      case 'toggleApiMonitor':
+        if (!pages.some((p) => p.id === 'requests')) return
+        if (route.page === 'requests' && index.value > 0) back(-1)
+        else navigate(route.page === 'requests' ? 'chat' : 'requests')
+        break
+      case 'newBrowserTab':
+      case 'reopenBrowserTab':
+        if (!browserEnabled.value) return
+        void tabCommand(id === 'reopenBrowserTab').catch(alertError)
+        break
+      case 'toggleBrowserFullView':
+        if (!browserEnabled.value) return
+        if (!browserPanel.visible)
+          void openPanel()
+            .then(() => {
+              if (!browserPanel.full) return changeView()
+            })
+            .catch(alertError)
+        else void changeView().catch(alertError)
+        break
+      case 'logOut':
+        if (!browserMode) return
+        if (window.confirm(label('确定退出当前登录？'))) void signOut().catch(alertError)
+        break
+      default:
+        return
+    }
+  e.preventDefault()
+  e.stopPropagation()
+}
+watch(term, () => (selected.value = 0))
+if (pages.some((p) => p.id === prefs.landing)) route.page = prefs.landing
+if (browserMode) {
+  const [key, id, action] = location.pathname.slice(1).split('/')
+  const aliases: Record<string, string> = {
+    hub: 'models',
+    studio: 'train',
+    images: 'media',
+    audio: 'media',
+    video: 'media',
+    'data-recipes': 'recipes',
+    'api-monitor': 'requests',
+    'change-password': 'settings',
+  }
+  const target = aliases[key] || key
+  if (pages.some((p) => p.id === target)) {
+    route.page = target
+    route.params = Object.fromEntries(new URLSearchParams(location.search))
+    if (target === 'media' && key !== 'media') route.params.type = key === 'images' ? 'image' : key
+    if (key === 'change-password') route.params.tab = 'accounts'
+    if (id && ['characters', 'recipes'].includes(target))
+      Object.assign(route.params, { id: decodeURIComponent(id), mode: action || '' })
   }
 }
 watch(
-  () => [mac.value, prefs.menuBar] as const,
-  ([isMac, show]) => {
-    if (isMac) window.go?.main.App.SetMenuBar?.(show).catch(alertError)
-  }
-)
-watch(term, () => (selected.value = 0))
-if (pages.some((p) => p.id === prefs.landing)) route.page = prefs.landing
-watch(
   () => route.key,
   () => {
+    if (browserMode) {
+      const params = new URLSearchParams()
+      for (const key of ['tab', 'type', 'mode', 'thread', 'id', 'run'])
+        if (route.params[key]) params.set(key, route.params[key])
+      window.history.replaceState(null, '', '/' + route.page + (params.size ? '?' + params : ''))
+    }
     const parent = currentParent.value
     if (parent && prefs.collapsedMenus[parent.id]) prefs.collapsedMenus[parent.id] = false
     if (!travel) {
@@ -208,14 +403,11 @@ watch(
   },
   { immediate: true, flush: 'sync' }
 )
-watch(
-  sessionKey,
-  () => {
-    Object.assign(live, { system: null, training: null, hw: null, failed: false })
-    threads.value = []
-    if (engine.value?.base) refreshLive(true)
-  }
-)
+watch(sessionKey, () => {
+  Object.assign(live, { system: null, training: null, hw: null, failed: false })
+  threads.value = []
+  if (engine.value?.base) refreshLive(true)
+})
 let timer = 0,
   liveTimer = 0
 let unsubscribe: (() => void) | undefined
@@ -232,7 +424,35 @@ async function check() {
 function checkLive() {
   if (!document.hidden && prefs.requestStats) void refreshLive()
 }
+useEngineReminders()
+useAppUpdates()
+const ResourceMenu = defineAsyncComponent(() => import('./chat/ResourceMenu.vue'))
+const ImageViewer = defineAsyncComponent(() => import('./chat/ImageViewer.vue'))
+const stopSeasonClock = watchSeason()
+function hideSeason() {
+  if (route.page === 'settings' && route.params.tab === 'appearance') {
+    appearance.season_link = false
+    return
+  }
+  quickStyle({ season_link: false }).catch(alertError)
+}
 watch(() => prefs.requestStats, checkLive)
+watch(
+  [() => (connected() && !engine.value?.ownerLocked ? engine.value?.base : ''), () => user.value?.id],
+  ([base]) => {
+    setProfile()
+    if (base) void refreshProfile().catch(() => {})
+  },
+  { immediate: true }
+)
+watch(
+  [() => connected() && !engine.value?.ownerLocked && !restricted.value, () => user.value?.id],
+  ([ready]) => {
+    if (ready) void refreshVoice().catch(() => {})
+    else clearVoice()
+  },
+  { immediate: true }
+)
 onMounted(() => {
   check()
   liveTimer = window.setInterval(checkLive, 9000)
@@ -242,6 +462,7 @@ onMounted(() => {
   window.go?.main.App.NavigationReady?.().catch(alertError)
 })
 onUnmounted(() => {
+  stopSeasonClock()
   clearTimeout(timer)
   clearInterval(liveTimer)
   document.removeEventListener('visibilitychange', checkLive)
@@ -254,6 +475,9 @@ onUnmounted(() => {
   <div class="shell" :class="{ folded, mac }">
     <aside class="rail">
       <div class="rail-top">
+        <div v-if="season && appearance.season_lights && !folded" class="season-lights" aria-hidden="true">
+          <i v-for="n in 9" :key="n" />
+        </div>
         <button
           class="icon fold-btn"
           :title="folded ? '展开导航栏' : '收起导航栏'"
@@ -269,16 +493,28 @@ onUnmounted(() => {
       <button class="search-trigger" title="搜索功能与对话" @click="showPalette">
         <Search :size="16" />
         <span>搜索</span>
-        <kbd>{{ mac ? '⌘' : 'Ctrl ' }}K</kbd>
+        <kbd v-if="shortcutKeys('openCommandPalette')[0]">
+          {{ displayKey(shortcutKeys('openCommandPalette')[0]) }}
+        </kbd>
       </button>
+      <div class="season-link" v-if="season && appearance.season_link">
+        <button title="季节主题" @click="navigate('settings', { tab: 'appearance', section: 'season' })">
+          <Snowflake :size="15" />
+          <span v-if="!folded">季节主题</span>
+        </button>
+        <button class="icon" v-if="!folded" title="从侧边栏隐藏季节主题" @click="hideSeason">
+          <X :size="13" />
+        </button>
+      </div>
       <nav aria-label="主导航">
-        <div v-for="group in groups" :key="group.name" class="rail-group">
-          <div class="group-label">{{ group.name }}</div>
+        <div v-for="group in visibleGroups" :key="group.name" class="rail-group">
+          <div class="group-label">{{ label(group.name) }}</div>
           <template v-for="p in group.items" :key="p.id">
             <div class="nav-row">
               <button
                 class="nav-btn"
                 :title="p.title"
+                :data-nav="p.id"
                 :class="{ active: activeNav(p.id) }"
                 :aria-current="p.id === route.page ? 'page' : undefined"
                 @click="navigate(p.id)"
@@ -327,12 +563,17 @@ onUnmounted(() => {
           class="nav-btn"
           :class="{ active: route.page === 'settings' }"
           title="设置"
+          data-nav="settings"
           @click="navigate('settings')"
         >
           <Settings2 :size="17" />
           <span>设置</span>
         </button>
-        <button class="connection" :title="systemName + ' · ' + status" @click="navigate('runtime')">
+        <button
+          class="connection"
+          :title="systemName + ' · ' + status"
+          @click="browserMode ? navigate('settings', { tab: 'accounts' }) : navigate('runtime')"
+        >
           <span class="connicon">
             <i
               class="led"
@@ -381,8 +622,39 @@ onUnmounted(() => {
           </span>
         </button>
         <div class="divider" v-if="connected()"></div>
+        <button v-if="browserMode" class="secondary" @click="signOut()">退出登录</button>
+        <button
+          v-if="profile"
+          class="profile-button"
+          :title="profileName"
+          aria-label="个人资料与统计"
+          @click="navigate('settings', { tab: 'profile' })"
+        >
+          <ProfileImage v-if="profile.picture !== 'none'" :data="profile" :size="26" />
+          <span v-else class="truncate">{{ profileName }}</span>
+        </button>
+        <PersonalMenu v-if="profile" />
+        <button
+          v-if="connected() && availableVersion"
+          class="icon"
+          title="BQTrain 有新版本"
+          @click="navigate('settings', { tab: 'about' })"
+        >
+          <RotateCw :size="15" />
+          {{ availableVersion }}
+        </button>
+        <button
+          v-if="connected() && Object.keys(availableUpdates).length"
+          class="icon"
+          title="待更新的引擎"
+          @click="navigate('settings', { tab: 'general', section: 'updates' })"
+        >
+          <RotateCw :size="15" />
+          {{ Object.keys(availableUpdates).length }}
+        </button>
         <Activity v-if="connected()" :key="sessionKey" />
       </header>
+      <PageFind v-if="finding" :pane="pane" @close="finding = false" />
       <section class="pane" ref="pane">
         <div class="startup" v-if="error">
           <CircleAlert :size="30" />
@@ -411,6 +683,16 @@ onUnmounted(() => {
         </KeepAlive>
       </section>
     </main>
+    <ImageViewer v-if="pictureView" />
+    <ResourceMenu v-if="resourceMenu" :target="resourceMenu" />
+    <ServerFolderDialog
+      v-if="folderRequest && connected() && user?.owner && !restricted"
+      :key="sessionKey"
+      v-bind="folderRequest"
+    />
+    <WorkspaceTour v-if="tour && connected()" @close="tour = false" />
+    <FloatingMonitor :key="sessionKey" />
+    <BrowserPanel v-if="browserPanel.visible" :key="sessionKey" />
     <div v-if="palette" class="search-bg" @click.self="closeMenu">
       <div class="palette" role="dialog" aria-label="搜索">
         <div class="row palette-input">
@@ -444,7 +726,7 @@ onUnmounted(() => {
       </div>
     </div>
     <Teleport :to="toastHosts.at(-1) || 'body'">
-      <div class="toasts" aria-live="polite">
+      <div class="toasts" :class="!toastHosts.length && toastCorner" aria-live="polite">
         <div class="toast" v-for="t in toasts" :class="t.kind" :key="t.id">
           <component :is="t.kind === 'success' ? Check : t.kind === 'error' ? CircleAlert : Info" :size="17" />
           <span>{{ t.message }}</span>
@@ -481,6 +763,53 @@ onUnmounted(() => {
   display: flex;
   align-items: center;
   --wails-draggable: drag;
+}
+.season-link {
+  display: flex;
+  gap: 4px;
+  margin-top: 5px;
+}
+.season-link button {
+  color: var(--accent);
+  font-size: 13px;
+  height: 29px;
+  background: transparent;
+}
+.season-link button:first-child {
+  flex: 1;
+  justify-content: flex-start;
+  gap: 8px;
+}
+.season-lights {
+  flex: 1;
+  height: 14px;
+  display: flex;
+  gap: 5px;
+  margin: 0 8px 12px 0;
+  align-items: flex-end;
+  justify-content: space-around;
+  pointer-events: none;
+  border-bottom: 1px solid var(--muted);
+  border-radius: 0 0 48% 48%;
+}
+.season-lights i {
+  border-radius: 60%;
+  height: 8px;
+  width: 6px;
+  background: currentColor;
+  color: #d55953;
+  box-shadow: 0 0 6px currentColor;
+  transform: translateY(7px);
+}
+.season-lights i:nth-child(3n + 2) {
+  color: #ebae31;
+}
+.season-lights i:nth-child(3n) {
+  color: #37b599;
+}
+.season-lights i:first-child,
+.season-lights i:last-child {
+  transform: translateY(4px);
 }
 .rail-top {
   justify-content: flex-end;
@@ -721,6 +1050,11 @@ main {
   -webkit-user-select: none;
   user-select: none;
 }
+.profile-button {
+  padding: 3px;
+  max-width: 112px;
+  font-size: 13px;
+}
 .topbar b {
   color: var(--text);
   font-size: 13px;
@@ -867,6 +1201,15 @@ main {
   justify-items: end;
   gap: 8px;
   pointer-events: none;
+}
+.toasts.above {
+  bottom: auto;
+  top: 62px;
+}
+.toasts.left {
+  right: auto;
+  left: 18px;
+  justify-items: start;
 }
 .toast {
   pointer-events: auto;

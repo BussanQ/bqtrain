@@ -25,6 +25,13 @@ def memory_peaks():
         peaks["gpu_peak_reserved_bytes"] = sum(
             torch.cuda.max_memory_reserved(i) for i in range(torch.cuda.device_count())
         )
+    if torch is not None and hasattr(torch, "xpu") and torch.xpu.is_initialized():
+        peaks["gpu_peak_allocated_bytes"] = sum(
+            torch.xpu.max_memory_allocated(i) for i in range(torch.xpu.device_count())
+        )
+        peaks["gpu_peak_reserved_bytes"] = sum(
+            torch.xpu.max_memory_reserved(i) for i in range(torch.xpu.device_count())
+        )
     return peaks
 
 
@@ -55,10 +62,13 @@ def runtime(backend):
     required = {"datasets", "safetensors", "transformers", "torch", "peft", "accelerate"}
     if backend == "mlx":
         required.update(("mlx", "mlx-lm"))
+    if backend in ("cuda", "rocm", "xpu"):
+        required.update(("unsloth", "unsloth_zoo"))
     if backend == "cuda":
-        required.update(("unsloth", "unsloth_zoo", "bitsandbytes"))
+        required.add("bitsandbytes")
     optional = {
         "trl",
+        "laya",
         "diffusers",
         "av",
         "sentence-transformers",
@@ -107,8 +117,35 @@ def run(operation, data):
     config = data["config"]
     if data.get("token"):
         os.environ["HF_TOKEN"] = data["token"]
+    if operation in ("train", "preview", "export", "diffusion", "render"):
+        from review import apply_review
+
+        apply_review(operation, data)
     if config.get("enable_wandb") and config.get("wandb_token"):
         os.environ["WANDB_API_KEY"] = config["wandb_token"]
+    if operation == "transcribe":
+        from voice import transcribe
+
+        return transcribe(config, data["backend"], emit)
+    if operation == "upscale":
+        from upscale import enlarge
+
+        return enlarge(config, emit)
+    if operation == "media-convert":
+        from video_io import convert
+
+        return convert(config)
+    if operation in ("render", "transfer"):
+        if config.get("_guardrail"):
+            sys.path.append(config["_guardrail"])
+            os.environ["TORCH_FORCE_WEIGHTS_ONLY_LOAD"] = "1"
+        if operation == "transfer":
+            from transfer import transfer
+
+            return transfer(config, data["backend"], emit)
+        from picture import render
+
+        return render(config, data["backend"], emit)
     if operation == "decision":
         from decision import score
 

@@ -104,7 +104,8 @@ func TestGoTrainingGroupFailures(t *testing.T) {
 	m["model_name"] = "rank-failure"
 	agentAPI(t, s, "POST", "train/start", m, 200)
 	failed := waitTrain(t, s, "failed")
-	if !strings.Contains(str(failed, "error"), "rank-one-error") || s.TrainingPID() != 0 || len(s.additionalTrainingPIDs()) != 0 {
+	if !strings.Contains(str(failed, "error"), "rank-one-error") || s.TrainingPID() != 0 ||
+		len(s.additionalTrainingPIDs()) != 0 {
 		t.Fatal(failed)
 	}
 	for _, glob := range []string{".ddp-*", ".worker-*"} {
@@ -134,7 +135,8 @@ func TestGoTrainingCUDAOptions(t *testing.T) {
 func TestGoTrainingGPUTelemetry(t *testing.T) {
 	live := "0, GPU-a, first, 4096, 2048, 51, 65, 100.82\n1, GPU-b, second, 16384, 1024, 86, [N/A], 205.45"
 	cards, ids := visibleGPUs(live, "GPU-b,0", true)
-	if len(cards) != 2 || ids[0] != "GPU-b" || cards[0]["temperature_c"] != nil || num(cards[0], "gpu_utilization_pct") != 86 ||
+	if len(cards) != 2 || ids[0] != "GPU-b" || cards[0]["temperature_c"] != nil ||
+		num(cards[0], "gpu_utilization_pct") != 86 ||
 		num(cards[0], "vram_used_gb") != 15 ||
 		cards[1]["power_draw_w"] != 100.82 {
 		t.Fatal(cards, ids)
@@ -157,5 +159,41 @@ func TestGoTrainingParameterBounds(t *testing.T) {
 	}
 	if err := validateTrainingOptions(1, M{"cache_variants": 17.0}, "cpu"); err == nil {
 		t.Fatal("unbounded augmentation cache")
+	}
+}
+
+func TestTrainingObjectiveBounds(t *testing.T) {
+	grpo := func(weights ...any) M {
+		rules := []any{}
+		for _, w := range weights {
+			rule := M{"type": "exact_match"}
+			if w != "default" {
+				rule["weight"] = w
+			}
+			rules = append(rules, rule)
+		}
+		return M{"rl_method": "grpo", "batch_size": 2.0, "grpo": M{"num_generations": 2.0, "rewards": rules}}
+	}
+	for _, m := range []M{
+		{"loraplus_lr_ratio": 1025.0}, {"embedding_learning_rate": 1.0},
+		{"training_type": "Continued Pretraining", "target_modules": []any{"embed_tokens", "lm_head"}},
+		{"rl_method": "dpo", "max_seq_length": 128.0, "preference": M{"max_prompt_length": 128.0}},
+		{"rl_method": "orpo", "preference": M{"beta": 0.0}},
+		{"rl_method": "kto", "batch_size": 1.0}, {"rl_method": "kto", "batch_size": 2.0, "preference": M{"undesirable_weight": -1.0}},
+		grpo(0.0, 0.0), grpo("ten"), grpo(-101.0), grpo(nil),
+	} {
+		if e := validateTrainingOptions(0, m, "cpu"); e == nil {
+			t.Error("accepted", m)
+		}
+	}
+	for _, m := range []M{
+		{"loraplus_lr_ratio": 1024.0, "embedding_learning_rate": 0.00001},
+		{"training_type": "Continued Pretraining", "target_modules": []any{"embed_tokens", "q_proj"}},
+		{"rl_method": "kto", "batch_size": 1.0, "preference": M{"loss_type": "apo_zero_unpaired"}},
+		grpo(-2.0, 0.0), grpo("default"),
+	} {
+		if e := validateTrainingOptions(0, m, "cpu"); e != nil {
+			t.Error(m, e)
+		}
 	}
 }

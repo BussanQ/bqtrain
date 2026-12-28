@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { browserMode } from '../web'
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ArrowDownToLine, FolderOpen, LoaderCircle, AlertCircle } from 'lucide-vue-next'
 import { api, pick, notify, engine } from '../api'
@@ -29,7 +30,7 @@ const isModel = computed(() => props.kind === 'models')
 const isBusy = computed(() => props.queue.busy.value)
 const updating = computed(() => !!props.input.update_cache_path)
 async function choose() {
-  if (engine.value?.platform === 'windows') {
+  if (!browserMode && engine.value?.platform === 'windows') {
     browse.value = true
     return
   }
@@ -56,10 +57,12 @@ async function prepare() {
   partial.value = undefined
   const { repo_id, gguf_variant, update_cache_path, engram_precision, hub_source, revision } = props.input
   const base = isModel.value ? '/api/hub' : '/api/hub/datasets'
-  const native = !!(current.value?.native_models)
+  const native = !!current.value?.native_models
   planning.value = native
   const params = query({
-    repo_id, gguf_variant, update_cache_path,
+    repo_id,
+    gguf_variant,
+    update_cache_path,
     ...(native ? { plan: true, engram_precision, hub_source, revision, download_dir: override.value } : {}),
   })
   try {
@@ -114,7 +117,9 @@ async function start() {
           <div class="meta">
             <span v-if="input.gguf_variant">{{ input.gguf_variant }}</span>
             <span v-if="input.engram_precision">Engram {{ input.engram_precision }}</span>
-            <span v-if="plan">{{ plan.hub_source === 'modelscope' ? 'ModelScope' : 'Hugging Face' }} · {{ plan.file_count }} 个文件</span>
+            <span v-if="plan">
+              {{ plan.hub_source === 'modelscope' ? 'ModelScope' : 'Hugging Face' }} · {{ plan.file_count }} 个文件
+            </span>
             <span>{{ planning ? '正在核对文件清单…' : amount ? size(amount) : '大小待确认' }}</span>
           </div>
         </div>
@@ -150,7 +155,18 @@ async function start() {
         <div class="row">
           保存位置
           <span class="push" />
-          <button v-if="override" class="link" @click="override = ''; prepare()">恢复默认</button>
+          <button
+            v-if="override"
+            class="link"
+            @click="
+              () => {
+                override = ''
+                prepare()
+              }
+            "
+          >
+            恢复默认
+          </button>
           <button v-if="!updating" class="link" @click="choose">
             <FolderOpen :size="14" />
             选择目录

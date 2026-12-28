@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, ref } from 'vue'
 import { Activity, Pause, Play, Trash2, KeyRound, Download, Copy, ChevronRight } from 'lucide-vue-next'
 import { api, confirmAction, copy, navigate, notify, saveText } from '../api'
@@ -102,7 +103,7 @@ async function clear(id?: string) {
         v-for="(v, k) in { 请求总数: totals.count, '输入 Token': totals.input, '输出 Token': totals.output }"
         :key="k"
       >
-        <span class="muted">{{ k }}</span>
+        <span class="muted">{{ translateUI(k) }}</span>
         <strong>{{ v.toLocaleString() }}</strong>
       </div>
     </div>
@@ -112,7 +113,7 @@ async function clear(id?: string) {
         <option value="all">全部记录</option>
         <option value="api">使用 API 密钥</option>
         <option value="events">模型事件</option>
-        <option v-for="(name, id) in names" :key="id" :value="id">{{ name }}</option>
+        <option v-for="(name, id) in names" :key="id" :value="id">{{ translateUI(name) }}</option>
       </select>
       <div class="fill"></div>
       <button
@@ -150,7 +151,7 @@ async function clear(id?: string) {
             </td>
             <td>
               <span class="badge" :class="{ danger: e.error, tinted: e.status === 'completed' }">
-                {{ names[e.status] || e.status }}
+                {{ translateUI(names[e.status] || e.status) }}
               </span>
             </td>
             <td>{{ e.ttft_ms == null ? '—' : e.ttft_ms + ' ms' }}</td>

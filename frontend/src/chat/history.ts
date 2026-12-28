@@ -158,6 +158,12 @@ function parseMessage(v: unknown, threadId: string, created: number): Message | 
       model: text(usage.model),
       tokens: number(usage.tokens),
       input: number(usage.input),
+      cached: number(usage.cached),
+      completedAt: number(usage.completedAt),
+      promptMs: number(usage.promptMs),
+      promptTps: number(usage.promptTps),
+      drafted: number(usage.drafted),
+      accepted: number(usage.accepted),
       elapsed: number(usage.elapsed),
       firstMs: number(usage.firstMs),
       decodeMs: number(usage.decodeMs),
@@ -195,7 +201,9 @@ function readRows(raw: string) {
 }
 
 export function readHistory(raw: string, fileName: string): ImportBatch {
-  const parsed = readRows(raw)
+  return parseHistory(readRows(raw), fileName)
+}
+export function parseHistory(parsed: unknown, fileName: string): ImportBatch {
   const value = row(parsed)
   const now = Date.now()
   const batch: ImportBatch = { conversations: [], projects: [], ignored: 0, format: 'JSON' }
@@ -296,7 +304,12 @@ export function readHistory(raw: string, fileName: string): ImportBatch {
   } else {
     const rows = Array.isArray(parsed) ? parsed : [parsed]
     const direct = rows.some((r) => row(r).role || row(r).from || row(r).sender)
-    if (direct) add({}, rows)
+    if (direct)
+      add(
+        {},
+        rows,
+        rows.some((v) => !!text(row(v).parentId))
+      )
     else
       for (const data of rows) {
         const t = row(data)
@@ -319,7 +332,12 @@ export function readHistory(raw: string, fileName: string): ImportBatch {
         } else if (t.conversations) {
           batch.format = 'ShareGPT'
           add(t, list(t.conversations))
-        } else if (t.messages) add(t, list(t.messages))
+        } else if (t.messages)
+          add(
+            t,
+            list(t.messages),
+            list(t.messages).some((v) => !!text(row(v).parentId))
+          )
         else batch.ignored++
       }
   }

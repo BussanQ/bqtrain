@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { navigate } from '../api'
-import { extra, targets } from '../navigation'
+import { label } from '../language'
+import { overflowPages, targets } from '../navigation'
 import { ArrowUpRight, ChevronRight } from 'lucide-vue-next'
 import './common.css'
 const descriptions: Record<string, string> = {
@@ -23,11 +24,11 @@ const descriptions: Record<string, string> = {
       </div>
     </div>
     <div class="grid3">
-      <button v-for="p in extra" :key="p.id" class="panel tool" @click="navigate(p.id)">
+      <button v-for="p in overflowPages" :key="p.id" class="panel tool" @click="navigate(p.id)">
         <span class="mark"><component :is="p.icon" :size="21" /></span>
         <span class="col">
           <b>{{ p.title }}</b>
-          <span>{{ descriptions[p.id] }}</span>
+          <span>{{ label(descriptions[p.id] || '打开工作区') }}</span>
         </span>
         <ArrowUpRight class="arrow" :size="15" />
       </button>
@@ -37,7 +38,7 @@ const descriptions: Record<string, string> = {
       <div class="between" v-for="t of targets" :key="t.id">
         <div class="row">
           <component :is="t.icon" :size="16" />
-          {{ t.title }}
+          {{ label(t.title) }}
         </div>
         <button @click="navigate('settings', { tab: t.tab })">
           管理

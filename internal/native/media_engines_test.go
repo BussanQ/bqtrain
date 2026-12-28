@@ -166,10 +166,37 @@ echo '{"result":{"language":"en"},"transcription":[{"text":"test","offsets":{"fr
 	}
 	mediaCall(t, s, "POST", imageAPI+"generate", M{"prompt": "ok", "expected_load_id": "stale"}, 400)
 	mediaCall(t, s, "POST", imageAPI+"generate", M{"prompt": "<lora:bad:1>"}, 400)
-	out := mediaResponse(t, s, "POST", imageAPI+"generate", M{"prompt": "test", "seed": 9, "batch_size": 2, "expected_load_id": "image", "hires": M{"scale": 2, "denoise": 0.2}})
+	out := mediaResponse(
+		t,
+		s,
+		"POST",
+		imageAPI+"generate",
+		M{
+			"prompt":           "test",
+			"seed":             9,
+			"batch_size":       2,
+			"expected_load_id": "image",
+			"hires":            M{"scale": 2, "denoise": 0.2},
+		},
+	)
 	if items := list(out["images"]); len(items) != 2 || num(obj(items[1]), "seed") != 10 {
 		t.Fatal(out)
 	}
+	axes := M{
+		"x": M{"field": "steps", "values": []int{3, 6}},
+		"y": M{"field": "prompt_sr", "values": []string{"red", "blue"}},
+	}
+	grid := mediaResponse(t, s, "POST", imageAPI+"generate", M{"prompt": "red square", "xy": axes})
+	cells := list(grid["images"])
+	if num(obj(grid["grid"]), "width") < 140 || len(cells) != 4 || obj(cells[2])["prompt"] != "blue square" ||
+		obj(cells[0])["seed"] != obj(cells[3])["seed"] ||
+		num(obj(cells[1]), "steps") != 6 {
+		t.Fatal(grid)
+	}
+	mediaCall(t, s, "POST", imageAPI+"queue", M{"prompt": "red square", "batch_size": 2, "xy": axes}, 400)
+	mediaCall(t, s, "POST", imageAPI+"queue", M{"prompt": "unknown", "xy": axes}, 400)
+	axes["x"] = M{"field": "seed", "values": make([]int, 33)}
+	mediaCall(t, s, "POST", imageAPI+"queue", M{"prompt": "red square", "xy": axes}, 400)
 	frame, mask, err := mediaOutpaint(base64.StdEncoding.EncodeToString(img), 48, 32)
 	if err != nil || frame == "" {
 		t.Fatal(err)
@@ -209,11 +236,24 @@ echo '{"result":{"language":"en"},"transcription":[{"text":"test","offsets":{"fr
 		t.Fatal(stt)
 	}
 	src := mediaResponse(t, s, "POST", audioAPI+"inputs", waveFixture())
-	transcribed := mediaResponse(t, s, "POST", audioAPI+"transcribe/source", M{"model": whisper, "timestamps": true, "source": M{"input_id": src["id"]}})
-	if transcribed["text"] != "test" || len(list(transcribed["segments"])) != 1 || obj(list(transcribed["segments"])[0])["end"] != 0.5 {
+	transcribed := mediaResponse(
+		t,
+		s,
+		"POST",
+		audioAPI+"transcribe/source",
+		M{"model": whisper, "timestamps": true, "source": M{"input_id": src["id"]}},
+	)
+	if transcribed["text"] != "test" || len(list(transcribed["segments"])) != 1 ||
+		obj(list(transcribed["segments"])[0])["end"] != 0.5 {
 		t.Fatal(transcribed)
 	}
-	rawReply := mediaResponse(t, s, "POST", audioAPI+"transcribe/raw?engine=gguf&model="+url.QueryEscape(whisper), waveFixture())
+	rawReply := mediaResponse(
+		t,
+		s,
+		"POST",
+		audioAPI+"transcribe/raw?engine=gguf&model="+url.QueryEscape(whisper),
+		waveFixture(),
+	)
 	if rawReply["text"] != "test" {
 		t.Fatal(rawReply)
 	}
@@ -256,7 +296,8 @@ func TestMediaRestylePreview(t *testing.T) {
 	mediaCall(t, s, "POST", styleAPI+"/preview", data, 400, "Content-Type", header)
 	data, header = multipartRestyle(t, nil, 7, nil)
 	preview := mediaResponse(t, s, "POST", styleAPI+"/preview", data, "Content-Type", header)
-	if num(preview, "frames") != 5 || num(preview, "width") != 832 || num(preview, "height") != 480 || preview["frame_jpeg"] == preview["edges_jpeg"] {
+	if num(preview, "frames") != 5 || num(preview, "width") != 832 || num(preview, "height") != 480 ||
+		preview["frame_jpeg"] == preview["edges_jpeg"] {
 		t.Fatal("invalid edge preview")
 	}
 	for _, key := range []string{"frame_jpeg", "edges_jpeg"} {
@@ -277,7 +318,33 @@ func TestMediaClipToolsAndRestyle(t *testing.T) {
 	s := testService(t)
 	dir := t.TempDir()
 	file := filepath.Join(dir, "test.mp4")
-	_, err := mediaExec(t.Context(), dir, "ffmpeg", nil, "-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=96x64:r=30:d=0.5", "-f", "lavfi", "-i", "anullsrc=r=24000:cl=mono", "-shortest", "-t", "0.5", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", file)
+	_, err := mediaExec(
+		t.Context(),
+		dir,
+		"ffmpeg",
+		nil,
+		"-nostdin",
+		"-v",
+		"error",
+		"-f",
+		"lavfi",
+		"-i",
+		"color=c=blue:s=96x64:r=30:d=0.5",
+		"-f",
+		"lavfi",
+		"-i",
+		"anullsrc=r=24000:cl=mono",
+		"-shortest",
+		"-t",
+		"0.5",
+		"-c:v",
+		"libx264",
+		"-pix_fmt",
+		"yuv420p",
+		"-c:a",
+		"aac",
+		file,
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +394,8 @@ func TestMediaClipToolsAndRestyle(t *testing.T) {
 			}
 			json.NewEncoder(w).Encode(M{"id": "generated"})
 		case "/sdcpp/v1/jobs/generated":
-			json.NewEncoder(w).Encode(M{"status": "completed", "result": M{"media_url": "/sdcpp/v1/jobs/generated/media"}})
+			json.NewEncoder(w).
+				Encode(M{"status": "completed", "result": M{"media_url": "/sdcpp/v1/jobs/generated/media"}})
 		case "/sdcpp/v1/jobs/generated/media":
 			w.Write(data)
 		default:
@@ -335,7 +403,13 @@ func TestMediaClipToolsAndRestyle(t *testing.T) {
 			w.WriteHeader(404)
 		}
 	})
-	started := mediaResponse(t, s, "POST", videoAPI+"generate", M{"provider_id": provider, "model": "video", "seconds": 4, "prompt": "test"})
+	started := mediaResponse(
+		t,
+		s,
+		"POST",
+		videoAPI+"generate",
+		M{"provider_id": provider, "model": "video", "seconds": 4, "prompt": "test"},
+	)
 	done := awaitMedia(t, s, videoAPI+"generate-progress?video_id="+str(started, "video_id"))
 	if done["status"] != "completed" || str(obj(done["video"]), "id") == "" {
 		t.Fatal(done)
@@ -348,7 +422,16 @@ func TestMediaClipToolsAndRestyle(t *testing.T) {
 			t.Fatal(done)
 		}
 		for _, clip := range []string{"input", "control", "output"} {
-			b := mediaCall(t, s, "GET", styleAPI+"/"+str(run, "id")+"/"+clip+".mp4", nil, 206, "Range", "bytes=0-15").Body.Bytes()
+			b := mediaCall(
+				t,
+				s,
+				"GET",
+				styleAPI+"/"+str(run, "id")+"/"+clip+".mp4",
+				nil,
+				206,
+				"Range",
+				"bytes=0-15",
+			).Body.Bytes()
 			if len(b) != 16 || !bytes.Contains(b, []byte("ftyp")) {
 				t.Fatal(clip)
 			}
@@ -377,7 +460,8 @@ func TestMediaDownloadPlanAndLoad(t *testing.T) {
 	hub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/models/" + repo:
-			json.NewEncoder(w).Encode(manifest{SHA: rev, Siblings: []file{sampleFile(fileName, data), sampleFile("unselected.bin", "x")}})
+			json.NewEncoder(w).
+				Encode(manifest{SHA: rev, Siblings: []file{sampleFile(fileName, data), sampleFile("unselected.bin", "x")}})
 		case "/" + repo + "/resolve/" + rev + "/" + fileName:
 			downloaded.Add(1)
 			w.Write([]byte(data))
@@ -406,10 +490,78 @@ func TestMediaDownloadPlanAndLoad(t *testing.T) {
 	}
 	params["download_files"] = obj(list(plan["entries"])[0])["files"]
 	ready := mediaResponse(t, s, "POST", imageAPI+"load", params)
-	if ready["loaded"] != true || downloaded.Load() != 1 || s.selectedMedia("image").path != s.cachedMedia(repo, fileName) {
+	if ready["loaded"] != true || downloaded.Load() != 1 ||
+		s.selectedMedia("image").path != s.cachedMedia(repo, fileName) {
 		t.Fatal(ready)
 	}
 	if plan = mediaResponse(t, s, "POST", imageAPI+"download-plan", params); num(plan, "total_bytes") != 0 {
 		t.Fatal(plan)
+	}
+}
+
+func TestMediaGridStop(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires POSIX executable fixture")
+	}
+	s := testService(t)
+	dir := t.TempDir()
+	t.Setenv("BQTRAIN_MEDIA_BIN", dir)
+	for key, b := range map[string][]byte{
+		"sd-cli": []byte(`#!/bin/sh
+d=$(dirname "$0")
+touch "$d/started"
+until test -f "$d/finish"; do sleep .02; done
+while test "$1" != "--output"; do test "$#" -gt 1 || exit 1; shift; done
+cp "$d/fixture.png" "$2"
+`), "fixture.png": mediaFixture(t), "picture.gguf": []byte("GGUFpayload"),
+	} {
+		if err := os.WriteFile(join(dir, key), b, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mediaResponse(t, s, "POST", imageAPI+"load", M{"model_path": join(dir, "picture.gguf")})
+	for i := range 2 {
+		id := "test-" + fmt.Sprint(i)
+		args := M{"prompt": "ok", "cancel_id": id}
+		if i == 0 {
+			args["batch_size"] = 5
+		} else {
+			args["xy"] = M{"x": M{"field": "seed", "values": []int{1, 2, 3}}}
+		}
+		mediaResponse(t, s, "POST", imageAPI+"queue", args)
+		deadline := time.Now().Add(time.Second * 6)
+		for {
+			if _, e := os.Stat(join(dir, "started")); e == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("fixture not started")
+			}
+			time.Sleep(time.Millisecond * 20)
+		}
+		if v := mediaResponse(t, s, "POST", imageAPI+"generate/end-sequence", M{"cancel_id": "other"}); v["ending"] != false {
+			t.Fatal(v)
+		}
+		if v := mediaResponse(t, s, "POST", imageAPI+"generate/end-sequence", M{"cancel_id": id}); v["ending"] != true {
+			t.Fatal(v)
+		}
+		if e := os.WriteFile(join(dir, "finish"), nil, 0600); e != nil {
+			t.Fatal(e)
+		}
+		for {
+			job := mediaResponse(t, s, "GET", imageAPI+"generate-progress?cancel_id="+id, nil)
+			if job["active"] != true {
+				if job["status"] != "completed" || len(list(job["image_ids"])) != 1 {
+					t.Fatal(job)
+				}
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal(job)
+			}
+			time.Sleep(time.Millisecond * 20)
+		}
+		_ = os.Remove(join(dir, "started"))
+		_ = os.Remove(join(dir, "finish"))
 	}
 }

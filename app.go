@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"bqtrain/internal/gateway"
@@ -16,44 +18,60 @@ import (
 )
 
 type State struct {
-	OwnerLocked  bool `json:"ownerLocked"`
-	ModelCount   int  `json:"modelCount"`
-	ModelLoading bool `json:"modelLoading"`
+	LongPaths    string `json:"longPaths,omitempty"`
+	VideoHelp    string `json:"videoHelp,omitempty"`
+	OwnerLocked  bool   `json:"ownerLocked"`
+	ModelCount   int    `json:"modelCount"`
+	ModelLoading bool   `json:"modelLoading"`
 
-	Phase           string         `json:"phase"`
-	Error           string         `json:"error"`
-	Base            string         `json:"base"`
-	Home            string         `json:"home"`
-	Python          string         `json:"python"`
-	Candidates      []string       `json:"candidates"`
-	PID             int            `json:"pid"`
-	Started         int64          `json:"started"`
-	Config          hostenv.Config `json:"config"`
-	Platform        string         `json:"platform"`
-	CanInstall      bool           `json:"canInstall"`
-	LlamaDir        string         `json:"llamaDir"`
-	LlamaSource     string         `json:"llamaSource"`
-	CanInstallLlama bool           `json:"canInstallLlama"`
+	Phase           string                   `json:"phase"`
+	Error           string                   `json:"error"`
+	Base            string                   `json:"base"`
+	Home            string                   `json:"home"`
+	Python          string                   `json:"python"`
+	Candidates      []string                 `json:"candidates"`
+	PID             int                      `json:"pid"`
+	Started         int64                    `json:"started"`
+	Config          hostenv.Config           `json:"config"`
+	Platform        string                   `json:"platform"`
+	TrainingFlavors []hostenv.TrainingFlavor `json:"trainingFlavors"`
+	TrainingInstall hostenv.TrainingPlan     `json:"trainingInstall"`
+	CanInstall      bool                     `json:"canInstall"`
+	LlamaDir        string                   `json:"llamaDir"`
+	LlamaSource     string                   `json:"llamaSource"`
+	CanInstallLlama bool                     `json:"canInstallLlama"`
 }
 
 type App struct {
-	ctx           context.Context
-	mu            sync.Mutex
-	closing       sync.Mutex
-	state         State
-	logs          []string
-	gate          *gateway.Gateway
-	local         *localSession
-	cancel        context.CancelFunc
-	finished      chan struct{}
-	ready         bool
-	pendingPage   string
-	pendingParams map[string]string
+	workspacePicker sync.Mutex
+	switching       atomic.Bool
+	english         atomic.Bool
+	menuUpdate      sync.Mutex
+	desktop         desktopPreferences
+	notices         desktopNotices
+	ctx             context.Context
+	mu              sync.Mutex
+	closing         sync.Mutex
+	state           State
+	logs            []string
+	gate            *gateway.Gateway
+	local           *localSession
+	cancel          context.CancelFunc
+	finished        chan struct{}
+	ready           bool
+	pendingPage     string
+	pendingParams   map[string]string
 }
 
 func newApp(root string) *App {
 	cfg, err := hostenv.Load(root)
 	a := &App{state: State{Phase: "stopped", Home: root, Config: cfg, Platform: runtime.GOOS}}
+	if runtime.GOOS == "linux" {
+		if release, e := os.ReadFile("/etc/os-release"); e == nil {
+			a.state.VideoHelp = linuxVideoHelp(string(release))
+		}
+	}
+	a.desktop.load(root)
 	if err != nil {
 		a.state.Phase = "error"
 		a.state.Error = err.Error()
@@ -64,11 +82,12 @@ func (a *App) startup(ctx context.Context) {
 	a.mu.Lock()
 	a.ctx = ctx
 	a.mu.Unlock()
+	a.setupTray()
 	if s := a.State(); s.Phase == "stopped" {
 		_ = a.Start()
 	}
 }
-func (a *App) shutdown(_ context.Context) { a.SetMenuBar(false); _ = a.Stop() }
+func (a *App) shutdown(_ context.Context) { a.SetMenuBar(false); a.closeNotices(); _ = a.Stop() }
 func (a *App) beforeClose(ctx context.Context) bool {
 	if !a.closing.TryLock() {
 		return true
@@ -76,7 +95,7 @@ func (a *App) beforeClose(ctx context.Context) bool {
 	defer a.closing.Unlock()
 	s := a.State()
 	if s.Phase == "installing" {
-		ok, _ := a.Confirm("正在安装运行组件。退出会取消本次安装。", "退出 BQTrain？")
+		ok, _ := a.Confirm(a.label("正在安装运行组件。退出会取消本次安装。"), a.label("退出 BQTrain？"))
 		return !ok
 	}
 	if s.Phase != "running" {
@@ -86,11 +105,11 @@ func (a *App) beforeClose(ctx context.Context) bool {
 	l := a.local
 	a.mu.Unlock()
 	message := ""
-	if l != nil && l.native.Busy() {
+	if l != nil && l.bench.Busy() {
 		message = "退出会中断正在进行的本机任务。训练、导出尚未写入的进度可能丢失。"
 	}
 	if message != "" {
-		ok, _ := a.Confirm(message, "退出 BQTrain？")
+		ok, _ := a.Confirm(a.label(message), a.label("退出 BQTrain？"))
 		return !ok
 	}
 	return false
@@ -107,11 +126,14 @@ func (a *App) State() State {
 		s.ModelCount, s.ModelLoading = local.native.ModelState()
 		s.PID = local.native.TrainingPID()
 	}
+	s.LongPaths = hostenv.WindowsPathState()
 	s.CanInstall = hostenv.CanInstall()
+	s.TrainingFlavors = hostenv.TrainingFlavors()
 	s.CanInstallLlama = hostenv.CanInstallLlama(s.Home)
 	s.LlamaDir, s.LlamaSource = hostenv.LlamaDir(s.Home, s.Config)
 	s.Candidates = hostenv.Candidates(s.Home)
 	s.Python = hostenv.Interpreter(s.Home, s.Config)
+	s.TrainingInstall = hostenv.TrainingInstallPlan(s.Home, s.Python)
 	return s
 }
 func (a *App) Logs() []string {
@@ -164,7 +186,16 @@ func (a *App) Configure(c hostenv.Config) error {
 func (a *App) Install(component string, cfg hostenv.Config) error {
 	cfg = normalize(cfg)
 	switch component {
+	case "repair":
+		a.mu.Lock()
+		saved, home := a.state.Config, a.state.Home
+		a.mu.Unlock()
+		cfg.TrainingBackend = hostenv.TrainingInstallPlan(home, hostenv.Interpreter(home, saved)).Repair
+		cfg.Python = ""
 	case "training":
+		if _, err := hostenv.ResolveTrainingFlavor(cfg.TrainingBackend); err != nil {
+			return err
+		}
 		cfg.Python = ""
 	case "llama":
 		cfg.LlamaDir = ""
@@ -233,23 +264,37 @@ func (a *App) manage(ctx context.Context, component string, cfg hostenv.Config, 
 		close(a.finished)
 	}()
 	if component != "" {
+		lock, lockErr := hostenv.LockWorkspace(root)
+		if lockErr != nil {
+			err = lockErr
+			return
+		}
+		defer func() {
+			if lock != nil {
+				_ = lock.Close()
+			}
+		}()
 		if component == "llama" {
 			if err = hostenv.InstallLlama(ctx, root, cfg, a.log); err != nil || ctx.Err() != nil {
 				return
 			}
 		} else {
-			if err = hostenv.Install(ctx, root, a.log); err != nil || ctx.Err() != nil {
-				return
-			}
-			cfg.Python = hostenv.InstalledPython(root)
-			if cfg.Python == "" {
-				err = errors.New("未找到刚安装的 Python 环境，请从运行环境中重新选择")
+			err = hostenv.InstallAndSelect(ctx, root, cfg.TrainingBackend, a.log, func(python, backend string) error {
+				cfg.Python = python
+				cfg.TrainingBackend = backend
+				return cfg.Save(root)
+			})
+			if err != nil {
 				return
 			}
 		}
-		if err = cfg.Save(root); err != nil {
-			return
+		if component == "llama" {
+			if err = cfg.Save(root); err != nil {
+				return
+			}
 		}
+		_ = lock.Close()
+		lock = nil
 		a.mu.Lock()
 		a.state.Config = cfg
 		a.state.Phase = "starting"

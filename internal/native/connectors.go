@@ -23,9 +23,15 @@ CREATE TABLE IF NOT EXISTS bq_chunks(id TEXT PRIMARY KEY,doc TEXT NOT NULL REFER
 CREATE INDEX IF NOT EXISTS bq_doc_chunks ON bq_chunks(doc);
 `
 
+type approvalReply struct {
+	allowed bool
+	answer  string
+}
 type approval struct {
+	desktop  bool
 	session  string
-	decision chan bool
+	decision chan approvalReply
+	question bool
 	ctx      context.Context
 }
 type agentOperation struct {
@@ -33,7 +39,10 @@ type agentOperation struct {
 	resources []string
 }
 type agentHub struct {
-	tasks map[string]context.CancelFunc
+	permits map[string]turnPermit
+	epoch   uint64
+	code    map[string]*codeRun
+	tasks   map[string]context.CancelFunc
 	sync.Mutex
 	pending map[string]approval
 	running map[string]agentOperation
@@ -77,6 +86,16 @@ func (s *Service) revoke(resource string) {
 	h := &s.agent
 	h.Lock()
 	defer h.Unlock()
+	// Pending one-use grants are intentionally short lived. Invalidate them
+	// on any policy change, including one racing the native dialog.
+	h.epoch++
+	clear(h.permits)
+	for id, job := range h.code {
+		if resource == "threads/"+job.thread || resource == "sandbox" {
+			job.cancel()
+			delete(h.code, id)
+		}
+	}
 	for _, op := range h.running {
 		if slices.Contains(op.resources, resource) {
 			op.cancel()
@@ -102,7 +121,8 @@ func (s *Service) headers(db secretStore, id string) (M, error) {
 	return h, nil
 }
 func connectorDisabled(m M, name string) bool {
-	return slices.Contains(list(m["disabled_tools"]), any(name)) || m["allowed_tools"] != nil && !slices.Contains(list(m["allowed_tools"]), any(name))
+	return slices.Contains(list(m["disabled_tools"]), any(name)) ||
+		m["allowed_tools"] != nil && !slices.Contains(list(m["allowed_tools"]), any(name))
 }
 func publicConnector(m M) M {
 	disabled := list(m["disabled_tools"])
@@ -123,13 +143,34 @@ func (s *Service) connectors(r *http.Request, p string, m M) (any, error) {
 	if search {
 		path = "search"
 	}
-	if !s.cfg.Tools && method != "GET" && method != "DELETE" && !(method == "PUT" && m["is_enabled"] == false) && !strings.HasSuffix(path, "/clear-data") {
+	if strings.HasPrefix(path, "oauth/") {
+		if !s.cfg.Tools || location(r.Context()).Remote {
+			return nil, noAccess
+		}
+		return s.loginRoute(r, path, m)
+	}
+	if method == "POST" && path == "clear-data" {
+		return s.clearConnectors(r, m)
+	}
+	if !s.cfg.Tools && method != "GET" && method != "DELETE" && !(method == "PUT" && m["is_enabled"] == false) &&
+		!strings.HasSuffix(path, "/clear-data") {
 		return nil, errors.New("运行环境已禁用工具")
 	}
+	if path == "builtins" || strings.HasPrefix(path, "builtins/") {
+		return s.editorRoute(r, path, m)
+	}
 	switch path {
-	case "connectors", "builtins", "auth-state":
+	case "parse", "import", "import/local", "import/local/scan", "import/local/token":
+		return s.importConnector(r, path, m)
+	case "google-client":
+		return s.replaceGoogleClient(r, m)
+	case "connectors":
 		if method == "GET" {
-			return []M{}, nil
+			return catalogConnectorRows(), nil
+		}
+	case "auth-state":
+		if method == "GET" {
+			return s.connectorAuthState()
 		}
 	case "stdio/encode":
 		spec, e := commandSpec(m)
@@ -150,6 +191,18 @@ func (s *Service) connectors(r *http.Request, p string, m M) (any, error) {
 		}
 	}
 	id, op, _ := strings.Cut(path, "/")
+	if method == "POST" && strings.HasPrefix(id, "bqm-") {
+		switch op {
+		case "ui-resource", "ui-frame", "ui-tool-call", "ui-close":
+			return s.appRoute(r, id, op, m)
+		case "account":
+			return s.connectorAccount(r, id, m)
+		case "oauth/start":
+			return s.startConnectorLogin(r, id, m)
+		case "oauth/sign-out":
+			return s.connectorSignOut(r, id, m)
+		}
+	}
 	test := id == "test" && method == "POST"
 	if test {
 		id = str(m, "server_id")
@@ -185,10 +238,7 @@ func (s *Service) connectors(r *http.Request, p string, m M) (any, error) {
 	if stamp := r.URL.Query().Get("if_updated_at"); stamp != "" && stamp != cfg["updated_at"] {
 		return nil, errors.New("配置已改变，请刷新")
 	}
-	erase := func() error {
-		_, e := tx.Exec("DELETE FROM credential_secrets WHERE credential_kind=? AND scope_id=?", connectorKey, id)
-		return e
-	}
+	erase := func() error { return eraseConnectorSecret(tx, id) }
 	if method == "DELETE" && op == "" {
 		if e = erase(); e != nil {
 			return nil, e
@@ -225,19 +275,53 @@ func (s *Service) connectors(r *http.Request, p string, m M) (any, error) {
 		if test {
 			legacy = m["legacy_sse"] == true
 		}
-		client, e := openMCP(ctx, raw, h, legacy)
+		if test && m["use_oauth"] == true && (cfg["use_oauth"] != true || raw != str(cfg, "url")) {
+			return M{"ok": false, "sign_in_required": true}, nil
+		}
+		if !test || raw == str(cfg, "url") && m["use_oauth"] == true {
+			h, e = s.authorizeConnector(ctx, cfg, h)
+			if errors.Is(e, signInRequired) {
+				return M{"ok": false, "sign_in_required": true}, nil
+			}
+			if e != nil {
+				return nil, e
+			}
+		}
+		appID := str(cfg, "connector_id")
+		if test && str(m, "connector_id") != "" {
+			if appID != "" && appID != str(m, "connector_id") {
+				return nil, noAccess
+			}
+			appID = str(m, "connector_id")
+		}
+		var tools []any
+		var verified bool
+		if cfg["builtin_id"] != nil {
+			if test || location(r.Context()).Remote {
+				return nil, noAccess
+			}
+			tools, verified, e = s.editorDiscover(ctx, cfg, false)
+		} else {
+			tools, verified, e = s.discoverConnector(ctx, appID, raw, h, legacy)
+		}
 		if e != nil {
 			return nil, e
 		}
-		defer client.cleanup()
-		tools, e := client.discover()
-		if e != nil {
-			return nil, e
+		if test && appID == "slack" {
+			tools = scopedConnectorTools(m, tools)
+		} else {
+			tools = scopedConnectorTools(cfg, tools)
 		}
 		if !test && encode(cfg["tools"]) != encode(tools) {
 			stamp := cfg["updated_at"]
 			cfg["tools"], cfg["tool_permissions"], cfg["updated_at"] = tools, M{}, randomID()
-			res, e := s.db.ExecContext(ctx, "UPDATE bq_connectors SET config=? WHERE id=? AND json_extract(config,'$.updated_at')=?", encode(cfg), id, stamp)
+			res, e := s.db.ExecContext(
+				ctx,
+				"UPDATE bq_connectors SET config=? WHERE id=? AND json_extract(config,'$.updated_at')=?",
+				encode(cfg),
+				id,
+				stamp,
+			)
 			if e != nil {
 				return nil, e
 			}
@@ -246,18 +330,22 @@ func (s *Service) connectors(r *http.Request, p string, m M) (any, error) {
 			}
 			s.revoke(id)
 		}
-		return M{"ok": true, "tool_count": len(tools), "server": publicConnector(cfg)}, nil
+		return M{"ok": true, "tool_count": len(tools), "verified": verified, "server": publicConnector(cfg)}, nil
 	}
 	if !(method == "PUT" && path != "" && op == "" || method == "POST" && (path == "" || op == "clear-data" || search)) {
 		return nil, errors.New("连接器操作无效")
 	}
-	if m["use_oauth"] == true {
-		return nil, errors.New("请配置访问令牌")
-	}
 	if op == "clear-data" {
-		m = M{"headers": nil}
+		if err := erase(); err != nil {
+			return nil, err
+		}
+		cfg["has_oauth_client_secret"] = false
+		m = M{"headers": nil, "clear_oauth_secret": true}
 	}
 	if search {
+		if enabled, ok := m["images_enabled"].(bool); ok {
+			cfg["images_enabled"] = enabled
+		}
 		if _, ok := m["key"]; ok {
 			m["headers"] = nil
 			if key := str(m, "key"); key != "" {
@@ -280,6 +368,18 @@ func (s *Service) connectors(r *http.Request, p string, m M) (any, error) {
 		cfg["is_enabled"] = enabled
 	}
 	if raw, ok := m["url"].(string); ok && raw != str(cfg, "url") {
+		if str(cfg, "url") != "" {
+			if e = erase(); e != nil {
+				return nil, e
+			}
+			cfg["has_oauth_client_secret"] = false
+			if _, ok := m["oauth_issuer"]; !ok {
+				delete(cfg, "oauth_issuer")
+			}
+			if _, ok := m["oauth_resource"]; !ok {
+				delete(cfg, "oauth_resource")
+			}
+		}
 		cfg["url"], cfg["tools"], cfg["disabled_tools"] = raw, []any{}, []any{}
 		if _, ok := m["headers"]; !ok {
 			m["headers"] = nil
@@ -288,26 +388,54 @@ func (s *Service) connectors(r *http.Request, p string, m M) (any, error) {
 	if search && !safeEndpoint(str(cfg, "url")) {
 		return nil, invalidServer
 	}
-	program, e := checkEndpoint(str(cfg, "url"), obj(m["headers"]))
+	if cfg["builtin_id"] != nil {
+		if location(r.Context()).Remote {
+			return nil, noAccess
+		}
+		for key := range m {
+			if op != "clear-data" &&
+				!slices.Contains(
+					[]string{"if_updated_at", "is_enabled", "disabled_tools", "tool_permissions", "allowed_tools"},
+					key,
+				) {
+				return nil, noAccess
+			}
+		}
+	}
+	program := str(cfg, "program")
+	if cfg["builtin_id"] == nil || cfg["editor_mode"] != "bridge" {
+		program, e = checkEndpoint(str(cfg, "url"), obj(m["headers"]))
+	}
 	if e != nil {
 		return nil, e
 	}
 	cfg["program"] = program
 	if val, ok := m["headers"]; ok {
-		if e = erase(); e != nil {
+		if e = s.setConnectorHeaders(tx, cfg, id, obj(val)); e != nil {
 			return nil, e
 		}
-		mask := M{}
-		h := obj(val)
-		for k := range h {
-			mask[k] = "••••"
-		}
-		if len(h) > 0 {
-			if _, e = s.secret(tx, connectorKey, id, encode(h)); e != nil {
+	}
+	if !search && cfg["builtin_id"] == nil {
+		if m["google_client_source"] != nil {
+			if location(r.Context()).Remote {
+				return nil, noAccess
+			}
+			app := str(cfg, "connector_id")
+			if app == "" {
+				app = str(m, "connector_id")
+			}
+			if e = s.copyGoogleClient(tx, app, m); e != nil {
 				return nil, e
 			}
 		}
-		cfg["headers"], cfg["has_key"], cfg["tool_permissions"], cfg["tools"] = mask, len(h) > 0, M{}, []any{}
+		if e = s.applyConnectorAuth(tx, cfg, id, m); e != nil {
+			return nil, e
+		}
+	}
+	if raw, ok := m["image_input_mappings"]; ok {
+		if e = setImageMappings(cfg, raw); e != nil {
+			return nil, e
+		}
 	}
 	if allow, ok := m["allowed_tools"]; ok {
 		if list(allow) == nil {
@@ -344,7 +472,8 @@ func (s *Service) connectors(r *http.Request, p string, m M) (any, error) {
 		}
 	}
 	for k, v := range obj(m["tool_permissions"]) {
-		if !slices.ContainsFunc(list(cfg["tools"]), func(t any) bool { return obj(t)["name"] == k }) || v != "ask" && v != "allow" && v != "changes" {
+		def := connectorTool(cfg, k)
+		if def == nil || def["confirm_required"] == true && v == "allow" || v != "ask" && v != "allow" && v != "changes" {
 			return nil, errors.New("工具权限无效，请刷新工具列表")
 		}
 		obj(cfg["tool_permissions"])[k] = v
@@ -366,6 +495,9 @@ func webSearch(ctx context.Context, cfg, h M, query string) ([]M, error) {
 		return nil, invalidServer
 	}
 	q := url.Values{"q": {query}, "format": {"json"}}
+	if cfg["images_enabled"] == true {
+		q.Set("categories", "general,images")
+	}
 	u.RawQuery = q.Encode()
 	req, e := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
 	if e != nil {
@@ -396,7 +528,24 @@ func webSearch(ctx context.Context, cfg, h M, query string) ([]M, error) {
 		if key := strings.TrimPrefix(str(h, "Authorization"), "Bearer "); key != "" && strings.Contains(encode(v), key) {
 			continue
 		}
-		out = append(out, M{"filename": str(v, "title"), "url": link.String(), "text": str(v, "content"), "citationId": len(out) + 1, "chunkId": randomID()})
+		entry := M{
+			"filename":   str(v, "title"),
+			"url":        link.String(),
+			"text":       str(v, "content"),
+			"citationId": len(out) + 1,
+			"chunkId":    randomID(),
+		}
+		if cfg["images_enabled"] == true {
+			for _, key := range []string{"thumbnail_src", "thumbnail", "img_src"} {
+				raw := str(v, key)
+				if strings.HasPrefix(raw, "data:image/") || strings.HasPrefix(raw, "https://") ||
+					strings.HasPrefix(raw, "http://") {
+					entry["_thumbnail"] = raw
+					break
+				}
+			}
+		}
+		out = append(out, entry)
 		if len(out) >= 5 {
 			break
 		}

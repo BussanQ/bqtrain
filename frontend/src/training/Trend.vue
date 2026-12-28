@@ -6,6 +6,9 @@ import { CanvasRenderer } from 'echarts/renderers'
 import { DataZoomComponent, GridComponent, TooltipComponent, LegendComponent } from 'echarts/components'
 import { ChartSpline, Download, Maximize2, Minimize2 } from 'lucide-vue-next'
 import { saveText } from '../api'
+import CurveSettings from './CurveSettings.vue'
+import { curves, windowStart, defaultCurves } from './curve'
+import { label as translateUI } from '../words'
 import { csv, fmt, metricLabel, type MetricMap, type Point } from './metrics'
 
 use([LineChart, CanvasRenderer, DataZoomComponent, GridComponent, TooltipComponent, LegendComponent])
@@ -14,39 +17,62 @@ const props = defineProps<{
   label?: string
   compare?: MetricMap
   compareLabel?: string
+  evaluation?: number
+  loadingHistory?: boolean
+  incomplete?: boolean
   name: string
 }>()
 const key = ref('loss')
-const smooth = ref(false)
+const settings = ref(defaultCurves())
 const large = ref(false)
 const keys = computed(() => [...new Set([...Object.keys(props.data), ...Object.keys(props.compare || {})])])
-const active = computed(() => (keys.value.includes(key.value) ? key.value : keys.value[0]))
+const active = computed(() => (keys.value.includes(key.value) ? key.value : keys.value[0] || ''))
 const chartNode = ref<HTMLDivElement>()
 let chart: ECharts | undefined
 let resize: ResizeObserver | undefined
 let theme: MutationObserver | undefined
 
-function line(data: Point[]) {
-  if (!smooth.value) return data
-  let previous = data[0]?.[1] || 0
-  return data.map(([x, y]) => [x, (previous = previous * 0.8 + y * 0.2)])
+function metricTitle(name: string) {
+  if (name.startsWith('rewards.')) return translateUI('奖励') + ' · ' + name.slice(8)
+  return translateUI(metricLabel(name))
 }
-const lines = computed(() => {
+const sources = computed(() => {
   const k = active.value
   if (!k) return []
   const rows: { name: string; data: Point[] }[] = []
   if (props.data[k]?.length)
-    rows.push({ name: props.compare ? 'A · ' + (props.label || '当前记录') : metricLabel(k), data: props.data[k] })
-  if (props.compare?.[k]?.length)
-    rows.push({ name: 'B · ' + (props.compareLabel || '对照记录'), data: props.compare[k] })
-  else if (k === 'loss' && !props.compare && props.data.eval_loss?.length)
-    rows.push({ name: '验证损失', data: props.data.eval_loss })
+    rows.push({
+      name: props.compare ? 'A · ' + (props.label || translateUI('当前记录')) : metricTitle(k),
+      data: props.data[k],
+    })
+  if (props.compare) {
+    if (props.compare[k]?.length)
+      rows.push({ name: 'B · ' + (props.compareLabel || translateUI('对照记录')), data: props.compare[k] })
+  } else {
+    const overlay: Record<string, string> = {
+      loss: 'eval_loss',
+      reward: 'eval_reward',
+      chosen_reward: 'rejected_reward',
+      kl: 'eval_kl',
+      completion_length: 'eval_completion_length',
+    }
+    const second = overlay[k]
+    if (second && props.data[second]?.length) rows.push({ name: metricTitle(second), data: props.data[second] })
+  }
   return rows
 })
+const start = computed(() => windowStart(props.data, props.compare, settings.value.window))
+const view = computed(() => curves(active.value, sources.value, settings.value, start.value))
+const lines = computed(() =>
+  view.value.lines.map((item) => ({
+    ...item,
+    name: item.name + (item.style === 'mean' ? ' · ' + translateUI('平均') : item.style === 'ema' ? ' · EMA' : ''),
+  }))
+)
 function draw(reset = false) {
   const node = chartNode.value
   if (!node || !chart) return
-  if (!lines.value.length) {
+  if (!view.value.visible) {
     chart.clear()
     return
   }
@@ -56,17 +82,29 @@ function draw(reset = false) {
     border = color('--border'),
     fg = color('--text')
   const colors = [color('--accent'), color('--ft-orange')]
+  const { axis, limit } = view.value
   const series = lines.value.map((l, i) => ({
+    id: String(i) + '-' + l.style,
     type: 'line',
     name: l.name,
-    data: line(l.data),
-    showSymbol: l.data.length < 30,
+    data: l.data.map(([step, value]) => [
+      step,
+      axis.log && value <= 0 ? null : limit !== undefined ? Math.min(limit, value) : value,
+      value,
+    ]),
+    dimensions: ['step', 'display', 'value'],
+    encode: { x: 0, y: 1, tooltip: [2] },
+    showSymbol: l.style !== 'mean' && l.data.length < 30,
     symbol: 'circle',
     symbolSize: l.data.length < 3 ? 7 : 4,
     sampling: 'lttb',
     smooth: false,
-    lineStyle: { width: 2 },
-    color: colors[i],
+    lineStyle: {
+      width: l.style === 'mean' ? 1.5 : 2,
+      type: l.style === 'mean' ? 'dashed' : 'solid',
+      opacity: l.style === 'raw' && lines.value.some((v) => v.style === 'ema') ? 0.42 : 1,
+    },
+    color: colors[l.color],
     areaStyle: lines.value.length === 1 ? { color: colors[0], opacity: 0.06 } : undefined,
     emphasis: { focus: 'series' },
   }))
@@ -94,7 +132,7 @@ function draw(reset = false) {
         axisPointer: { label: { formatter: 'Step {value}' } },
       },
       yAxis: {
-        type: 'value',
+        type: axis.log ? 'log' : 'value',
         scale: true,
         splitNumber: 4,
         axisLabel: { color: muted, hideOverlap: true, fontSize: 11, formatter: (x: number) => fmt(x, 4) },
@@ -122,7 +160,8 @@ onMounted(() => {
   theme = new MutationObserver(() => draw())
   theme.observe(document.documentElement, { attributeFilter: ['class', 'data-theme', 'style'] })
 })
-watch([lines, smooth], () => draw())
+watch(lines, () => draw())
+watch([() => settings.value.window, () => view.value.axis.log, () => view.value.axis.clip], () => draw(true))
 watch([active, () => props.name], () => draw(true))
 onUnmounted(() => {
   resize?.disconnect()
@@ -139,15 +178,11 @@ onUnmounted(() => {
         训练曲线
       </h3>
       <div class="ft-row">
-        <label class="ft-check">
-          <input v-model="smooth" type="checkbox" />
-          指数平滑
-        </label>
         <button
           type="button"
           class="icon"
           title="导出原始指标 CSV"
-          :disabled="!Object.keys(data).length"
+          :disabled="incomplete || loadingHistory || !Object.keys(data).length"
           @click="saveText(name + '.csv', csv(data))"
         >
           <Download :size="15" />
@@ -157,24 +192,39 @@ onUnmounted(() => {
         </button>
       </div>
     </div>
+    <CurveSettings v-model="settings" />
+    <p class="ft-note" v-if="loadingHistory">正在读取较早的训练指标…</p>
     <div v-if="keys.length" class="ft-pills">
       <button v-for="k in keys" :key="k" :class="{ active: active === k }" @click="key = k">
-        {{ metricLabel(k) }}
+        {{ metricTitle(k) }}
       </button>
     </div>
     <div v-if="lines.length" class="ft-wrap legend">
       <div v-for="(l, i) in lines" :key="i" class="ft-row">
-        <i :class="{ second: i === 1 }" />
+        <i :class="{ second: l.color === 1, mean: l.style === 'mean', ema: l.style === 'ema' }" />
         <span class="truncate" :title="l.name">{{ l.name }}</span>
-        <strong>{{ smooth ? '原值 ' : '' }}{{ fmt(l.data.at(-1)?.[1], 6) }}</strong>
+        <strong>{{ fmt(l.value, 6) }}</strong>
       </div>
     </div>
     <div class="graph" :class="{ large }">
       <div ref="chartNode" class="plot" />
-      <div v-if="!lines.length" class="empty">暂无记录的指标</div>
+      <div v-if="!view.visible" class="empty">
+        {{ view.omitted ? '当前范围内没有可用的正值' : keys.length ? '当前范围内没有记录' : '暂无记录的指标' }}
+      </div>
     </div>
+    <p v-if="view.omitted || view.clipped" class="ft-note">
+      对数轴跳过 {{ view.omitted }} 个点 · 裁剪 {{ view.clipped }} 个点
+      <span v-if="view.clipped">· 上限 {{ fmt(view.limit, 6) }}</span>
+    </p>
+    <p class="ft-note" v-if="active === 'loss' && !compare && evaluation != null && !data.eval_loss?.length">
+      {{
+        evaluation > 0
+          ? '正在等待首次评估，达到评估间隔后显示验证损失。'
+          : '未配置评估。指定验证集和评估间隔可追踪验证损失。'
+      }}
+    </p>
     <div v-if="lines.length" class="ft-split ft-note">
-      <span>横轴为训练步数 · Ctrl + 滚轮缩放{{ smooth ? ' · 平滑系数 0.8' : '' }}</span>
+      <span>横轴为训练步数 · Ctrl + 滚轮缩放</span>
       <button class="ft-link" @click="chart?.dispatchAction({ type: 'dataZoom', start: 0, end: 100 })">
         恢复范围
       </button>
@@ -199,6 +249,18 @@ onUnmounted(() => {
   background: var(--accent);
   border-radius: 50%;
   flex: none;
+}
+.legend {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.legend i.ema {
+  border-radius: 2px;
+}
+.legend i.mean {
+  height: 2px;
+  width: 14px;
+  border-radius: 0;
 }
 .legend i.second {
   background: var(--ft-orange);

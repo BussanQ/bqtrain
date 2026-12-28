@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
+import { diagnostic } from '../words'
+import SharePreview from './SharePreview.vue'
 import {
   computed,
   defineAsyncComponent,
@@ -51,7 +54,7 @@ import {
   type RunDetail,
 } from './metrics'
 import { deployment } from './media'
-import { getDetail } from './records'
+import { getDetail, chatArtifact, modelChatParams } from './records'
 import { localLoraId, type Adapter } from './exporting'
 import { enc, message } from './session'
 import Samples from './Samples.vue'
@@ -100,16 +103,7 @@ const available = computed(() => rows.value.filter((item) => item.id !== selecte
 const statusNames = computed(() => [...new Set(rows.value.map((r) => r.status))])
 const artifact = computed(() => run.value?.artifact_path || run.value?.output_dir)
 const runAPI = (r: Run) => '/api/train/' + (r.diffusion ? 'diffusion/' : '') + 'runs/' + enc(r.id)
-const canPreview = computed(
-  () =>
-    !run.value?.diffusion &&
-    !config.value.is_embedding &&
-    !config.value.is_decision &&
-    !config.value.is_dataset_image &&
-    !config.value.is_dataset_audio &&
-    !!artifact.value &&
-    !!run.value?.artifacts_available
-)
+const canPreview = computed(() => !!chatArtifact(d.value))
 const percent = computed(() => pct(run.value?.final_step, run.value?.total_steps))
 const allowExport = computed(
   () =>
@@ -389,11 +383,9 @@ async function previewImage() {
   }
 }
 function sendToChat(compare = false) {
-  if (!run.value || !artifact.value) return
-  const params: Record<string, string> = { model: artifact.value, new: '1' }
-  if (config.value.training_type !== 'Full Finetuning') params.is_lora = '1'
-  if (compare) params.compare = run.value.model_name
-  navigate('chat', params)
+  if (!d.value) return
+  const params = modelChatParams(d.value, compare)
+  if (params) navigate('chat', params)
 }
 function exportRun() {
   if (!run.value) return
@@ -458,7 +450,7 @@ async function beginRename() {
             <select v-model="status" aria-label="训练状态">
               <option value="">全部状态</option>
               <option value="resumable">可恢复</option>
-              <option v-for="v in statusNames" :key="v" :value="v">{{ phases[v] || v }}</option>
+              <option v-for="v in statusNames" :key="v" :value="v">{{ translateUI(phases[v] || v) }}</option>
             </select>
           </div>
           <small>已显示 {{ visible.length }} 条 · 最新在前</small>
@@ -473,7 +465,9 @@ async function beginRename() {
             <div class="ft-row">
               <component :is="item.diffusion ? Image : FlaskConical" :size="15" />
               <strong class="truncate ft-rest" :title="title(item)">{{ title(item) }}</strong>
-              <span class="phase" :class="color(item.status)">{{ phases[item.status] || item.status }}</span>
+              <span class="phase" :class="color(item.status)">
+                {{ translateUI(phases[item.status] || item.status) }}
+              </span>
             </div>
             <small class="truncate">{{ date(item.started_at) }} · {{ item.final_step || 0 }} 步</small>
             <div class="ft-split ft-note">
@@ -539,7 +533,14 @@ async function beginRename() {
             </div>
             <div v-else class="ft-row">
               <h2 class="truncate ft-rest" :title="title(run)">{{ title(run) }}</h2>
-              <span class="phase" :class="color(run.status)">{{ phases[run.status] || run.status }}</span>
+              <span class="phase" :class="color(run.status)">
+                {{ translateUI(phases[run.status] || run.status) }}
+              </span>
+              <SharePreview
+                :run="run.id"
+                :chat="!run.diffusion && !!run.artifacts_available"
+                :checkpoint="!!run.can_resume"
+              />
               <button v-if="run.status !== 'running'" class="icon" title="重命名" @click="beginRename">
                 <Pencil :size="15" />
               </button>
@@ -618,7 +619,8 @@ async function beginRename() {
               <template v-if="run.drafter">
                 <dt>草稿模型</dt>
                 <dd>
-                  {{ run.drafter.strategy.toUpperCase() }} · {{ phases[run.drafter.status] || run.drafter.status }}
+                  {{ run.drafter.strategy.toUpperCase() }} ·
+                  {{ translateUI(phases[run.drafter.status] || run.drafter.status) }}
                 </dd>
                 <template v-if="run.drafter.path">
                   <dt>草稿损失</dt>
@@ -645,7 +647,7 @@ async function beginRename() {
                 <dd>{{ fmt(d.metrics.final_num_tokens) }}</dd>
               </template>
             </dl>
-            <p v-if="run.error_message" class="ft-error">{{ run.error_message }}</p>
+            <p v-if="run.error_message" class="ft-error">{{ diagnostic(run.error_message) }}</p>
             <p v-if="run.resume_blocked_reason" class="ft-warn">{{ run.resume_blocked_reason }}</p>
             <div class="ft-wrap">
               <button v-if="run.status === 'running'" class="primary" @click="navigate('train')">
@@ -689,10 +691,11 @@ async function beginRename() {
             v-if="
               run.artifacts_available &&
               config.is_decision &&
-              ['clef', 'clef_checkpoint'].includes(String(config.decision_head))
+              ['clef', 'clef_checkpoint', 'laya', 'd1'].includes(String(config.decision_head))
             "
             :key="run.id"
             :job="run.id"
+            :layout="String(config.decision_head)"
           />
           <section v-if="available.length" class="panel ft-column">
             <div class="ft-row">

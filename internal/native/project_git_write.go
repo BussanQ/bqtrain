@@ -17,16 +17,20 @@ var (
 )
 
 func safeGitURL(addr string) bool {
-	if len(addr) == 0 || len(addr) > 4096 || strings.ContainsAny(addr, "\\?#") || strings.IndexFunc(addr, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+	if len(addr) == 0 || len(addr) > 4096 || strings.ContainsAny(addr, "\\?#") ||
+		strings.IndexFunc(addr, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
 		return false
 	}
 	if !strings.Contains(addr, "://") {
 		host, path, ok := strings.Cut(addr, ":")
 		user, server, login := strings.Cut(host, "@")
-		return ok && login && projectGitRemote.MatchString(user) && projectGitRemote.MatchString(server) && len(path) > 0 && !strings.HasPrefix(path, ":")
+		return ok && login && projectGitRemote.MatchString(user) && projectGitRemote.MatchString(server) &&
+			len(path) > 0 &&
+			!strings.HasPrefix(path, ":")
 	}
 	u, e := url.Parse(addr)
-	if e != nil || u.Hostname() == "" || strings.HasPrefix(u.Hostname(), "-") || u.Path == "" || strings.IndexFunc(u.Path, unicode.IsControl) >= 0 {
+	if e != nil || u.Hostname() == "" || strings.HasPrefix(u.Hostname(), "-") || u.Path == "" ||
+		strings.IndexFunc(u.Path, unicode.IsControl) >= 0 {
 		return false
 	}
 	if u.User != nil {
@@ -251,7 +255,11 @@ func (s *Service) discardGit(g *projectRepo, id string, m M) (M, error) {
 func (s *Service) restoreGit(g *projectRepo, id string, m M) (M, error) {
 	saved := str(m, "saved")
 	var known bool
-	if !projectGitSHA.MatchString(saved) || s.db.QueryRow("SELECT 1 FROM bq_git_saved WHERE project_id=? AND head=? AND identity=? AND sha=?", id, g.head, g.identity, saved).Scan(&known) != nil || !known {
+	if !projectGitSHA.MatchString(saved) ||
+		s.db.QueryRow("SELECT 1 FROM bq_git_saved WHERE project_id=? AND head=? AND identity=? AND sha=?", id, g.head, g.identity, saved).
+			Scan(&known) !=
+			nil ||
+		!known {
 		return nil, errors.New("该备份不属于当前项目或分支已改变")
 	}
 	if e := g.run("stash", "apply", "--index", saved); e != nil {
@@ -298,7 +306,14 @@ func (s *Service) addGitWorktree(g *projectRepo, p M, name string) (M, error) {
 		return nil, errGitBranch
 	}
 	title := []rune(str(p, "name") + " (" + name + ")")
-	created, e := s.createProject(M{"name": string(title[:min(len(title), 200)]), "instructions": p["instructions"], "memoryMode": p["memoryMode"], "mcpServerIds": p["mcpServerIds"]})
+	created, e := s.createProject(
+		M{
+			"name":         string(title[:min(len(title), 200)]),
+			"instructions": p["instructions"],
+			"memoryMode":   p["memoryMode"],
+			"mcpServerIds": p["mcpServerIds"],
+		},
+	)
 	if e != nil {
 		return nil, e
 	}
@@ -388,11 +403,7 @@ func (s *Service) writeGit(g *projectRepo, p M, operation string, m M) (any, err
 			e = g.run("config", "--local", "user.email", email)
 		}
 	case "POST git/draft":
-		paths, _, err := g.paths(m)
-		if err != nil {
-			return nil, err
-		}
-		return M{"text": "更新 " + strings.Join(paths, "、")}, nil
+		return g.draftSummary(m)
 	case "POST git/commit":
 		e = g.commit(m)
 	case "POST git/undo-commit":

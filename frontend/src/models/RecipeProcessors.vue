@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { ref } from 'vue'
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-vue-next'
 import CatalogDialog from './CatalogDialog.vue'
@@ -97,7 +98,7 @@ function save() {
         </div>
         <RecipeJson v-else v-model="items[i]" />
       </section>
-      <div v-if="error" class="error-box">{{ error }}</div>
+      <div v-if="error" class="error-box">{{ translateUI(error) }}</div>
     </form>
     <template #footer>
       <button @click="emit('close')">取消</button>

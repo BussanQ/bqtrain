@@ -57,6 +57,12 @@ func serveMedia(w http.ResponseWriter, r *http.Request, name, contentType string
 
 func (s *Service) mediaCollection(w http.ResponseWriter, r *http.Request, kind, path string, m M) (any, error) {
 	id, action, _ := strings.Cut(path, "/")
+	if kind == "audio" && id == "group" {
+		return s.audioGroup(w, r, action)
+	}
+	if kind == "audio" && action == "source/file" && (r.Method == "GET" || r.Method == "HEAD") {
+		return s.audioSource(w, r, id)
+	}
 	if path == "" {
 		switch r.Method {
 		case "POST":
@@ -98,6 +104,28 @@ func (s *Service) mediaCollection(w http.ResponseWriter, r *http.Request, kind, 
 	}
 	if path == "import" && r.Method == "POST" && (kind == "image" || kind == "video" || kind == "audio") {
 		return s.importMedia(r, kind)
+	}
+	if action == "transcribe" && r.Method == "POST" && (kind == "input" || kind == "voice" || kind == "audio") {
+		engine := s.selectedMedia("stt")
+		if engine.id == "" {
+			return nil, errors.New("请先在音频工作区选用本机转写模型")
+		}
+		ctx, stop, e := s.mediaTask(r.Context(), "", "")
+		if e != nil {
+			return nil, e
+		}
+		defer stop()
+		field := map[string]string{"input": "input_id", "audio": "clip_id", "voice": "voice_id"}[kind]
+		wave, _, e := s.soundSource(M{field: id})
+		if e != nil {
+			return nil, e
+		}
+		return s.recognize(
+			ctx,
+			wave,
+			M{"engine": engine.family, "model": engine.id, "load_id": engine.token, "language": str(m, "language")},
+			nil,
+		)
 	}
 	if action == "" {
 		switch r.Method {
@@ -201,6 +229,14 @@ func (s *Service) importMedia(r *http.Request, kind string) (M, error) {
 		if err != nil {
 			return nil, err
 		}
+		if mediaBinary("ffmpeg") == "" || mediaBinary("ffprobe") == "" {
+			dst := filepath.Join(dir, "input.mp4")
+			info, e := s.videoCodec(ctx, src, dst, "mp4", nil)
+			if e != nil {
+				return nil, e
+			}
+			return s.saveEncodedVideo(ctx, base, info, dst)
+		}
 		if _, err = probeMediaVideo(ctx, dir, src); err != nil {
 			return nil, err
 		}
@@ -214,6 +250,13 @@ func (s *Service) importMedia(r *http.Request, kind string) (M, error) {
 }
 
 func (s *Service) saveMediaVideo(ctx context.Context, meta M, dir, path string) (M, error) {
+	if mediaBinary("ffprobe") == "" {
+		info, e := s.videoCodec(ctx, path, "", "probe", nil)
+		if e != nil {
+			return nil, e
+		}
+		return s.saveEncodedVideo(ctx, meta, info, path)
+	}
 	raw, err := probeMediaVideo(ctx, dir, path)
 	if err != nil {
 		return nil, err
@@ -227,7 +270,13 @@ func (s *Service) saveMediaVideo(ctx context.Context, meta M, dir, path string) 
 	return s.saveMedia(ctx, "video", meta, f)
 }
 
-func (s *Service) mediaVideoTool(w http.ResponseWriter, r *http.Request, action string, src io.Reader, meta, m M) (any, error) {
+func (s *Service) mediaVideoTool(
+	w http.ResponseWriter,
+	r *http.Request,
+	action string,
+	src io.Reader,
+	meta, m M,
+) (any, error) {
 	q := r.URL.Query()
 	if !((action == "frame" || action == "export") && r.Method == "GET" || action == "audio-input" && r.Method == "POST") {
 		return nil, errMediaRoute
@@ -249,6 +298,7 @@ func (s *Service) mediaVideoTool(w http.ResponseWriter, r *http.Request, action 
 	duration := mediaFloat(meta, "duration_s", 0)
 	args := []string{}
 	ext, mime := "", ""
+	options := M{}
 	switch action {
 	case "frame":
 		t, err := strconv.ParseFloat(q.Get("at"), 64)
@@ -256,6 +306,7 @@ func (s *Service) mediaVideoTool(w http.ResponseWriter, r *http.Request, action 
 			return nil, errors.New("请选择视频范围内的帧时间")
 		}
 		t = min(t, max(0, duration-1/max(1, mediaFloat(meta, "fps", 30))))
+		options["start"] = t
 		ext, mime = ".png", "image/png"
 		args = []string{"-ss", fmt.Sprintf("%.6f", t), "-frames:v", "1", "-an"}
 		if q.Has("max_px") {
@@ -263,15 +314,37 @@ func (s *Service) mediaVideoTool(w http.ResponseWriter, r *http.Request, action 
 			if e != nil || size < 1 || size > 2048 {
 				return nil, errors.New("预览尺寸无效")
 			}
-			args = append(args, "-vf", fmt.Sprintf("scale=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease", size, size))
+			options["max_px"] = size
+			args = append(
+				args,
+				"-vf",
+				fmt.Sprintf("scale=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease", size, size),
+			)
 		}
 	case "audio-input":
 		start, end := mediaFloat(m, "start_s", 0), mediaFloat(m, "end_s", duration)
 		if start < 0 || end <= start || end > duration+0.001 {
 			return nil, errors.New("音频截取范围无效")
 		}
+		options["start"], options["end"] = start, end
 		ext, mime = ".wav", "audio/wav"
-		args = []string{"-ss", fmt.Sprintf("%.6f", start), "-t", fmt.Sprintf("%.6f", end-start), "-map", "0:a:0", "-vn", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "24000", "-fs", strconv.Itoa(mediaSoundMax + 65536)}
+		args = []string{
+			"-ss",
+			fmt.Sprintf("%.6f", start),
+			"-t",
+			fmt.Sprintf("%.6f", end-start),
+			"-map",
+			"0:a:0",
+			"-vn",
+			"-acodec",
+			"pcm_s16le",
+			"-ac",
+			"1",
+			"-ar",
+			"24000",
+			"-fs",
+			strconv.Itoa(mediaSoundMax + 65536),
+		}
 	case "export":
 		switch q.Get("format") {
 		case "gif":
@@ -279,14 +352,36 @@ func (s *Service) mediaVideoTool(w http.ResponseWriter, r *http.Request, action 
 			args = []string{"-vf", "fps=12,scale='min(640,iw)':-1:flags=lanczos", "-loop", "0", "-an"}
 		case "webm":
 			ext, mime = ".webm", "video/webm"
-			args = []string{"-c:v", "libvpx-vp9", "-deadline", "good", "-cpu-used", "4", "-crf", "32", "-b:v", "0", "-c:a", "libopus"}
+			args = []string{
+				"-c:v",
+				"libvpx-vp9",
+				"-deadline",
+				"good",
+				"-cpu-used",
+				"4",
+				"-crf",
+				"32",
+				"-b:v",
+				"0",
+				"-c:a",
+				"libopus",
+			}
 		default:
 			return nil, errors.New("可导出 GIF 或 WebM")
 		}
 		args = append(args, "-fs", strconv.Itoa(mediaVideoMax+65536))
 	}
 	dst := filepath.Join(dir, "clip"+ext)
-	if err = ffmpegMedia(ctx, dir, input, append(args, dst)...); err != nil {
+	if mediaBinary("ffmpeg") == "" {
+		op := action
+		if op == "export" {
+			op = q.Get("format")
+		}
+		_, err = s.videoCodec(ctx, input, dst, op, options)
+	} else {
+		err = ffmpegMedia(ctx, dir, input, append(args, dst)...)
+	}
+	if err != nil {
 		return nil, err
 	}
 	if action == "audio-input" {
@@ -387,5 +482,8 @@ func (s *Service) trimMedia(ctx context.Context, m M) (M, error) {
 		return nil, errors.New("选定的音频过短")
 	}
 	wav.pcm = wav.pcm[first:last]
+	if err = wav.adjustLevels(ctx, m); err != nil {
+		return nil, err
+	}
 	return s.saveAudioInput(ctx, "片段-"+str(meta, "name"), wav)
 }

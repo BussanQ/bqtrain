@@ -1,4 +1,8 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
+import TrainingHub from './TrainingHub.vue'
+import { user } from '../web'
+import { repositoryName } from './catalog'
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import {
   Columns3,
@@ -10,7 +14,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-vue-next'
-import { api, confirmAction, navigate, notify } from '../api'
+import { api, confirmAction, navigate, notify, canManageHost } from '../api'
 import {
   dataName,
   formats,
@@ -55,6 +59,7 @@ interface Split {
   dataset: string
   config: string
   split: string
+  total_rows?: number
 }
 interface Cached {
   repo_id: string
@@ -63,11 +68,21 @@ interface Cached {
   partial?: boolean
 }
 const props = defineProps<{ form: TrainForm }>()
+const emit = defineEmits<{ rows: [count: number]; uploading: [busy: boolean] }>()
+const uploading = new Set<string>()
+function uploadState(target: string, busy: boolean) {
+  if (busy) uploading.add(target)
+  else uploading.delete(target)
+  emit('uploading', uploading.size > 0)
+}
+function uploaded(item: { path: string; label: string; rows?: number }) {
+  local.value = [item, ...local.value.filter((v) => item.path !== v.path)]
+}
 const f = computed(() => props.form)
 const p = computed(() => f.value.p)
 const objective = computed(() => f.value.objective)
 const sources: Record<Source, string> = { hub: 'Hugging Face', local: '本地数据', s3: 'Amazon S3' }
-const local = ref<{ label: string; path: string }[]>([])
+const local = ref<{ label: string; path: string; rows?: number }[]>([])
 const cached = ref<Cached[]>([])
 const choices = ref<Split[]>([])
 const selectedCached = computed(() => cached.value.find((c) => c.repo_id === p.value.hf_dataset))
@@ -130,7 +145,7 @@ function resetSource() {
 }
 function setRepo(value: string) {
   resetSource()
-  p.value.hf_dataset = value
+  p.value.hf_dataset = value.startsWith('https://') ? repositoryName(value, 'datasets') || value : value
   const cache = selectedCached.value
   if (cache) p.value.dataset_local_path = cache.load_cache_path || cache.cache_path || ''
 }
@@ -147,12 +162,48 @@ watch(
   () => [
     props.form,
     dataName(f.value),
+    p.value.dataset_local_path,
     p.value.subset,
     p.value.train_split,
     f.value.mode,
     p.value.dataset_streaming,
+    f.value.hfToken,
   ],
   clearResult
+)
+const knownRows = computed(() => {
+  const params = p.value
+  if (f.value.source === 'local') {
+    let rows = 0
+    const inputs = new Set(params.local_datasets.map((x) => x.trim()).filter(Boolean))
+    for (const file of inputs) {
+      const known =
+        local.value.find((item) => item.path === file)?.rows ??
+        (file === params.local_datasets[0] ? inspected.value?.total_rows : undefined)
+      if (known === undefined || !Number.isSafeInteger(known) || known < 0) return
+      rows += known
+    }
+    return rows
+  }
+  if (f.value.source === 'hub' && !params.dataset_streaming) {
+    const matches = choices.value.filter(
+      (v) => (!params.subset || params.subset === v.config) && params.train_split === v.split
+    )
+    return inspected.value?.total_rows ?? (matches.length === 1 ? matches[0].total_rows : undefined)
+  }
+})
+watch(
+  () => [
+    knownRows.value,
+    props.form.p.train_split,
+    props.form.p.subset,
+    props.form.p.dataset_local_path,
+    props.form.p.local_datasets.join('\0'),
+  ],
+  () => {
+    if (knownRows.value && Number.isSafeInteger(knownRows.value)) emit('rows', knownRows.value)
+  },
+  { immediate: true }
 )
 onMounted(async () => {
   await Promise.allSettled([
@@ -170,13 +221,15 @@ async function queryOptions() {
   splitError.value = ''
   const path = p.value.dataset_streaming ? '' : p.value.dataset_local_path
   try {
-    const result = await api<{ splits: Split[] }>(
+    const result = await api<{ splits: Split[]; repo_id?: string }>(
       '/api/hub/datasets/' + (path ? 'local' : 'hub') + '-options',
       { dataset_name: p.value.hf_dataset.trim(), local_path: path || undefined },
       'POST',
       headers(f.value.hfToken)
     )
     if (v !== version) return
+    if (!path && !p.value.hf_dataset.includes('/') && result.repo_id && repositoryName(result.repo_id, 'datasets'))
+      p.value.hf_dataset = result.repo_id
     choices.value = result.splits
     if (!choices.value.length) splitError.value = '没有可列出的分片，请填写分片名称。'
     else {
@@ -236,7 +289,9 @@ async function suggest() {
   const v = version
   if (
     !(await confirmAction(
-      '服务会将前几行样本交给辅助模型推断列角色，可能需要下载模型。将替换当前映射。',
+      canManageHost()
+        ? '使用最多五行样本推断列角色并替换当前映射。若没有已加载的模型，将尝试下载约 397 MB 的 Qwen3 辅助模型，在本机处理样本。'
+        : '使用最多五行样本在服务端推断列角色，将替换当前映射。',
       '生成列映射？'
     )) ||
     v !== version
@@ -248,6 +303,7 @@ async function suggest() {
     const a = await api<Suggestion>(
       '/api/hub/datasets/ai-assist-mapping',
       {
+        allow_helper: canManageHost(),
         columns: r.columns,
         samples: r.preview_samples?.slice(0, 5) || [],
         dataset_name: dataName(f.value),
@@ -291,7 +347,7 @@ const cell = (value: unknown) =>
     </div>
     <div class="ft-tabs stretch">
       <button v-for="(name, key) in sources" :key="key" :class="{ active: f.source === key }" @click="choose(key)">
-        {{ name }}
+        {{ translateUI(name) }}
       </button>
     </div>
     <template v-if="f.source === 'hub'">
@@ -317,7 +373,15 @@ const cell = (value: unknown) =>
           </button>
         </div>
       </div>
-      <p v-if="splitError" class="ft-warn">{{ splitError }}</p>
+      <TrainingHub kind="datasets" :token="f.hfToken" @choose="setRepo($event.id)" />
+      <div
+        v-if="user && !user.owner && !p.dataset_local_path && repositoryName(p.hf_dataset, 'datasets')"
+        class="ft-warn"
+      >
+        成员需要先将数据集下载到自己的工作区。
+        <button class="ft-link" @click="navigate('data', { dataset: p.hf_dataset })">打开数据集详情</button>
+      </div>
+      <p v-if="splitError" class="ft-warn">{{ translateUI(splitError) }}</p>
       <div class="ft-grid">
         <label class="ft-label">
           子集
@@ -360,6 +424,8 @@ const cell = (value: unknown) =>
       v-else-if="f.source === 'local'"
       :model-value="p.local_datasets"
       @update:model-value="setTrainingFiles"
+      @uploaded="uploaded"
+      @busy="uploadState('training', $event)"
       :options="local"
       title="训练文件"
     />
@@ -422,7 +488,13 @@ const cell = (value: unknown) =>
         <small>验证损失未改善的允许次数，0 关闭。</small>
       </label>
       <div v-if="p.eval_steps > 0 && f.source === 'local'" class="ft-wide">
-        <FilePaths v-model="p.local_eval_datasets" :options="local" title="验证文件" />
+        <FilePaths
+          v-model="p.local_eval_datasets"
+          :options="local"
+          title="验证文件"
+          @uploaded="uploaded"
+          @busy="uploadState('evaluation', $event)"
+        />
       </div>
     </div>
   </section>
@@ -463,7 +535,7 @@ const cell = (value: unknown) =>
           {{ inspected.is_audio ? '音频' : '图像' }}
         </span>
       </div>
-      <p v-if="inspected.warning" class="ft-warn">{{ inspected.warning }}</p>
+      <p v-if="inspected.warning" class="ft-warn">{{ translateUI(inspected.warning) }}</p>
       <p v-if="inspected.requires_manual_mapping && showMap" class="ft-warn">
         自动识别需要补充信息，请核对下方列映射。
       </p>
@@ -498,7 +570,7 @@ const cell = (value: unknown) =>
     <label v-else class="ft-label">
       格式
       <select v-model="p.format_type">
-        <option v-for="(label, key) in formats" :key="key" :value="key">{{ label }}</option>
+        <option v-for="(label, key) in formats" :key="key" :value="key">{{ translateUI(label) }}</option>
       </select>
     </label>
     <template v-if="showMap">
@@ -532,7 +604,9 @@ const cell = (value: unknown) =>
             <select v-model="f.mapping[column]" :aria-label="column + ' 的角色'">
               <option :value="undefined" disabled>选择角色</option>
               <option value="">忽略</option>
-              <option v-for="(label, role) in roles" :key="role" :value="role">{{ label }} · {{ role }}</option>
+              <option v-for="(label, role) in roles" :key="role" :value="role">
+                {{ translateUI(label) }} · {{ role }}
+              </option>
             </select>
             <button
               v-if="!inspected?.columns.includes(column)"

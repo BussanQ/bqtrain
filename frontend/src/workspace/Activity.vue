@@ -4,6 +4,9 @@ import { Bell, CheckCircle2, CircleAlert, Clock3, X } from 'lucide-vue-next'
 import { api, connected, engine, navigate, notify, route } from '../api'
 import { ActivityCursor, type ActivityPage, type TaskResult } from './activity'
 import { date } from './common'
+import { display } from '../display'
+import { sendNotice } from '../notices'
+import { label } from '../words'
 
 const open = ref(false),
   unread = ref(0),
@@ -21,7 +24,8 @@ function show() {
 }
 function visit(item?: TaskResult) {
   open.value = false
-  if (item?.threadId) navigate('chat', { thread: item.threadId })
+  if (item?.trainingJob) navigate('runs', { run: item.trainingJob, mode: item.media ? 'diffusion' : 'text' })
+  else if (item?.threadId) navigate('chat', { thread: item.threadId })
   else navigate('tasks', { tab: 'history' })
 }
 function outside(event: MouseEvent) {
@@ -60,15 +64,33 @@ watch(
       clearTimeout(timer)
     })
     const cursor = new ActivityCursor()
+    let trainingCursor = 'latest'
     async function read() {
       let wait = 30000
       try {
         const data = await api<ActivityPage>(
-          '/api/scheduled-tasks/runs' + (cursor.since === undefined ? '' : '?since=' + cursor.since)
+          '/api/scheduled-tasks/runs?training_cursor=' +
+            trainingCursor +
+            (cursor.since === undefined ? '' : '&since=' + cursor.since)
         )
         if (!alive || engine.value?.base !== base) return
         pending.value = data.activeRuns
         const updates = cursor.push(data)
+        if (data.trainingCursor !== undefined) trainingCursor = String(data.trainingCursor)
+        for (const run of data.training || []) {
+          const media = !!run.media
+          updates.push({
+            id: 'training-' + run.job,
+            trainingJob: run.job,
+            media,
+            taskTitle: media ? '媒体训练' : '模型训练',
+            taskNotify: 'all',
+            status: run.status === 'completed' ? 'succeeded' : 'failed',
+            finishedAt: run.finishedAt,
+          })
+          if (display.trainingNotifications) sendNotice(run.status, run.job, media)
+        }
+        updates.sort((a, b) => a.finishedAt - b.finishedAt)
         if (updates.length) {
           results.value = [...updates.reverse(), ...results.value].slice(0, 40)
           if (!open.value) {
@@ -77,13 +99,14 @@ watch(
             const first = updates[0]
             notify(
               updates.length > 1
-                ? updates.length + ' 项定时任务已结束'
-                : first.taskTitle + (first.status === 'failed' ? ' · 运行失败' : ' · 已完成'),
+                ? updates.length + ' 项任务已结束'
+                : (first.trainingJob ? label(first.taskTitle) : first.taskTitle) +
+                    (first.status === 'failed' ? ' · 运行失败' : ' · 已完成'),
               first.status === 'failed' ? 'error' : 'success'
             )
           }
         }
-        if (data.more) wait = 800
+        if (data.more || data.moreTraining) wait = 800
         else if (data.activeRuns || (data.nextRunAt && data.nextRunAt - data.now < 60000)) wait = 5000
       } catch {
         wait = 60000
@@ -119,7 +142,7 @@ watch(
           <CircleAlert v-if="r.status === 'failed'" class="danger" :size="16" />
           <CheckCircle2 v-else :size="16" class="positive" />
           <span class="truncate">
-            {{ r.taskTitle }}
+            {{ r.trainingJob ? label(r.taskTitle) : r.taskTitle }}
             <small class="truncate">
               {{ r.status === 'failed' ? r.error || '失败' : '已完成' }} · {{ date(r.finishedAt) }}
             </small>

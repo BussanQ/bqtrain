@@ -204,7 +204,7 @@ export function diffusion() {
     cond_cache_dir: '',
     compile_transformer: 'auto',
     enable_tf32: true,
-    base_precision: 'nf4',
+    base_precision: 'bf16',
     block_swap: null as 'off' | 'auto' | number | null,
     num_gpus: 1,
     ema_decay: 0,
@@ -344,6 +344,10 @@ export interface Plan {
 }
 export interface LocalModel {
   id: string
+  memory?: import('./catalog').Footprint
+  partial?: boolean
+  cache_path?: string
+  active_cache?: boolean
   load_id?: string
   model_id?: string
   display_name: string
@@ -370,6 +374,9 @@ export interface Family {
   supports_checkpoints: boolean
   supports_bucketing: boolean
   is_video: boolean
+  resolution_multiple?: number
+  frame_stride?: number
+  min_frames?: number
   vram_note: string
   note: string
   max_train_batch_size?: number
@@ -559,7 +566,8 @@ export const supportsRoles = (f: TrainForm) => ['text', 'vision', 'audio'].inclu
 export const quantEnabled = (f: TrainForm) => !isRL(f.objective) && ['text', 'vision'].includes(f.mode)
 export const force16Bit = (f: TrainForm) =>
   f.mode === 'embedding' ||
-  (f.mode === 'decision' && (f.p.decision_head === 'd1' || f.decisionLayout === 'laya' || !!f.p.model_subfolder))
+  (f.mode === 'decision' &&
+    (['d1', 'laya'].includes(f.p.decision_head) || f.decisionLayout === 'laya' || !!f.p.model_subfolder))
 export function canMask(f: TrainForm) {
   return (
     !isRL(f.objective) &&
@@ -594,6 +602,10 @@ export function trainPayload(f: TrainForm, includeSecrets = false): Json {
     return {
       ...compact({
         ...media,
+        start_request_id: includeSecrets ? id() : undefined,
+        trust_remote_code: includeSecrets && media.model_family === 'moss-image' && !!f.trustFingerprint,
+        approved_remote_code_fingerprint:
+          includeSecrets && media.model_family === 'moss-image' ? f.trustFingerprint : '',
         hf_token,
         resume_from_checkpoint,
         resumed_from_job_id: resume_from_checkpoint && f.parent,
@@ -659,7 +671,10 @@ export function trainPayload(f: TrainForm, includeSecrets = false): Json {
     is_embedding: f.mode === 'embedding',
     model_subfolder:
       f.mode === 'decision' && !['llm', 'clef'].includes(f.decisionLayout) ? p.model_subfolder : null,
-    decision_head: f.mode === 'decision' && f.decisionLayout !== 'laya' ? p.decision_head : null,
+    decision_head:
+      f.mode === 'decision' && (f.decisionLayout !== 'laya' || p.decision_head === 'laya')
+        ? p.decision_head
+        : null,
     decision_head_width: f.mode === 'decision' && p.decision_head === 'clef' ? p.decision_head_width : null,
     vision_image_size: f.mode === 'vision' ? p.vision_image_size : null,
     training_backend: !rl && f.mode === 'text' ? p.training_backend : 'auto',

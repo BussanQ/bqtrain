@@ -12,7 +12,7 @@ import (
 	"unicode/utf8"
 )
 
-const projectColumns = `SELECT p.id,p.name,coalesce(p.instructions,'') instructions,
+const projectColumns = `SELECT p.id,p.name,placement.group_id folderId,coalesce(placement.pinned,0) pinned,coalesce(p.instructions,'') instructions,
  CASE WHEN json_valid(p.mcp_server_ids) THEN p.mcp_server_ids END mcpServerIds_json,
  CASE WHEN json_valid(p.skill_choices) THEN p.skill_choices ELSE '{}' END skillChoices_json,
  p.folder_skills folderSkills,p.memory_mode memoryMode,p.sandbox_working_folder sandboxWorkingFolder,
@@ -20,7 +20,7 @@ const projectColumns = `SELECT p.id,p.name,coalesce(p.instructions,'') instructi
  p.working_folder workingFolder,p.working_folder_identity folderIdentity,b.identity managedIdentity,
  EXISTS(SELECT 1 FROM bq_git_worktrees w WHERE w.project_id=p.id) worktree,
  MAX(p.updated_at,COALESCE((SELECT MAX(COALESCE(t.updated_at,t.created_at)) FROM chat_threads t WHERE t.project_id=p.id AND t.archived=0),0)) lastActivityAt
- FROM chat_projects p LEFT JOIN bq_project_roots b ON p.id=b.project_id`
+ FROM chat_projects p LEFT JOIN bq_project_roots b ON p.id=b.project_id LEFT JOIN bq_project_placement placement ON placement.project=p.id`
 
 var projectIDPattern = regexp.MustCompile(`^[a-zA-Z0-9_-][a-zA-Z0-9_.:-]{0,127}$`)
 var projectConflict = errors.New("项目或文件已变更，请刷新后重试")
@@ -37,6 +37,7 @@ func readProject(db reader, id string) (M, error) {
 }
 
 func publicProject(p M) M {
+	p["pinned"] = p["pinned"] == true || num(p, "pinned") == 1
 	p["worktree"] = p["worktree"] == true || num(p, "worktree") == 1
 	p["canDeleteFiles"] = str(p, "managedIdentity") != "" && p["worktree"] != true
 	p["folderSkills"], p["sandboxWorkingFolder"] = num(p, "folderSkills") != 0, num(p, "sandboxWorkingFolder") != 0
@@ -315,7 +316,8 @@ func projectSettings(p, m M) error {
 			if !ok {
 				return errors.New("项目开关必须是布尔值")
 			}
-			if key == "folderSkills" && b && (str(p, "workingFolder") == "" || str(p, "workingFolder") != str(m, "folderSkillsFor")) {
+			if key == "folderSkills" && b &&
+				(str(p, "workingFolder") == "" || str(p, "workingFolder") != str(m, "folderSkillsFor")) {
 				return projectConflict
 			}
 			p[key] = b
@@ -368,7 +370,14 @@ func (s *Service) createProject(m M) (M, error) {
 	if !projectIDPattern.MatchString(id) {
 		return nil, errors.New("项目标识无效")
 	}
-	p := M{"id": id, "memoryMode": "default", "archived": false, "instructions": "", "createdAt": now(), "skillChoices": M{}}
+	p := M{
+		"id":           id,
+		"memoryMode":   "default",
+		"archived":     false,
+		"instructions": "",
+		"createdAt":    now(),
+		"skillChoices": M{},
+	}
 	if created := num(m, "createdAt"); created > 0 && created <= 9007199254740991 {
 		p["createdAt"] = created
 	}
@@ -382,13 +391,23 @@ func (s *Service) createProject(m M) (M, error) {
 		if e != nil {
 			return nil, e
 		}
+		if name := strings.TrimSpace(filepath.Base(grant.path)); m["useFolderName"] == true && name != "" &&
+			utf8.RuneCountInString(name) <= 200 {
+			p["name"] = name
+		}
 		if m["reuseExisting"] == true {
 			ps, e := rows(s.db, projectColumns+" WHERE p.working_folder=? AND p.archived=0 LIMIT 1", grant.path)
 			if e != nil {
 				return nil, e
 			}
 			if len(ps) > 0 {
-				return s.attachProject(ps[0], grant)
+				// Reopening an existing project must not reset folder skills
+				// or permissions, nor silently trust a replaced directory.
+				identity, err := grant.identity()
+				if err != nil || identity != str(ps[0], "folderIdentity") {
+					return nil, projectConflict
+				}
+				return ps[0], nil
 			}
 		}
 	}
@@ -412,12 +431,27 @@ func (s *Service) createProject(m M) (M, error) {
 		return nil, e
 	}
 	defer tx.Rollback()
-	_, e = tx.Exec(`INSERT INTO chat_projects(id,name,instructions,mcp_server_ids,skill_choices,root_path,archived,memory_mode,created_at,updated_at)
-VALUES(?,?,?,?,?,?,?,?,?,?)`, id, p["name"], p["instructions"], encode(p["mcpServerIds"]), encode(p["skillChoices"]), root, p["archived"], p["memoryMode"], p["createdAt"], p["updatedAt"])
+	_, e = tx.Exec(
+		`INSERT INTO chat_projects(id,name,instructions,mcp_server_ids,skill_choices,root_path,archived,memory_mode,created_at,updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		id,
+		p["name"],
+		p["instructions"],
+		encode(p["mcpServerIds"]),
+		encode(p["skillChoices"]),
+		root,
+		p["archived"],
+		p["memoryMode"],
+		p["createdAt"],
+		p["updatedAt"],
+	)
 	if e != nil {
 		return nil, e
 	}
 	if _, e = tx.Exec("INSERT INTO bq_project_roots(project_id,identity) VALUES(?,?)", id, identity); e != nil {
+		return nil, e
+	}
+	if e = placeProject(tx, id, m); e != nil {
 		return nil, e
 	}
 	if grant.path != "" {
@@ -450,7 +484,19 @@ func (s *Service) updateProject(id string, m M) (M, error) {
 	if e = projectSettings(p, m); e != nil {
 		return nil, e
 	}
-	_, e = tx.Exec(`UPDATE chat_projects SET name=?,instructions=?,mcp_server_ids=?,skill_choices=?,folder_skills=?,sandbox_working_folder=?,archived=?,memory_mode=?,updated_at=? WHERE id=?`, p["name"], p["instructions"], encode(p["mcpServerIds"]), encode(p["skillChoices"]), p["folderSkills"], p["sandboxWorkingFolder"], p["archived"], p["memoryMode"], p["updatedAt"], id)
+	_, e = tx.Exec(
+		`UPDATE chat_projects SET name=?,instructions=?,mcp_server_ids=?,skill_choices=?,folder_skills=?,sandbox_working_folder=?,archived=?,memory_mode=?,updated_at=? WHERE id=?`,
+		p["name"],
+		p["instructions"],
+		encode(p["mcpServerIds"]),
+		encode(p["skillChoices"]),
+		p["folderSkills"],
+		p["sandboxWorkingFolder"],
+		p["archived"],
+		p["memoryMode"],
+		p["updatedAt"],
+		id,
+	)
 	if e != nil {
 		return nil, e
 	}
@@ -471,7 +517,13 @@ func putProjectFolder(tx *sql.Tx, id string, g folderGrant) error {
 		}
 		path, identity = g.path, id
 	}
-	_, e := tx.Exec(`UPDATE chat_projects SET working_folder=?,working_folder_identity=?,working_folder_stable_identity=NULL,folder_skills=0,sandbox_working_folder=0,updated_at=? WHERE id=?`, path, identity, now(), id)
+	_, e := tx.Exec(
+		`UPDATE chat_projects SET working_folder=?,working_folder_identity=?,working_folder_stable_identity=NULL,folder_skills=0,sandbox_working_folder=0,updated_at=? WHERE id=?`,
+		path,
+		identity,
+		now(),
+		id,
+	)
 	return e
 }
 
@@ -600,11 +652,19 @@ func (s *Service) deleteProject(p M, remove bool) (M, error) {
 func (s *Service) projectsHTTP(w http.ResponseWriter, r *http.Request, path string, m M) (any, error) {
 	id, action, _ := strings.Cut(path, "/")
 	if id == "" && r.Method == "GET" {
-		items, err := rows(s.db, projectColumns+" WHERE (? OR p.archived=0) ORDER BY p.updated_at DESC,p.id", r.URL.Query().Get("include_archived") == "true")
+		items, err := rows(
+			s.db,
+			projectColumns+" WHERE (? OR p.archived=0) ORDER BY p.updated_at DESC,p.id",
+			r.URL.Query().Get("include_archived") == "true",
+		)
 		for _, p := range items {
 			publicProject(p)
 		}
-		return M{"projects": items}, err
+		if err != nil {
+			return nil, err
+		}
+		groups, e := listGroups(s.db)
+		return M{"projects": items, "folders": groups}, e
 	}
 	s.workspace.projects.Lock()
 	defer s.workspace.projects.Unlock()
@@ -620,6 +680,8 @@ func (s *Service) projectsHTTP(w http.ResponseWriter, r *http.Request, path stri
 			return nil, e
 		}
 		switch {
+		case action == "placement" && r.Method == "PUT":
+			return s.projectPlacement(id, m)
 		case action == "" && r.Method == "GET":
 			if r.URL.Query().Get("require_workspace") != "false" {
 				e = s.ensureProjectDir(p)

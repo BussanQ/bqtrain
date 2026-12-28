@@ -1,7 +1,9 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
+import { label as translateUI } from '../words'
+import { computed, ref, watch } from 'vue'
 import { AudioLines, Image, Video, Box, WandSparkles } from 'lucide-vue-next'
-import { api, navigate, nativeOwner, route } from '../api'
+import { browserMode } from '../web'
+import { api, navigate, nativeOwner, route, engine, copy } from '../api'
 import { type Medium } from './media'
 import VisualWorkspace from './VisualWorkspace.vue'
 import AudioWorkspace from './AudioWorkspace.vue'
@@ -19,6 +21,13 @@ async function inspect() {
   }
 }
 const kind = ref<Medium | 'restyle'>('image')
+const codecTip = computed(
+  () =>
+    !browserMode &&
+    engine.value?.platform === 'linux' &&
+    ['video', 'restyle'].includes(kind.value) &&
+    !document.createElement('video').canPlayType('video/mp4; codecs="avc1.42E01E, mp4a.40.2"')
+)
 const tabs = [
   { id: 'image', name: '图片', icon: Image },
   { id: 'video', name: '视频', icon: Video },
@@ -58,8 +67,9 @@ watch(
       </div>
       <p class="danger" v-if="problem">{{ problem }}</p>
       <p>
-        图像和视频使用 stable-diffusion.cpp 的 sd-cli，转写使用 whisper.cpp 的 whisper-cli。
-        视频处理和通用音频解码需要 ffmpeg、ffprobe。macOS 可直接使用系统语音。
+        图像和视频支持 Diffusers 管线和 stable-diffusion.cpp 的 sd-cli，转写可使用 whisper.cpp 的 whisper-cli。
+        视频图库可以用训练环境中的 PyAV。sd-cli 视频、风格迁移和长片导出需要 FFmpeg 和 ffprobe。macOS
+        可直接使用系统语音。
       </p>
       <p>
         将所需程序放入系统 PATH、Homebrew 的 bin 目录或启动时用 BQTRAIN_MEDIA_BIN 指向的目录。
@@ -80,9 +90,20 @@ watch(
         @click="kind !== t.id && navigate('media', { type: t.id })"
       >
         <component :is="t.icon" :size="16" />
-        {{ t.name }}
+        {{ translateUI(t.name) }}
       </button>
     </nav>
+    <div v-if="codecTip" class="tools panel" role="status">
+      <b>部分视频可能无法在此窗口播放</b>
+      <p>
+        当前窗口未报告 H.264 和 AAC 播放支持。请检查系统的 GStreamer 解码器，安装后重新启动
+        BQTrain，或先下载视频再播放。
+      </p>
+      <div v-if="engine?.videoHelp" class="row">
+        <code>{{ engine.videoHelp }}</code>
+        <button class="secondary" @click="copy(engine!.videoHelp!)">复制安装命令</button>
+      </div>
+    </div>
     <KeepAlive>
       <AudioWorkspace v-if="kind === 'audio'" />
       <Restyle v-else-if="kind === 'restyle'" />

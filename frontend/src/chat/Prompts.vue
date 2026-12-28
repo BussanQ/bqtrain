@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
+import { formattedDate } from '../formatting.ts'
 import { computed, onDeactivated, ref, watch } from 'vue'
 import {
   ArrowDown,
@@ -61,7 +63,7 @@ function kindLabel(t: Tab) {
   return t === 'entries' ? '单条提示词' : '提示词列表'
 }
 function date(time: number) {
-  return new Date(time).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' })
+  return formattedDate(time, { month: 'short', day: 'numeric' })
 }
 function reset(target?: SavedPrompt) {
   const now = Date.now()
@@ -268,7 +270,7 @@ async function saveFile() {
         </button>
         <button class="primary" :disabled="busy" @click="open()">
           <Plus :size="16" />
-          新建{{ label }}
+          {{ translateUI('新建' + label) }}
         </button>
       </div>
     </div>
@@ -281,7 +283,7 @@ async function saveFile() {
         @click="changeTab(t)"
       >
         <component :is="t === 'entries' ? FileText : ListOrdered" :size="15" />
-        {{ kindLabel(t) }}
+        {{ translateUI(kindLabel(t)) }}
         <span>{{ data[t].length }}</span>
       </button>
       <button class="icon" title="刷新" :disabled="loading" @click="refresh()"><RefreshCw :size="15" /></button>
@@ -309,7 +311,7 @@ async function saveFile() {
           </button>
           <div v-if="!filtered.length" class="empty">
             <BookOpen :size="23" :stroke-width="1.5" />
-            <b>{{ loading ? '正在读取…' : query ? '没有匹配项' : '暂无' + label }}</b>
+            <b>{{ loading ? '正在读取…' : query ? '没有匹配项' : translateUI('暂无' + label) }}</b>
             <p v-if="!query && !loading">保存后可在对话中快速插入。</p>
           </div>
         </div>
@@ -317,7 +319,7 @@ async function saveFile() {
       <div v-if="editing" class="editor">
         <header class="between">
           <div class="row">
-            <h3>{{ exists ? '编辑' : '新建' }}{{ label }}</h3>
+            <h3>{{ translateUI((exists ? '编辑' : '新建') + label) }}</h3>
             <span v-if="changed" class="unsaved">未保存</span>
           </div>
           <div class="row">
@@ -350,7 +352,7 @@ async function saveFile() {
             v-model="editing.name"
             class="name"
             maxlength="500"
-            :placeholder="label + '名称'"
+            :placeholder="translateUI(label + '名称')"
             :disabled="busy || preview"
             aria-label="名称"
           />
@@ -439,13 +441,15 @@ async function saveFile() {
         </footer>
       </div>
     </section>
-    <Dialog v-if="exportOpen" :title="'导出' + label" @close="exportOpen = false">
+    <Dialog v-if="exportOpen" :title="translateUI('导出' + label)" @close="exportOpen = false">
       <div class="stack options">
         <label>
           范围
           <select v-model="all">
-            <option :value="false" :disabled="!valid">当前{{ label }}（包含未保存的修改）</option>
-            <option :value="true" :disabled="!rows.length">全部已保存的{{ label }}（{{ rows.length }}）</option>
+            <option :value="false" :disabled="!valid">当前{{ translateUI(label) }}（包含未保存的修改）</option>
+            <option :value="true" :disabled="!rows.length">
+              全部已保存的{{ translateUI(label) }}（{{ rows.length }}）
+            </option>
           </select>
         </label>
         <label>

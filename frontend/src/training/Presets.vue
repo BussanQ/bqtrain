@@ -1,12 +1,13 @@
 <script setup lang="ts">
+import { accountKey } from '../web'
 import { computed, ref } from 'vue'
 import { Copy, Download, FileJson, Plus, Save, Trash2, Upload, X } from 'lucide-vue-next'
-import { alertError, confirmAction, copy, notify, saveText } from '../api'
+import { api, alertError, confirmAction, copy, notify, saveText } from '../api'
 import { type TrainForm, type Json, hydrate, parseObject, trainPayload } from './config'
 
 const props = defineProps<{ form: TrainForm }>()
 const emit = defineEmits<{ apply: [TrainForm]; close: [] }>()
-const key = 'bqtrain.training.presets.1'
+const key = accountKey('bqtrain.training.presets.1')
 interface Preset {
   name: string
   data: Json
@@ -65,7 +66,10 @@ async function load() {
   if (!selected) return
   try {
     if (selected.size > 1024 * 1024) throw new Error('预设文件不能超过 1 MiB。')
-    const raw = parseObject(await selected.text())
+    const text = await selected.text()
+    const raw: Json = /\.ya?ml$/i.test(selected.name)
+      ? (await api('/api/train/config/convert', { yaml: text })).config
+      : parseObject(text)
     if (
       !Object.keys(raw).some((k) =>
         ['base_model', 'model_name', 'training_type', 'train_steps', 'max_seq_length'].includes(k)
@@ -73,7 +77,7 @@ async function load() {
     )
       throw new Error('无法识别此训练配置。')
     json.value = JSON.stringify(trainPayload(hydrate(raw)), null, 2)
-    title.value = selected.name.replace(/\.json$/i, '')
+    title.value = selected.name.replace(/\.(json|ya?ml)$/i, '')
     error.value = ''
   } catch (e) {
     alertError(e)
@@ -90,10 +94,13 @@ async function apply() {
     error.value = e instanceof Error ? e.message : String(e)
   }
 }
-async function save() {
+async function save(yaml = false) {
   try {
     const data = JSON.stringify(trainPayload(hydrate(parseObject(json.value))), null, 2)
-    await saveText('training-config.json', data)
+    if (yaml) {
+      const preset = await api('/api/train/config/convert', { config: JSON.parse(data) })
+      await saveText('training-config.yaml', preset.yaml)
+    } else await saveText('training-config.json', data)
   } catch (e) {
     alertError(e)
   }
@@ -143,12 +150,22 @@ async function save() {
       <div class="ft-wrap">
         <button class="secondary" @click="file?.click()">
           <Upload :size="14" />
-          导入 JSON
+          导入 JSON 或 YAML
         </button>
-        <input ref="file" type="file" accept=".json,application/json" hidden @change="load" />
-        <button class="secondary" :disabled="!json" @click="save">
+        <input
+          ref="file"
+          type="file"
+          accept=".json,.yml,.yaml,application/json,application/yaml"
+          hidden
+          @change="load"
+        />
+        <button class="secondary" :disabled="!json" @click="save()">
           <Download :size="14" />
           导出 JSON
+        </button>
+        <button class="secondary" :disabled="!json" @click="save(true)">
+          <Download :size="14" />
+          导出 YAML
         </button>
         <button class="icon" title="复制当前 JSON" @click="copy(json)"><Copy :size="15" /></button>
       </div>

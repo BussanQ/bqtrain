@@ -24,7 +24,7 @@ const limits = [
   {
     key: 'first-token-timeout',
     field: 'minutes',
-    min: 1,
+    min: 0,
     max: 'max_minutes',
     label: '首个令牌超时',
     unit: '分钟',
@@ -140,6 +140,14 @@ const limits = [
           <span class="hint">{{ o.unit }}</span>
           <button class="secondary" :disabled="busy || s[o.key].locked_by_environment">保存</button>
         </form>
+        <p v-if="o.key === 'first-token-timeout' && s[o.key]" class="hint">
+          0 表示无限等待。设置有限等待时，外部连接至少保留 5 分钟。只影响后续请求。
+        </p>
+        <p v-if="o.key === 'tool-result-limit' && s[o.key]" class="hint">
+          <span v-if="s[o.key].locked_by_environment">已由 BQTRAIN_TOOL_RESULT_MAX_CHARS 指定。</span>
+          外部模型最多读取 {{ s[o.key].default_chars }} 字符。较长的终端和 Python
+          输出保存在本对话工作目录，单个文件最多 4 MiB。可启用文件工具分段读取。
+        </p>
       </template>
     </section>
   </div>

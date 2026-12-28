@@ -182,7 +182,14 @@ func datasetRecipeItem(dir *os.Root, parent, name string) M {
 	if size == 0 || err != nil {
 		return nil
 	}
-	item := M{"id": name, "label": name, "path": join(parent, name, "parquet-files"), "updated_at": st.ModTime().Unix(), "source": "recipe", "size_bytes": size}
+	item := M{
+		"id":         name,
+		"label":      name,
+		"path":       join(parent, name, "parquet-files"),
+		"updated_at": st.ModTime().Unix(),
+		"source":     "recipe",
+		"size_bytes": size,
+	}
 	f, err := openWorkspaceFile(root, "metadata.json")
 	if err != nil {
 		return item
@@ -269,7 +276,14 @@ func (s *Service) localDatasetItems() ([]M, error) {
 			if err != nil || !st.Mode().IsRegular() || st.Size() == 0 {
 				continue
 			}
-			item := M{"id": name, "label": datasetUploadID.ReplaceAllString(name, ""), "path": join(s.datasetUploadDir(), name), "source": "upload", "updated_at": st.ModTime().Unix(), "size_bytes": st.Size()}
+			item := M{
+				"id":         name,
+				"label":      datasetUploadID.ReplaceAllString(name, ""),
+				"path":       join(s.datasetUploadDir(), name),
+				"source":     "upload",
+				"updated_at": st.ModTime().Unix(),
+				"size_bytes": st.Size(),
+			}
 			if info := byID[name]; info["size"] == st.Size() && info["updated"] == st.ModTime().UnixNano() {
 				item["rows"] = info["count"]
 				item["metadata"] = M{"columns": info["columns"]}
@@ -302,12 +316,15 @@ func (s *Service) deleteDatasetUpload(id string) (M, error) {
 	return M{"status": "deleted", "id": id}, err
 }
 
-func (s *Service) datasetUpload(w http.ResponseWriter, r *http.Request) (M, error) {
+func (s *Service) uploadBytes() int64 {
 	mb, _ := s.get("max_upload_size_mb", nil).(float64)
 	if mb < 1 || mb > 8192 {
 		mb = 500
 	}
-	maxBytes := int64(mb) << 20
+	return int64(mb) << 20
+}
+func (s *Service) datasetUpload(w http.ResponseWriter, r *http.Request) (M, error) {
+	maxBytes := s.uploadBytes()
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes+(1<<20))
 	reader, err := r.MultipartReader()
 	if err != nil {
@@ -430,10 +447,20 @@ func (s *Service) datasetUpload(w http.ResponseWriter, r *http.Request) (M, erro
 	if err = f.Close(); err != nil {
 		return nil, err
 	}
+	return s.publishDataset(r.Context(), dir, temp, name, label, st.Size(), d)
+}
+
+func (s *Service) publishDataset(
+	ctx context.Context,
+	dir *os.Root,
+	temp, name, label string,
+	size int64,
+	d *datasetRows,
+) (M, error) {
 	s.datasets.mu.Lock()
 	defer s.datasets.mu.Unlock()
-	dest := id + "_" + label
-	existing, err := matchingDatasetUpload(r.Context(), dir, temp, label, st.Size())
+	dest := randomID()[:32] + "_" + label
+	existing, err := matchingDatasetUpload(ctx, dir, temp, label, size)
 	if err != nil {
 		return nil, err
 	}
@@ -456,7 +483,11 @@ func (s *Service) datasetUpload(w http.ResponseWriter, r *http.Request) (M, erro
 			s.log("数据集已保存，无法缓存样本统计")
 		}
 	}
-	return M{"filename": name, "stored_path": join(s.datasetUploadDir(), dest)}, nil
+	out := M{"filename": name, "stored_path": join(s.datasetUploadDir(), dest)}
+	if !d.unknown {
+		out["rows"] = d.total
+	}
+	return out, nil
 }
 
 func matchingDatasetUpload(ctx context.Context, dir *os.Root, temp, label string, size int64) (string, error) {

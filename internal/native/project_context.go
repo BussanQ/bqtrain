@@ -95,7 +95,16 @@ func projectSkillItems(root *os.Root, choices M) []projectContextItem {
 		if err != nil || !st.Mode().IsRegular() || st.Size() < 1 || st.Size() > projectContextLimit {
 			return
 		}
-		items = append(items, projectContextItem{ID: "skill:" + path, Name: name, Version: workspaceFingerprint(st), Size: st.Size(), Path: path})
+		items = append(
+			items,
+			projectContextItem{
+				ID:      "skill:" + path,
+				Name:    name,
+				Version: workspaceFingerprint(st),
+				Size:    st.Size(),
+				Path:    path,
+			},
+		)
 	}
 	add("SKILL.md", "SKILL.md", root)
 	// Only inspect well-known, one-level skill directories. Do not walk
@@ -139,7 +148,11 @@ func (s *Service) projectContextItems(p M) ([]projectContextItem, string, error)
 		if key == "" {
 			continue
 		}
-		data, e := rows(s.db, "SELECT revision,length(CAST(text AS BLOB)) size FROM bq_project_memory WHERE scope=? AND text<>''", key)
+		data, e := rows(
+			s.db,
+			"SELECT revision,length(CAST(text AS BLOB)) size FROM bq_project_memory WHERE scope=? AND text<>''",
+			key,
+		)
 		if e != nil {
 			return nil, "", e
 		}
@@ -148,7 +161,15 @@ func (s *Service) projectContextItems(p M) ([]projectContextItem, string, error)
 			if scope == "personal" {
 				label = "本机个人记忆"
 			}
-			items = append(items, projectContextItem{ID: scope, Name: label, Version: str(data[0], "revision"), Size: int64(num(data[0], "size"))})
+			items = append(
+				items,
+				projectContextItem{
+					ID:      scope,
+					Name:    label,
+					Version: str(data[0], "revision"),
+					Size:    int64(num(data[0], "size")),
+				},
+			)
 		}
 	}
 	if num(p, "folderSkills") == 0 || str(p, "workingFolder") == "" {
@@ -173,7 +194,10 @@ func (s *Service) projectContextText(p M, items []projectContextItem) ([]M, [32]
 		var text string
 		if item.Path == "" {
 			scope := projectMemoryScope(p, item.ID)
-			if scope == "" || s.db.QueryRow("SELECT text FROM bq_project_memory WHERE scope=? AND revision=?", scope, item.Version).Scan(&text) != nil {
+			if scope == "" ||
+				s.db.QueryRow("SELECT text FROM bq_project_memory WHERE scope=? AND revision=?", scope, item.Version).
+					Scan(&text) !=
+					nil {
 				return nil, digest, errProjectContext
 			}
 		} else {
@@ -258,7 +282,8 @@ func localContextModel(srv *server) bool {
 	if e != nil || endpoint.Scheme != "http" || endpoint.User != nil {
 		return false
 	}
-	return net.ParseIP(endpoint.Hostname()).IsLoopback() || (srv.engine == "splash" && srv.client != nil && endpoint.Hostname() == "localhost")
+	return net.ParseIP(endpoint.Hostname()).IsLoopback() ||
+		(srv.engine == "splash" && srv.client != nil && endpoint.Hostname() == "localhost")
 }
 
 func (s *Service) projectContextHTTP(r *http.Request, p M, action string, m M) (any, error) {
@@ -271,7 +296,12 @@ func (s *Service) projectContextHTTP(r *http.Request, p M, action string, m M) (
 		return s.projectMemory(r.Method, p, r.URL.Query().Get("scope"), m)
 	case "GET context":
 		items, warning, e := s.projectContextItems(p)
-		return M{"items": items, "warning": warning, "folderSkills": num(p, "folderSkills") == 1, "memoryMode": p["memoryMode"]}, e
+		return M{
+			"items":        items,
+			"warning":      warning,
+			"folderSkills": num(p, "folderSkills") == 1,
+			"memoryMode":   p["memoryMode"],
+		}, e
 	case "POST context/preview":
 		chosen := list(m["items"])
 		if m["confirmRead"] != true || len(chosen) == 0 || len(chosen) > 8 {
@@ -319,7 +349,10 @@ func (s *Service) projectContextHTTP(r *http.Request, p M, action string, m M) (
 		}
 		if g.thread != "" {
 			var ok bool
-			if s.db.QueryRow("SELECT 1 FROM chat_threads WHERE id=? AND project_id=? AND archived=0", g.thread, id).Scan(&ok) != nil || !ok {
+			if s.db.QueryRow("SELECT 1 FROM chat_threads WHERE id=? AND project_id=? AND archived=0", g.thread, id).
+				Scan(&ok) !=
+				nil ||
+				!ok {
 				return nil, errProjectContext
 			}
 		}
@@ -334,7 +367,10 @@ func (s *Service) projectContextHTTP(r *http.Request, p M, action string, m M) (
 }
 
 func validProjectContextRequest(m M) bool {
-	if str(m, "native_project_context") == "" || str(m, "model") == "" || m["enable_tools"] == true || m["mcp_enabled"] == true || m["native_tools"] == true || len(list(m["enabled_tools"])) != 0 {
+	if str(m, "native_project_context") == "" || str(m, "model") == "" || m["enable_tools"] == true ||
+		m["mcp_enabled"] == true ||
+		m["native_tools"] == true ||
+		len(list(m["enabled_tools"])) != 0 {
 		return false
 	}
 	for _, k := range []string{"provider_id", "provider_type", "provider_base_url", "external_model", "encrypted_api_key", "tools", "tool_choice", "functions", "mcp_server_ids", "rag_scope", "sandbox_attachments"} {
@@ -350,7 +386,9 @@ func validProjectContextRequest(m M) bool {
 func (s *Service) applyProjectContext(req M, srv *server, thread, user string) error {
 	g, ok := s.takeProjectContext(str(req, "native_project_context"))
 	delete(req, "native_project_context")
-	if !ok || !s.owner() || !localContextModel(srv) || g.resident != srv || g.model != str(req, "model") || g.thread != "" && g.thread != thread || str(req, "session_id") != g.project {
+	if !ok || !s.owner() || !localContextModel(srv) || g.resident != srv || g.model != str(req, "model") ||
+		g.thread != "" && g.thread != thread ||
+		str(req, "session_id") != g.project {
 		return errProjectContext
 	}
 	s.workspace.projects.RLock()
@@ -384,4 +422,19 @@ func (s *Service) applyProjectContext(req M, srv *server, thread, user string) e
 		req["messages"] = append([]any{M{"role": "system", "content": prompt}}, messages...)
 	}
 	return nil
+}
+
+func (s *Service) releaseThreadContexts(ids []string) {
+	moved := map[string]bool{}
+	for _, id := range ids {
+		moved[id] = true
+	}
+	w := &s.workspace
+	w.grantsMu.Lock()
+	defer w.grantsMu.Unlock()
+	for token, grant := range w.contexts {
+		if moved[grant.thread] {
+			delete(w.contexts, token)
+		}
+	}
 }

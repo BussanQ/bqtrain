@@ -5,7 +5,11 @@ import { mergeStats, metricsText, legacyMetrics } from './metrics.ts'
 import { readHistory } from './history.ts'
 
 const original = () => ({
-  id: 'a', threadId: 't', role: 'assistant', content: [], createdAt: 1000,
+  id: 'a',
+  threadId: 't',
+  role: 'assistant',
+  content: [],
+  createdAt: 1000,
   metadata: { generationRunId: 'g' },
 })
 const delta = (d) => ({ choices: [{ delta: d }] })
@@ -28,9 +32,16 @@ test('持久流用原始事件时间，按序去重，保留思考首字、解�
   assert.equal(metricsText(turnMetrics(state, 1000, undefined, true)), '14 tokens · 52.0 tok/s · 首字 3.5s')
   send(7, 5500, delta({ content: '回答' }))
   send(8, 6500, timing(50))
-  send(9, 6500, { choices: [], usage: { prompt_tokens: 200 } })
+  send(9, 6500, { choices: [], usage: { prompt_tokens: 200, prompt_tokens_details: { cached_tokens: 35 } } })
   send(10, 6500, { usage: { completion_tokens: 0 }, timings: {} })
-  const run = { id: 'g', status: 'completed', createdAt: 1000, startedAt: 1500, completedAt: 6500, lastEventSeq: 10 }
+  const run = {
+    id: 'g',
+    status: 'completed',
+    createdAt: 1000,
+    startedAt: 1500,
+    completedAt: 6500,
+    lastEventSeq: 10,
+  }
   const settled = settleMessage(m, m.content, state, run, 'GGUF')
   assert.equal(settled.metadata.bq.input, 200)
   assert.equal(settled.content[0].text, '  ')
@@ -39,6 +50,7 @@ test('持久流用原始事件时间，按序去重，保留思考首字、解�
   const backup = JSON.stringify({ threads: [{ id: 't' }], messages: [settled] })
   const reopened = readHistory(backup, 'backup.json').conversations[0].messages[0]
   assert.equal(metricsText(reopened.metadata.bq), expected('50.0'))
+  assert.equal(reopened.metadata.bq.cached, 35)
 })
 
 test('独立流按通道计算，MLX 最终引擎速度替代实时采样，未完成帧不充当终值', () => {
@@ -80,26 +92,40 @@ test('缺失字段、旧记录、无效窗口和多轮不完整统计不会伪�
 test('Studio 外部工具将合计用量和末轮计时同帧发出时，只保留整轮均速', () => {
   const state = { seq: 0, status: 'running' }
   const m = original()
-  acceptEvent(m, state, JSON.stringify({
-    id: 'chatcmpl-external-tools',
-    usage: { completion_tokens: 142 },
-    ...timing(50),
-  }), false)
+  acceptEvent(
+    m,
+    state,
+    JSON.stringify({
+      id: 'chatcmpl-external-tools',
+      usage: { completion_tokens: 142 },
+      ...timing(50),
+    }),
+    false
+  )
   assert.equal(metricsText(turnMetrics(state, 0, 5500)), '142 tokens · 整轮均速 25.8 tok/s · 总耗时 5.5s')
 })
 
 test('旧 Studio 记录只采用可靠统计，忽略可能由字符数估计的 tokenCount 与预填充回退时间', () => {
   const timing = { totalStreamTime: 5500, tokenCount: 200, firstTokenTime: 900 }
   assert.equal(metricsText(legacyMetrics({ timing })), '总耗时 5.5s')
-  assert.equal(metricsText(legacyMetrics({
-    timing,
-    contextUsage: { completionTokens: 101 },
-    serverTimings: { predicted_n: 101, predicted_per_second: 50, predicted_ms: 2000 },
-  })), '101 tokens · 50.0 tok/s · 总耗时 5.5s')
+  assert.equal(
+    metricsText(
+      legacyMetrics({
+        timing,
+        contextUsage: { completionTokens: 101 },
+        serverTimings: { predicted_n: 101, predicted_per_second: 50, predicted_ms: 2000 },
+      })
+    ),
+    '101 tokens · 50.0 tok/s · 总耗时 5.5s'
+  )
 })
 
 test('只对已知引擎的同帧解码窗口做标注推算，真实速率优先', () => {
-  for (const [engine, label] of [['llama.cpp', '约 50.0'], ['mlx-lm', '约 50.5'], [undefined, '整轮均速 18.4']]) {
+  for (const [engine, label] of [
+    ['llama.cpp', '约 50.0'],
+    ['mlx-lm', '约 50.5'],
+    [undefined, '整轮均速 18.4'],
+  ]) {
     const m = original()
     const state = { seq: 0, status: 'running', engine }
     acceptEvent(m, state, JSON.stringify(timing(undefined)), false)
@@ -118,4 +144,18 @@ test('Splash 的 prompt_n 已包含缓存，推测解码只使用引擎报告的
   mergeStats(stats, { usage: { completion_tokens: 8 } }, 'splash')
   assert.equal(stats.decodeTps, 20)
   assert.equal(stats.tokens, 8)
+})
+
+test('仅在要求详细数据时显示有效的输入、缓存、预填充速度和草稿采纳率', () => {
+  const state = { seq: 0, status: 'completed' }
+  mergeStats(
+    state,
+    { timings: { prompt_n: 300, prompt_ms: 500, cache_n: 4, draft_n: 10, draft_n_accepted: 0, predicted_n: 3 } },
+    'llama.cpp'
+  )
+  const stats = turnMetrics(state, 1, 120)
+  assert.match(metricsText(stats, true), /输入 304 · 缓存 4 · 预填充 600.0 tok\/s · 草稿采纳 0\/10 \(0.0%\)/)
+  assert.doesNotMatch(metricsText(stats), /输入|缓存|预填充|采纳/)
+  mergeStats(state, { type: 'bq_tool_usage', timings: { draft_n: 2, draft_n_accepted: 5 } })
+  assert.doesNotMatch(metricsText(turnMetrics(state, 1, 120), true), /输入|缓存|预填充|采纳/)
 })

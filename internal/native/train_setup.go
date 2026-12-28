@@ -14,12 +14,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"bqtrain/internal/hostenv"
 )
 
 func (s *Service) trainingHealth() M {
-	py := hostenv.Interpreter(s.root, s.cfg)
+	py := s.TrainingPython()
 	st, e := os.Stat(py)
 	ready := e == nil && st.Mode().IsRegular()
 	return M{
@@ -36,6 +34,8 @@ func (s *Service) trainingHealth() M {
 func (s *Service) trainingSetup(r *http.Request, route string, m M) (any, error) {
 	t := &s.training
 	switch r.Method + " " + route {
+	case "POST config/convert":
+		return trainingPreset(m)
 	case "POST decision/score":
 		return s.scoreDecision(r.Context(), m)
 	case "POST runtime":
@@ -66,7 +66,7 @@ func (s *Service) trainingSetup(r *http.Request, route string, m M) (any, error)
 		t.Lock()
 		defer t.Unlock()
 		if j := t.jobs[0]; j != nil && j.active && j.offload != nil && j.phase != "training_drafter" {
-			return j.offload, nil
+			return j.offloadSnapshot(), nil
 		}
 		return M{"active": false}, nil
 	case "GET drafter-capability":
@@ -92,8 +92,8 @@ func (s *Service) trainingSetup(r *http.Request, route string, m M) (any, error)
 				return nil, e
 			}
 		}
-		if m["trust_remote_code"] == true {
-			return nil, errors.New("预览不执行模型自定义代码")
+		if e := s.trainingCode(m); e != nil {
+			return nil, e
 		}
 		m["hf_token"] = r.Header.Get("X-HF-Token")
 		select {
@@ -121,7 +121,7 @@ func (s *Service) validateTrainingData(ctx context.Context, m M) error {
 		sources++
 	}
 	if repo != "" {
-		if !validRepo(repo) {
+		if !validTrainingRepo(repo) {
 			return errors.New("无效的 Hub 数据集标识")
 		}
 		sources++
@@ -137,14 +137,16 @@ func (s *Service) validateTrainingData(ctx context.Context, m M) error {
 			}
 		}
 		if role, exists := s3["use_iam_role"]; exists && role != true {
-			if role != false || strings.TrimSpace(str(s3, "access_key_id")) == "" || strings.TrimSpace(str(s3, "secret_access_key")) == "" {
+			if role != false || strings.TrimSpace(str(s3, "access_key_id")) == "" ||
+				strings.TrimSpace(str(s3, "secret_access_key")) == "" {
 				return errors.New("请填写完整的 S3 密钥对，或使用 IAM 角色")
 			}
 		}
 		sources++
 	}
 	if sources > 1 ||
-		repo == "" && (str(m, "dataset_local_path") != "" || str(m, "eval_split") != "" || m["dataset_streaming"] == true) {
+		repo == "" &&
+			(str(m, "dataset_local_path") != "" || str(m, "eval_split") != "" || m["dataset_streaming"] == true) {
 		return errors.New("请只选择一个有效的训练数据源")
 	}
 	if m["dataset_streaming"] == true && num(m, "max_steps") < 1 {
@@ -207,8 +209,12 @@ func (s *Service) validateTraining(ctx context.Context, kind int, m M) error {
 	if s.trainingHealth()["chat_only"] == true {
 		return errors.New("请在运行环境配置训练 Python")
 	}
-	if m["trust_remote_code"] == true {
-		return errors.New("本机训练禁止执行未验证的自定义模型代码")
+	if kind == 1 {
+		if err := s.checkCode(m, str(m, "base_model")); err != nil {
+			return err
+		}
+	} else if e := s.trainingCode(m); e != nil {
+		return e
 	}
 	plan, e := s.training.plan(m)
 	if e != nil {
@@ -218,8 +224,13 @@ func (s *Service) validateTraining(ctx context.Context, kind int, m M) error {
 	m["gpu_ids"] = plan["gpu_ids"]
 	m["parallel_mode"] = plan["mode"]
 	m["world_size"] = plan["world_size"]
-	if kind == 1 && (str(m, "parallel_mode") == "ddp" || len(list(m["gpu_ids"])) > 1) {
-		return errors.New("扩散训练需要单设备")
+	m["parallel_spec"] = plan["spec"]
+	m["data_parallel_size"] = plan["data_parallel_size"]
+	if kind == 1 {
+		if plan["mode"] != "single" && plan["mode"] != "ddp" {
+			return errors.New("扩散训练可选择单设备或 DDP")
+		}
+		m["num_gpus"] = plan["world_size"]
 	}
 	rate, e := strconv.ParseFloat(fmt.Sprint(m["learning_rate"]), 64)
 	if e != nil || !(rate > 0 && rate < 1) {
@@ -291,7 +302,8 @@ func (s *Service) validateTraining(ctx context.Context, kind int, m M) error {
 	switch str(m, "rl_method") {
 	case "":
 	case "dpo", "orpo", "kto", "grpo":
-		if m["is_dataset_image"] == true || m["is_dataset_audio"] == true || m["is_decision"] == true || m["is_embedding"] == true {
+		if m["is_dataset_image"] == true || m["is_dataset_audio"] == true || m["is_decision"] == true ||
+			m["is_embedding"] == true {
 			return errors.New("偏好训练需要文本数据")
 		}
 
@@ -301,18 +313,24 @@ func (s *Service) validateTraining(ctx context.Context, kind int, m M) error {
 	if e := s.validateDrafter(m); e != nil {
 		return e
 	}
-	return s.validateTrainingData(ctx, m)
+	if e := s.validateTrainingData(ctx, m); e != nil {
+		return e
+	}
+	return s.verifyTrainingRequest(ctx, m)
 }
 
 func (s *Service) trainingHubConfig(r *http.Request, id string) (M, error) {
-	var cfg M
-	origin, e := s.modelOrigin(r, id, "huggingface")
+	origin, e := s.trainingHubOrigin(r, id, false)
 	if e != nil {
 		return nil, e
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	return origin.trainingConfig(r.Context())
+}
+func (origin modelOrigin) trainingConfig(parent context.Context) (M, error) {
+	var cfg M
+	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
-	res, e := hfGet(ctx, origin.endpoint, "/"+id+"/resolve/main/config.json", origin.token, 0)
+	res, e := hfGet(ctx, origin.endpoint, "/"+origin.repo+"/resolve/main/config.json", origin.token, 0)
 	if e != nil {
 		return nil, errors.New("读取模型配置失败，请检查网络或使用本机模型")
 	}
@@ -339,6 +357,13 @@ func (s *Service) trainingModel(r *http.Request, p string, m M) (M, error) {
 	if local == "" && filepath.IsAbs(id) {
 		local = id
 	}
+	if p == "models/remote-code-scan" {
+		source := id
+		if local != "" {
+			source = local
+		}
+		return s.inspectModelCode(r, source)
+	}
 	var cfg M
 	var size int64
 	if gguf(local) {
@@ -360,6 +385,9 @@ func (s *Service) trainingModel(r *http.Request, p string, m M) (M, error) {
 			return nil, errors.New("请指定完整的模型目录")
 		}
 		cfg = configAt(join(local, "config.json"))
+		if layaCheckpoint(local) {
+			cfg = configAt(join(local, "encoder", "config.json"))
+		}
 		if cfg == nil {
 			cfg = configAt(join(local, "adapter_config.json"))
 		}
@@ -372,8 +400,12 @@ func (s *Service) trainingModel(r *http.Request, p string, m M) (M, error) {
 			}
 		}
 	} else {
-		var err error
-		cfg, err = s.trainingHubConfig(r, id)
+		origin, err := s.trainingHubOrigin(r, id, false)
+		if err != nil {
+			return nil, err
+		}
+		id = origin.repo
+		cfg, err = origin.trainingConfig(r.Context())
 		if err != nil {
 			return nil, err
 		}
@@ -382,28 +414,22 @@ func (s *Service) trainingModel(r *http.Request, p string, m M) (M, error) {
 		return nil, errors.New("未找到可读的模型配置")
 	}
 	custom := len(obj(cfg["auto_map"])) > 0
-	if p == "models/remote-code-scan" {
-		return M{
-			"requires_trust_remote_code": custom,
-			"approvable":                 false,
-			"security_blocked":           custom,
-			"reason":                     "本机只使用训练库内置模型实现",
-		}, nil
-	}
 	text := textConfig(cfg)
 	seq := num(text, "max_position_embeddings")
 	if seq == 0 {
 		seq = 2048
 	}
 	report := M{
-		"model_type":              text["model_type"],
-		"num_hidden_layers":       text["num_hidden_layers"],
-		"model_size_bytes":        size,
-		"max_position_embeddings": seq,
-		"is_vision":               cfg["vision_config"] != nil,
-		"is_audio":                cfg["audio_config"] != nil,
-		"is_lora":                 cfg["peft_type"] != nil,
-		"base_model":              cfg["base_model_name_or_path"],
+		"requires_trust_remote_code": custom,
+		"model_type":                 text["model_type"],
+		"num_hidden_layers":          text["num_hidden_layers"],
+		"model_size_bytes":           size,
+		"memory":                     trainingFootprint(trainingParameterCount(text)),
+		"max_position_embeddings":    seq,
+		"is_vision":                  cfg["vision_config"] != nil,
+		"is_audio":                   cfg["audio_config"] != nil,
+		"is_lora":                    cfg["peft_type"] != nil,
+		"base_model":                 cfg["base_model_name_or_path"],
 		"config": M{
 			"training": M{
 				"max_seq_length":              min(seq, 2048),
@@ -414,7 +440,13 @@ func (s *Service) trainingModel(r *http.Request, p string, m M) (M, error) {
 			"lora": M{"lora_r": 16, "lora_alpha": 16},
 		},
 	}
-	if local != "" {
+	if local == "" {
+		report["repo_id"] = id
+	} else {
+		if layaCheckpoint(local) {
+			report["is_decision"] = true
+			report["decision_layout"] = "laya"
+		}
 		if data := configAt(join(local, "unsloth_decision_config.json")); data != nil {
 			report["is_decision"], report["decision_layout"] = true, data["layout"]
 		}
@@ -436,14 +468,16 @@ func (s *Service) resolveTrainingModel(m M) error {
 	} else if !filepath.IsAbs(path) {
 		return errors.New("请选择完整的模型缓存目录")
 	}
-	if strings.ContainsAny(path, "\x00\r\n") || strings.Contains(path, "://") {
+	if !trainingSourceID(path) || strings.ContainsAny(path, "\x00\r\n") || strings.Contains(path, "://") {
 		return errors.New("请提供本机模型路径或 Hub 模型 ID")
 	}
 	variant := str(m, "gguf_variant")
-	if !gguf(path) && str(m, "model_format") != "gguf" && variant == "" && !strings.HasSuffix(strings.ToLower(path), "-gguf") {
+	if !gguf(path) && str(m, "model_format") != "gguf" && variant == "" &&
+		!strings.HasSuffix(strings.ToLower(path), "-gguf") {
 		return nil
 	}
-	if s.training.device != "cuda" || m["is_dataset_image"] == true || m["is_dataset_audio"] == true || m["is_embedding"] == true ||
+	if s.training.device != "cuda" || m["is_dataset_image"] == true || m["is_dataset_audio"] == true ||
+		m["is_embedding"] == true ||
 		m["is_decision"] == true {
 		return errors.New("GGUF 训练需要 CUDA 和 Unsloth 文本模型，请改选 Safetensors 基座")
 	}
@@ -504,6 +538,15 @@ func (s *Service) validateDecision(m M) error {
 	case "":
 		return nil
 	case "clef":
+	case "laya":
+		root := str(m, "model_local_path")
+		if root == "" {
+			root = str(m, "model_name")
+		}
+		if filepath.IsAbs(root) && !layaCheckpoint(join(root, str(m, "model_subfolder"))) {
+			return errors.New("请指定包含 encoder、tokenizer 和权重的 Laya 模型目录")
+		}
+		m["load_in_4bit"] = false
 	case "d1":
 		if s.training.device != "mlx" {
 			return errors.New("d1 需要 Apple Silicon")

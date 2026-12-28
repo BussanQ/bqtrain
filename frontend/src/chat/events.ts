@@ -24,6 +24,7 @@ interface ToolEvent {
 }
 
 interface StreamChunk extends ToolEvent, StatsChunk {
+  quote_cut?: boolean
   phase?: string
   tokens?: number
   tok_per_s?: number
@@ -51,6 +52,7 @@ export interface Cursor extends ChatMetrics {
   contextOutput?: number
   error?: string
   finish?: string
+  quoteCut?: boolean
   run?: Generation
 }
 
@@ -128,6 +130,7 @@ function applyChunk(m: Message, state: Cursor, chunk: StreamChunk, at?: number) 
         ? chunk.error
         : (chunk.error as { message?: string }).message || JSON.stringify(chunk.error)
   }
+  if (chunk.quote_cut === true || chunk.type === 'quote_cut') state.quoteCut = true
   const choice = chunk.choices?.[0]
   // The first nonblank reasoning or answer delta ends TTFT. Replays must
   // use the original event clock, never the browser's reconnect time.
@@ -135,7 +138,8 @@ function applyChunk(m: Message, state: Cursor, chunk: StreamChunk, at?: number) 
   if (
     state.firstAt === undefined &&
     [delta?.reasoning_content, delta?.reasoning, delta?.content].some((v) => typeof v === 'string' && v.trim())
-  ) state.firstAt = Number.isFinite(at) ? at : null
+  )
+    state.firstAt = Number.isFinite(at) ? at : null
   append(m.content, 'reasoning', choice?.delta?.reasoning_content || choice?.delta?.reasoning)
   append(m.content, 'text', choice?.delta?.content)
   const speech = choice?.delta?.audio
@@ -145,9 +149,10 @@ function applyChunk(m: Message, state: Cursor, chunk: StreamChunk, at?: number) 
   if (choice?.finish_reason) state.finish = choice.finish_reason
   const ev = chunk._toolEvent || chunk
   if (chunk.type === 'generation_progress') {
-    state.progress = chunk.phase === 'decode'
-      ? { tokens: count(chunk.tokens), decodeTps: chunk.tok_per_s, estimated: chunk.estimated === true }
-      : undefined
+    state.progress =
+      chunk.phase === 'decode'
+        ? { tokens: count(chunk.tokens), decodeTps: chunk.tok_per_s, estimated: chunk.estimated === true }
+        : undefined
   }
   if (ev.type === 'tool_start' || ev.type === 'tool_end') state.progress = undefined
   if (chunk.usage || chunk.timings) {
@@ -192,6 +197,11 @@ export function turnMetrics(state: Cursor, start: number, end?: number, live = f
   const elapsed = end == null ? undefined : end - start
   return {
     input: state.input,
+    cached: state.cached,
+    promptMs: state.promptMs,
+    promptTps: state.promptTps,
+    drafted: state.drafted,
+    accepted: state.accepted,
     tokens: sample.tokens ?? (sample === state ? state.contextOutput : undefined),
     decodeMs: sample.decodeMs,
     decodeTps: sample.decodeTps,
@@ -203,6 +213,37 @@ export function turnMetrics(state: Cursor, start: number, end?: number, live = f
         : undefined,
     elapsed: elapsed != null && Number.isFinite(elapsed) && elapsed > 0 ? elapsed : undefined,
   }
+}
+
+// Mirrors Go responseStop for temporary and media streams.
+export function responseStop(parts: Part[], state: Cursor, window?: number) {
+  const tool = parts.some((p) => p.type === 'tool-call')
+  const visible = parts.some((p) =>
+    p.type === 'text' ? !!p.text.trim() : ['image', 'file', 'audio'].includes(p.type)
+  )
+  switch (state.finish) {
+    case 'context_window':
+    case 'context_length_exceeded':
+    case 'context_window_exceeded':
+    case 'model_context_window_exceeded':
+      return 'context_window'
+    case 'length':
+    case 'max_tokens':
+    case 'max_output_tokens':
+      if (
+        !tool &&
+        window &&
+        window > 0 &&
+        state.input &&
+        state.input + (state.tokens ?? state.contextOutput ?? 0) >= window
+      )
+        return 'context_window'
+      return 'length'
+    case 'content_filter':
+      return 'content_filter'
+  }
+  if (!visible && !tool) return 'empty'
+  if (!tool && state.quoteCut) return 'quote_cut'
 }
 
 export function settleMessage(original: Message, parts: Part[], state: Cursor, run: Generation, model: string) {
@@ -224,6 +265,7 @@ export function settleMessage(original: Message, parts: Part[], state: Cursor, r
       bq: {
         ...original.metadata?.bq,
         model,
+        completedAt: run.completedAt,
         ...turnMetrics(state, run.createdAt ?? run.startedAt ?? NaN, run.completedAt),
         error: run.error || state.error || undefined,
       },

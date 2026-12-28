@@ -3,8 +3,10 @@ package native
 import (
 	"context"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"os"
 	"slices"
@@ -26,6 +28,7 @@ type recipeRuntime struct {
 type recipeModel struct {
 	alias, name, quant string
 	params             M
+	encoder            M
 	target             *server
 	external           *connection
 	slots              chan struct{}
@@ -64,7 +67,10 @@ func (s *Service) recipeProviders() (M, error) {
 	providers := []M{}
 	for _, p := range rows {
 		if p["native"] == true && safeEndpoint(str(p, "base_url")) {
-			providers = append(providers, M{"id": p["id"], "display_name": p["display_name"], "endpoint": p["base_url"], "models": p["models"]})
+			providers = append(
+				providers,
+				M{"id": p["id"], "display_name": p["display_name"], "endpoint": p["base_url"], "models": p["models"]},
+			)
 		}
 	}
 	return M{"providers": providers}, nil
@@ -96,7 +102,8 @@ func (s *Service) recipeConnection(provider M, model string) (*connection, error
 func validateRecipeProviders(p *recipe.Plan, cfg M) error {
 	for _, raw := range list(cfg["model_providers"]) {
 		provider := obj(raw)
-		if provider["bq_provider_id"] != nil && (!recipeID(str(provider, "bq_provider_id")) || provider["is_local"] == true || str(provider, "api_key_env") != "") {
+		if provider["bq_provider_id"] != nil &&
+			(!recipeID(str(provider, "bq_provider_id")) || provider["is_local"] == true || str(provider, "api_key_env") != "") {
 			return errors.New("已保存的连接不能同时使用本机模型或环境变量密钥")
 		}
 		if provider["is_local"] == true {
@@ -108,7 +115,10 @@ func validateRecipeProviders(p *recipe.Plan, cfg M) error {
 		if name := str(provider, "api_key_env"); name != "" && !varName.MatchString(name) {
 			return errors.New("密钥环境变量名无效")
 		}
-		if k := str(provider, "provider_type"); !slices.Contains([]string{"", "openai", "openai_compatible", "openai-compatible"}, k) {
+		if k := str(provider, "provider_type"); !slices.Contains(
+			[]string{"", "openai", "openai_compatible", "openai-compatible"},
+			k,
+		) {
 			return errors.New("外部模型请配置 OpenAI 兼容端点")
 		}
 	}
@@ -147,7 +157,10 @@ func validateRecipeProviders(p *recipe.Plan, cfg M) error {
 				}
 			}
 		}
-		if k := str(column.Config, "with_trace"); !slices.Contains([]string{"", "none", "last_message", "all_messages"}, k) {
+		if k := str(column.Config, "with_trace"); !slices.Contains(
+			[]string{"", "none", "last_message", "all_messages"},
+			k,
+		) {
 			return fmt.Errorf("%s 对话记录类型无效", column.Name)
 		}
 	}
@@ -155,7 +168,13 @@ func validateRecipeProviders(p *recipe.Plan, cfg M) error {
 }
 
 func (s *Service) recipeRuntime(job *recipeJob, config M) (*recipeRuntime, error) {
-	rt := &recipeRuntime{svc: s, job: job, models: map[string]*recipeModel{}, providers: map[string]M{}, tools: map[string]*recipeToolset{}}
+	rt := &recipeRuntime{
+		svc:       s,
+		job:       job,
+		models:    map[string]*recipeModel{},
+		providers: map[string]M{},
+		tools:     map[string]*recipeToolset{},
+	}
 	for _, raw := range list(config["mcp_providers"]) {
 		m := obj(raw)
 		rt.providers[str(m, "name")] = m
@@ -172,15 +191,36 @@ func (s *Service) recipeRuntime(job *recipeJob, config M) (*recipeRuntime, error
 			continue
 		}
 		params := obj(column.Model["inference_parameters"])
-		mdl := &recipeModel{alias: alias, name: str(column.Model, "model"), quant: str(column.Model, "gguf_variant"), params: params,
-			slots:   make(chan struct{}, min(16, recipeInt(params, "max_parallel_requests", 4))),
-			timeout: time.Duration(recipeInt(params, "timeout", 300)) * time.Second, check: column.Model["skip_health_check"] != true}
+		mdl := &recipeModel{
+			alias:  alias,
+			name:   str(column.Model, "model"),
+			quant:  str(column.Model, "gguf_variant"),
+			params: params,
+			slots:  make(chan struct{}, min(16, recipeInt(params, "max_parallel_requests", 4))),
+			timeout: time.Duration(
+				recipeInt(params, "timeout", 300),
+			) * time.Second,
+			check: column.Model["skip_health_check"] != true,
+		}
 		if column.Provider["is_local"] != true {
 			conn, err := s.recipeConnection(column.Provider, mdl.name)
 			if err != nil {
 				return nil, err
 			}
 			mdl.external = conn
+		} else if mdl.name == "local:embedding" {
+			if column.Kind != "embedding" {
+				return nil, errors.New("工作区嵌入模型仅用于向量列")
+			}
+			mdl.encoder = obj(s.get(embeddingSetting, nil))
+			mdl.name = str(mdl.encoder, "id")
+			if mdl.name == "" {
+				return nil, errors.New("请先在设置中选择并验证嵌入模型")
+			}
+			if n := num(mdl.params, "dimensions"); n > 0 && n != num(mdl.encoder, "dimensions") {
+				return nil, errors.New("本机嵌入列需使用模型的原始向量维度")
+			}
+			mdl.slots = make(chan struct{}, 1)
 		} else if column.Kind == "image" {
 			selected := s.selectedMedia("image")
 			if selected.id == "" || mdl.name != "local" && mdl.name != selected.id {
@@ -230,7 +270,8 @@ func (rt *recipeRuntime) prepare(ctx context.Context) error {
 			res.Body.Close()
 		}
 		cancel()
-		if err != nil && !errors.Is(err, providerHTTPError(http.StatusNotFound)) && !errors.Is(err, providerHTTPError(http.StatusMethodNotAllowed)) {
+		if err != nil && !errors.Is(err, providerHTTPError(http.StatusNotFound)) &&
+			!errors.Is(err, providerHTTPError(http.StatusMethodNotAllowed)) {
 			return fmt.Errorf("%s 连接检查失败：%w（不支持模型列表的端点可跳过健康检查）", mdl.alias, err)
 		}
 	}
@@ -262,6 +303,19 @@ func (rt *recipeRuntime) invoke(ctx context.Context, call recipe.Call) (any, M, 
 	if c.Kind == "validation" {
 		return rt.validate(ctx, call)
 	}
+	count := &recipeTokens{}
+	ctx = context.WithValue(ctx, recipeTokenKey{}, count)
+	defer func() {
+		rt.job.mu.Lock()
+		defer rt.job.mu.Unlock()
+		met := rt.job.measure(c.Name)
+		met.Rows++
+		if count.Known {
+			met.Measured++
+			met.Input += count.Input
+			met.Output += count.Output
+		}
+	}()
 	mdl := rt.models[str(c.Model, "alias")]
 	select {
 	case mdl.slots <- struct{}{}:
@@ -274,6 +328,24 @@ func (rt *recipeRuntime) invoke(ctx context.Context, call recipe.Call) (any, M, 
 		input := call.Row[str(c.Config, "target_column")]
 		if _, ok := input.(string); !ok {
 			input = encode(input)
+		}
+		if mdl.encoder != nil {
+			text := input.(string)
+			if len(text) > 32768 || strings.TrimSpace(text) == "" {
+				return nil, nil, errors.New("嵌入输入需为非空文本，最长 32 KiB")
+			}
+			timed, stop := context.WithTimeout(ctx, mdl.timeout)
+			defer stop()
+			vectors, e := rt.svc.encodeTexts(timed, mdl.encoder, []string{text})
+			rt.record(mdl, nil, e)
+			if e != nil {
+				return nil, nil, e
+			}
+			out := make([]float32, len(vectors[0])/4)
+			for i := range out {
+				out[i] = math.Float32frombits(binary.LittleEndian.Uint32(vectors[0][4*i:]))
+			}
+			return out, nil, nil
 		}
 		req := M{"input": input, "encoding_format": "float"}
 		if n := mdl.params["dimensions"]; n != nil {
@@ -331,7 +403,18 @@ func (rt *recipeRuntime) request(ctx context.Context, mdl *recipeModel, path str
 	}
 	ctx, cancel := context.WithTimeout(ctx, mdl.timeout)
 	defer cancel()
-	defer func() { rt.record(mdl, reply, err) }()
+	defer func() {
+		rt.record(mdl, reply, err)
+		if tally, ok := ctx.Value(recipeTokenKey{}).(*recipeTokens); ok && err == nil {
+			used := obj(reply["usage"])
+			if used["prompt_tokens"] != nil || used["input_tokens"] != nil || used["completion_tokens"] != nil ||
+				used["output_tokens"] != nil {
+				tally.Known = true
+				tally.Input += max(num(used, "prompt_tokens"), num(used, "input_tokens"))
+				tally.Output += max(num(used, "completion_tokens"), num(used, "output_tokens"))
+			}
+		}
+	}()
 	if mdl.external == nil {
 		if mdl.target == nil {
 			return nil, errors.New("请为图像与对话配置不同的模型别名")

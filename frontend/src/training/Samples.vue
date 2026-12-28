@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import SharePreview from './SharePreview.vue'
 import { computed, ref } from 'vue'
 import { Download, GalleryHorizontalEnd } from 'lucide-vue-next'
 import { blobURL, download } from '../api'
@@ -19,12 +20,22 @@ const path = (s: Sample) =>
       </h3>
       <div class="ft-row">
         <span class="ft-note">第 {{ current.step }} 步 · 种子 {{ current.seed ?? '—' }}</span>
+        <SharePreview :run="id" :sample="current.path" />
         <button class="icon" title="保存样张" @click="download(path(current), shortName(current.path))">
           <Download :size="16" />
         </button>
       </div>
     </div>
-    <img :src="blobURL(path(current))" :alt="current.prompt || '训练样张'" class="sample" />
+    <video
+      v-if="current.path.endsWith('.mp4')"
+      :key="current.path"
+      :src="blobURL(path(current))"
+      controls
+      muted
+      playsinline
+      class="sample"
+    />
+    <img v-else :src="blobURL(path(current))" :alt="current.prompt || '训练样张'" class="sample" />
     <p class="ft-note">{{ current.prompt }}</p>
     <div class="strip">
       <button
@@ -34,7 +45,8 @@ const path = (s: Sample) =>
         :title="s.prompt"
         @click="chosen = s.path"
       >
-        <img :src="blobURL(path(s))" :alt="s.prompt" loading="lazy" />
+        <video v-if="s.path.endsWith('.mp4')" :src="blobURL(path(s))" muted preload="metadata" />
+        <img v-else :src="blobURL(path(s))" :alt="s.prompt" loading="lazy" />
         <span>{{ s.step }}</span>
       </button>
     </div>
@@ -62,6 +74,7 @@ const path = (s: Sample) =>
 .strip button.selected {
   border-color: var(--accent);
 }
+.strip video,
 .strip img {
   width: 64px;
   height: 64px;

@@ -43,6 +43,16 @@ def emit(**values):print("BQ_EVENT "+json.dumps(values),flush=True)
 if sys.argv[-1]=="preview":
     emit(event="result",samples=[])
     sys.exit()
+if sys.argv[-1]=="decision":
+    assert set(c)<=set(("model_name","layout","questions","state","images","audio","max_seq_length"))
+    emit(event="result",answers={key:{"type":"noul","noul":0.75} for key in c["questions"]},usage={"input_tokens":42})
+    sys.exit()
+if c["model_name"]=="offload-fixture":
+    rank=int(os.environ["RANK"])
+    emit(event="offload",rank=12,step=4,optimizer=rank==1,groups=[{"total_layers":4,"window":{"copies":5,"copy_ms":7},"disk_dir":"not-public","positions":[{"index":3,"device":rank,"state":"copying"}]}])
+    emit(event="progress",step=rank+1)
+    emit(event="result",primary=rank==0)
+    sys.exit()
 if c["model_name"] in ("ddp-fixture","rank-failure"):
     assert os.environ["WORLD_SIZE"]=="2" and os.environ["LOCAL_WORLD_SIZE"]=="2"
     assert os.environ["RANK"]==os.environ["LOCAL_RANK"]
@@ -134,11 +144,19 @@ func TestGoTrainingLifecycle(t *testing.T) {
 	}
 	m["start_request_id"] = "fixture-2"
 	agentAPI(t, s, "POST", "train/start", m, 400)
-	agentAPI(t, s, "POST", "export/run", M{"load": M{"checkpoint_path": "any/model"}, "lora": M{"save_directory": "copy"}}, 400)
+	agentAPI(
+		t,
+		s,
+		"POST",
+		"export/run",
+		M{"load": M{"checkpoint_path": "any/model"}, "lora": M{"save_directory": "copy"}},
+		400,
+	)
 	agentAPI(t, s, "POST", "train/stop", M{"expected_job_id": "wrong"}, 400)
 	agentAPI(t, s, "POST", "train/reset", M{"expected_job_id": id}, 400)
 	agentAPI(t, s, "DELETE", "train/runs/"+id, nil, 400)
-	if req := agentAPI(t, s, "GET", "train/start-requests/fixture-1", nil, 200); req["job_id"] != id || req["state"] != "accepted" {
+	if req := agentAPI(t, s, "GET", "train/start-requests/fixture-1", nil, 200); req["job_id"] != id ||
+		req["state"] != "accepted" {
 		t.Fatal(req)
 	}
 	agentAPI(t, s, "POST", "train/start-requests/fixture-1/acknowledge", M{}, 200)
@@ -167,7 +185,8 @@ func TestGoTrainingLifecycle(t *testing.T) {
 		t.Fatal("stored a credential")
 	}
 	run := obj(item["run"])
-	if run["artifact_path"] != run["checkpoint_path"] || run["can_delete_artifacts"] != true || run["can_resume"] != true ||
+	if run["artifact_path"] != run["checkpoint_path"] || run["can_delete_artifacts"] != true ||
+		run["can_resume"] != true ||
 		encode(obj(item["metrics"])["eval_steps"]) != "[2]" ||
 		len(list(obj(item["metrics"])["steps"])) != 2 {
 		t.Fatal(item)
@@ -398,7 +417,14 @@ func TestGoTrainingRedaction(t *testing.T) {
 			"_splits":     "private",
 			"accessKeyId": "private",
 			"options": []any{
-				[]any{M{"apiKey": "private", "token": "private", "aws_secret_access_key": "private", "tokens_per_second": 20}},
+				[]any{
+					M{
+						"apiKey":                "private",
+						"token":                 "private",
+						"aws_secret_access_key": "private",
+						"tokens_per_second":     20,
+					},
+				},
 			},
 		},
 	)

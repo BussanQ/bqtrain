@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
+import { browserMode } from '../web'
 import { ref, onMounted } from 'vue'
 import { FolderOpen, FolderPlus, RefreshCw, Trash2, Clipboard, Trash } from 'lucide-vue-next'
 import { api, confirmAction, copy, engine, notify, pick } from '../api'
@@ -56,7 +58,7 @@ async function read() {
   }
 }
 async function choose() {
-  if (engine.value?.platform === 'windows') {
+  if (!browserMode && engine.value?.platform === 'windows') {
     browse.value = true
     return
   }
@@ -158,6 +160,7 @@ onMounted(read)
       </div>
       <FolderBrowser
         v-if="browse"
+        allow-create
         :initial="path.trim()"
         @close="browse = false"
         @select="
@@ -197,7 +200,7 @@ onMounted(read)
           </button>
         </div>
         <div class="meta">
-          <span>{{ labels[folder.status] || folder.status }}</span>
+          <span>{{ translateUI(labels[folder.status] || folder.status) }}</span>
           <label class="check">
             <input
               type="checkbox"

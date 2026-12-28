@@ -134,7 +134,8 @@ func (g *projectRepo) validateConfig() error {
 		return errGitConfig
 	}
 	for _, k := range strings.Split(strings.ToLower(raw), "\x00") {
-		if k == "core.worktree" || k == "core.sshcommand" || k == "core.gitproxy" || k == "extensions.worktreeconfig" || k == "extensions.partialclone" {
+		if k == "core.worktree" || k == "core.sshcommand" || k == "core.gitproxy" || k == "extensions.worktreeconfig" ||
+			k == "extensions.partialclone" {
 			return errGitConfig
 		}
 		for _, prefix := range []string{"include.", "includeif.", "filter.", "url.", "alias.", "protocol.", "http.", "credential.", "gpg."} {
@@ -142,13 +143,15 @@ func (g *projectRepo) validateConfig() error {
 				return errGitConfig
 			}
 		}
-		if strings.HasPrefix(k, "remote.") && !(strings.HasSuffix(k, ".url") || strings.HasSuffix(k, ".pushurl") || strings.HasSuffix(k, ".fetch") || strings.HasSuffix(k, ".tagopt") || strings.HasSuffix(k, ".prune")) {
+		if strings.HasPrefix(k, "remote.") &&
+			!(strings.HasSuffix(k, ".url") || strings.HasSuffix(k, ".pushurl") || strings.HasSuffix(k, ".fetch") || strings.HasSuffix(k, ".tagopt") || strings.HasSuffix(k, ".prune")) {
 			return errGitConfig
 		}
 		if strings.HasPrefix(k, "merge.") && strings.HasSuffix(k, ".driver") {
 			return errGitConfig
 		}
-		if strings.HasPrefix(k, "diff.") && (strings.HasSuffix(k, ".command") || strings.HasSuffix(k, ".textconv") || k == "diff.external") {
+		if strings.HasPrefix(k, "diff.") &&
+			(strings.HasSuffix(k, ".command") || strings.HasSuffix(k, ".textconv") || k == "diff.external") {
 			return errGitConfig
 		}
 	}
@@ -184,7 +187,15 @@ func (s *Service) openProjectRepo(ctx context.Context, p M, root *os.Root) (*pro
 	if e != nil {
 		return nil, e
 	}
-	g := &projectRepo{ctx: ctx, git: git, path: path, mainDir: path, gitDir: join(path, ".git"), identity: identity, root: root}
+	g := &projectRepo{
+		ctx:      ctx,
+		git:      git,
+		path:     path,
+		mainDir:  path,
+		gitDir:   join(path, ".git"),
+		identity: identity,
+		root:     root,
+	}
 	switch {
 	case marker.IsDir():
 	case marker.Mode().IsRegular() && str(p, "workingFolder") == "":
@@ -239,7 +250,9 @@ func (g *projectRepo) operation() string {
 }
 
 func (g *projectRepo) validBranch(name string) bool {
-	if len(name) == 0 || len(name) > 200 || !utf8.ValidString(name) || strings.HasPrefix(name, "-") || name == "HEAD" || name == "@" || strings.IndexFunc(name, unicode.IsControl) >= 0 {
+	if len(name) == 0 || len(name) > 200 || !utf8.ValidString(name) || strings.HasPrefix(name, "-") || name == "HEAD" ||
+		name == "@" ||
+		strings.IndexFunc(name, unicode.IsControl) >= 0 {
 		return false
 	}
 	return g.run("check-ref-format", "refs/heads/"+name) == nil
@@ -261,21 +274,37 @@ func (g *projectRepo) state(replies []string, archived bool) (M, error) {
 		}
 	}
 	id := g.value("config", "--get", "user.name") != "" && g.value("config", "--get", "user.email") != ""
-	state := M{"writable": true, "archived": archived, "operation": g.operation(), "replying": replies, "head": g.head, "branch": g.branch,
-		"identity": id, "secret": secret, "large": large, "leftOut": len(secret) + len(large), "worktree": g.path != g.mainDir,
-		"ahead": 0, "behind": 0, "incoming": false, "canUpdate": false}
+	state := M{
+		"writable":  true,
+		"archived":  archived,
+		"operation": g.operation(),
+		"replying":  replies,
+		"head":      g.head,
+		"branch":    g.branch,
+		"identity":  id,
+		"secret":    secret,
+		"large":     large,
+		"leftOut":   len(secret) + len(large),
+		"worktree":  g.path != g.mainDir,
+		"ahead":     0,
+		"behind":    0,
+		"incoming":  false,
+		"canUpdate": false,
+	}
 	if g.head == "" {
 		state["head"] = nil
 	}
 	remote, addr, upstream := g.upstream()
 	if addr != "" {
 		state["remote"], state["remoteUrl"] = remote, addr
+		g.reviewState(state, remote, addr)
 		if g.head != "" && upstream != "" {
 			counts := strings.Fields(g.value("rev-list", "--left-right", "--count", g.head+"..."+upstream))
 			if len(counts) == 2 {
 				ahead, _ := strconv.Atoi(counts[0])
 				behind, _ := strconv.Atoi(counts[1])
-				state["ahead"], state["behind"], state["incoming"], state["canUpdate"] = ahead, behind, behind > 0, ahead == 0 && len(changed) == 0
+				state["ahead"], state["behind"], state["incoming"], state["canUpdate"] = ahead, behind, behind > 0, ahead == 0 &&
+					len(changed) == 0
 			}
 		}
 	}
@@ -306,7 +335,9 @@ func (s *Service) projectGit(_ http.ResponseWriter, r *http.Request, p M, action
 		st, e := g.state(s.projectReplies(id), p["archived"] == true)
 		if e == nil {
 			var saved string
-			if s.db.QueryRow("SELECT sha FROM bq_git_saved WHERE project_id=? AND identity=? AND head=? ORDER BY rowid DESC LIMIT 1", id, g.identity, g.head).Scan(&saved) == nil {
+			if s.db.QueryRow("SELECT sha FROM bq_git_saved WHERE project_id=? AND identity=? AND head=? ORDER BY rowid DESC LIMIT 1", id, g.identity, g.head).
+				Scan(&saved) ==
+				nil {
 				st["saved"] = saved
 			}
 		}

@@ -56,7 +56,24 @@ async function approve() {
     )) &&
     result.value === report
   ) {
-    fingerprint.value = report.fingerprint
+    try {
+      const approved = await api('/api/models/remote-code-approval', {
+        fingerprint: report.fingerprint,
+        confirm: true,
+      })
+      if (result.value === report) fingerprint.value = approved.fingerprint
+    } catch (e) {
+      alertError(e)
+    }
+  }
+}
+async function revoke() {
+  const key = fingerprint.value
+  fingerprint.value = ''
+  try {
+    await api('/api/models/remote-code-approval', { fingerprint: key }, 'DELETE')
+  } catch (e) {
+    alertError(e)
   }
 }
 </script>
@@ -65,9 +82,9 @@ async function approve() {
     <div class="ft-split">
       <span class="ft-caption">
         <ShieldCheck :size="16" />
-        {{ fingerprint ? '已允许此版本的自定义代码' : '默认禁止模型自定义代码' }}
+        {{ fingerprint ? '已允许此版本的自定义代码（检查后 1 小时内有效）' : '默认禁止模型自定义代码' }}
       </span>
-      <button v-if="fingerprint" class="ft-link" @click="fingerprint = ''">撤销本次允许</button>
+      <button v-if="fingerprint" class="ft-link" @click="revoke">撤销本次允许</button>
       <button v-else class="secondary" :disabled="!name || loading" @click="scan">
         {{ loading ? '扫描中…' : '检查代码' }}
       </button>

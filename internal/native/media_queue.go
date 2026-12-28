@@ -5,11 +5,22 @@ import (
 	"errors"
 	"maps"
 	"net/http"
+	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 )
 
+type sequenceKey struct{}
+
+func endRequested(ctx context.Context) bool {
+	flag, _ := ctx.Value(sequenceKey{}).(*atomic.Bool)
+	return flag != nil && flag.Load()
+}
+
 type mediaJob struct {
+	end                      atomic.Bool
+	sequence                 bool
 	id, kind, prompt, status string
 	created, length          int64
 	ctx                      context.Context
@@ -37,7 +48,14 @@ func (q *mediaQueue) jobs() []*mediaJob {
 }
 
 func (j *mediaJob) snapshot() M {
-	m := M{"id": j.id, "status": j.status, "phase": j.status, "created_at": j.created, "prompt": j.prompt, "active": j.status == "running" || j.status == "queued"}
+	m := M{
+		"id":         j.id,
+		"status":     j.status,
+		"phase":      j.status,
+		"created_at": j.created,
+		"prompt":     j.prompt,
+		"active":     j.status == "running" || j.status == "queued",
+	}
 	if j.kind == "video" {
 		m["video_id"] = j.id
 		if len(j.records) > 0 {
@@ -54,6 +72,7 @@ func (j *mediaJob) snapshot() M {
 		m["error"] = j.err.Error()
 	}
 	if j.status == "running" {
+		m["end_requested"], m["can_end_sequence"] = j.end.Load(), j.sequence
 		maps.Copy(m, j.progress)
 	}
 	if j.status == "completed" {
@@ -102,6 +121,13 @@ func (s *Service) visualQueue(r *http.Request, kind, path string, m M) (any, err
 	if r.Method != "POST" {
 		return nil, errMediaRoute
 	}
+	if path == "generate/end-sequence" {
+		if current := q.current; current != nil && current.sequence && str(m, "cancel_id") == current.id {
+			current.end.Store(true)
+			return M{"ending": true}, nil
+		}
+		return M{"ending": false}, nil
+	}
 	var id, action string
 	if path == "generate/cancel" {
 		action = "cancel"
@@ -149,15 +175,66 @@ func (s *Service) submitVisual(r *http.Request, kind string, async bool, m M) (a
 		return nil, err
 	}
 	model := s.selectedMedia(kind)
+	if m["detailer"] != nil {
+		if kind != "image" || str(m, "provider_id") != "" || r.Context().Value(limitedRemoteKey{}) == true {
+			return nil, noAccess
+		}
+		if _, e := s.detailConfig(model, obj(m["detailer"])); e != nil {
+			return nil, e
+		}
+	}
+	if m["embeddings"] != nil &&
+		(s.member != nil || r.Context().Value(limitedRemoteKey{}) == true || str(m, "provider_id") != "" || model.exe != "diffusers") {
+		return nil, noAccess
+	}
+	delete(m, "_cell")
+	delete(m, "_experiment")
+	if m["combine_batch"] == true {
+		if kind != "image" {
+			return nil, errMediaRoute
+		}
+		if err := batchEligible(model, m); err != nil {
+			return nil, err
+		}
+		if _, err := newImageBatch(m, num(m, "batch_size")); err != nil {
+			return nil, err
+		}
+	}
+	if m["xy"] != nil {
+		if kind != "image" {
+			return nil, errMediaRoute
+		}
+		if _, _, e := gridParameters(model, m); e != nil {
+			return nil, e
+		}
+	}
 	if str(m, "provider_id") == "" {
 		if model.id == "" {
 			return nil, errors.New("请选择本机模型或媒体提供商")
+		}
+		if s.member != nil {
+			if filepath.IsAbs(model.id) {
+				if _, e := s.memberWeight(model.id, ""); e != nil {
+					return nil, noAccess
+				}
+			} else {
+				g, e := s.member.grant()
+				if e != nil || !g.allowsModel("", model.id) {
+					return nil, noAccess
+				}
+			}
+		}
+		if kind == "video" {
+			if err := videoConditioning(model, m); err != nil {
+				return nil, err
+			}
 		}
 		if id := str(m, "expected_load_id"); id != "" && model.token != id {
 			return nil, errors.New("媒体模型已变更，请刷新后重试")
 		}
 	}
-	if kind == "video" && mediaBinary("ffprobe") == "" {
+	if kind == "video" && model.exe != "diffusers" && mediaBinary("ffprobe") == "" &&
+		(str(m, "provider_id") == "" || s.TrainingPython() == "") {
 		return nil, errors.New("请先配置 ffprobe 以验证和保存视频")
 	}
 	id := str(m, "cancel_id")
@@ -173,7 +250,25 @@ func (s *Service) submitVisual(r *http.Request, kind string, async bool, m M) (a
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	job := &mediaJob{id: id, kind: kind, ctx: ctx, cancel: cancel, release: release, model: model, request: m, status: "queued", created: now(), prompt: str(m, "prompt"), length: r.ContentLength, done: make(chan struct{})}
+	job := &mediaJob{
+		id:      id,
+		kind:    kind,
+		ctx:     ctx,
+		cancel:  cancel,
+		release: release,
+		model:   model,
+		request: m,
+		status:  "queued",
+		created: now(),
+		prompt:  str(m, "prompt"),
+		length:  r.ContentLength,
+		done:    make(chan struct{}),
+	}
+	job.sequence = kind == "image" && str(m, "provider_id") == "" && m["combine_batch"] != true &&
+		(num(m, "batch_size") > 1 || m["xy"] != nil)
+	if job.sequence {
+		job.ctx = context.WithValue(ctx, sequenceKey{}, &job.end)
+	}
 	if job.length < 0 {
 		job.length = 128 << 20
 	}
@@ -184,7 +279,8 @@ func (s *Service) submitVisual(r *http.Request, kind string, async bool, m M) (a
 	for _, other := range q.pending {
 		pending += other.length
 	}
-	if len(q.pending) >= 24 || pending > 256<<20 || slices.ContainsFunc(q.history, func(x *mediaJob) bool { return x.id == id }) {
+	if len(q.pending) >= 24 || pending > 256<<20 ||
+		slices.ContainsFunc(q.history, func(x *mediaJob) bool { return x.id == id }) {
 		h.mu.Unlock()
 		cancel()
 		release()
@@ -205,6 +301,9 @@ func (s *Service) submitVisual(r *http.Request, kind string, async bool, m M) (a
 	case <-job.done:
 		if job.err != nil {
 			return nil, job.err
+		}
+		if m["xy"] != nil && len(job.records) > 0 && job.records[0]["workflow"] == "xy" {
+			return M{"images": job.records[1:], "grid": job.records[0]}, nil
 		}
 		return M{"images": job.records}, nil
 	case <-r.Context().Done():
@@ -247,6 +346,9 @@ func (s *Service) runMediaQueue(q *mediaQueue) {
 		h.mu.Unlock()
 		update := func(m M) {
 			h.mu.Lock()
+			if m["preview"] == nil && j.progress["preview"] != nil {
+				m["preview"], m["preview_seq"] = j.progress["preview"], j.progress["preview_seq"]
+			}
 			j.progress = m
 			h.mu.Unlock()
 		}

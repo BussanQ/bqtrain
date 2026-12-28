@@ -36,8 +36,24 @@ func (h *datasetRepository) close() {
 
 func (s *Service) openDatasetRepository(r *http.Request, sel datasetSelection) (*datasetRepository, error) {
 	repo := sel.name
+	var alias modelOrigin
 	if !validRepo(repo) {
-		return nil, errors.New("请提供有效的数据集仓库 ID")
+		if !validTrainingRepo(repo) || sel.cache != "" || sel.localOnly ||
+			sel.source != "" && sel.source != "huggingface" ||
+			sel.revision != "" {
+			return nil, errors.New("请提供有效的数据集仓库 ID")
+		}
+		lookup := r
+		if sel.hfToken != "" {
+			lookup = r.Clone(r.Context())
+			lookup.Header.Set("X-HF-Token", sel.hfToken)
+		}
+		var e error
+		alias, e = s.trainingHubOrigin(lookup, repo, true)
+		if e != nil {
+			return nil, e
+		}
+		repo = alias.repo
 	}
 	h := &datasetRepository{repo: repo}
 	if sel.cache != "" || sel.localOnly || sel.preferLocal {
@@ -56,9 +72,13 @@ func (s *Service) openDatasetRepository(r *http.Request, sel datasetSelection) (
 			return nil, err
 		}
 	}
-	o, err := s.hubOrigin(r, repo, sel.source, true)
-	if err != nil {
-		return nil, err
+	o := alias
+	var err error
+	if o.repo == "" {
+		o, err = s.hubOrigin(r, repo, sel.source, true)
+		if err != nil {
+			return nil, err
+		}
 	}
 	// Temporary credentials supplied with a recipe are for Hugging Face
 	// only. Check the captured origin, even if settings changed mid-request.
@@ -128,7 +148,8 @@ func (h *datasetRepository) card(ctx context.Context) M {
 	}
 	for _, f := range h.snapshot.Siblings {
 		yaml := f.Name == ".huggingface.yaml" || f.Name == ".huggingface.yml"
-		if f.Size <= 0 || f.Size > 2<<20 || (!yaml && f.Name != "README.md" && f.Name != "dataset_infos.json" && f.Name != "dataset_info.json") {
+		if f.Size <= 0 || f.Size > 2<<20 ||
+			(!yaml && f.Name != "README.md" && f.Name != "dataset_infos.json" && f.Name != "dataset_info.json") {
 			continue
 		}
 		var source io.ReadCloser
@@ -264,7 +285,13 @@ func (h *datasetRepository) viewerRows(ctx context.Context, p *datasetSplit, d *
 	if h.viewer == h.origin.endpoint {
 		token = h.origin.token
 	}
-	q := url.Values{"dataset": {h.repo}, "config": {p.Config}, "split": {p.Split}, "offset": {"0"}, "length": {fmt.Sprint(d.limit)}}
+	q := url.Values{
+		"dataset": {h.repo},
+		"config":  {p.Config},
+		"split":   {p.Split},
+		"offset":  {"0"},
+		"length":  {fmt.Sprint(d.limit)},
+	}
 	res, err := hfGet(ctx, h.viewer, "/rows?"+q.Encode(), token, 0)
 	if err != nil {
 		return false
@@ -344,7 +371,15 @@ func (s *Service) datasetOptions(r *http.Request, m M, local bool) (M, error) {
 	if err != nil {
 		return nil, err
 	}
-	return M{"cache_available": h.cache != nil, "splits": options}, nil
+	splits := make([]M, 0, len(options))
+	for _, v := range options {
+		item := M{"dataset": v.Dataset, "config": v.Config, "split": v.Split}
+		if v.total >= 0 {
+			item["total_rows"] = v.total
+		}
+		splits = append(splits, item)
+	}
+	return M{"cache_available": h.cache != nil, "splits": splits, "repo_id": h.repo}, nil
 }
 
 type datasetSelection struct {
@@ -385,7 +420,8 @@ func (sel *datasetSelection) parseSeedPath() error {
 		}
 	}
 	sel.revision, sel.source = query.Get("revision"), query.Get("source")
-	if query.Has("revision") && !revision.MatchString(sel.revision) || query.Has("source") && sel.source != "huggingface" && sel.source != "modelscope" {
+	if query.Has("revision") && !revision.MatchString(sel.revision) ||
+		query.Has("source") && sel.source != "huggingface" && sel.source != "modelscope" {
 		return datasetNotAllowed
 	}
 	// Imported recipe seeds may contain a repository-relative glob.
@@ -415,7 +451,7 @@ func (s *Service) readDataset(r *http.Request, sel datasetSelection, d *datasetR
 	defer h.close()
 	var selected *datasetSplit
 	if sel.pattern != "" {
-		selected = &datasetSplit{Dataset: sel.name, Config: sel.subset, Split: sel.split, total: -1}
+		selected = &datasetSplit{Dataset: h.repo, Config: sel.subset, Split: sel.split, total: -1}
 		for _, f := range h.snapshot.Siblings {
 			if datasetReadable(f.Name) && datasetMatch(sel.pattern, f.Name) {
 				selected.files = append(selected.files, f)
@@ -434,7 +470,7 @@ func (s *Service) readDataset(r *http.Request, sel datasetSelection, d *datasetR
 	if err = h.collect(r.Context(), selected, d); err != nil {
 		return "", err
 	}
-	resolved := s.datasetSeedPath(sel.name, selected.Config, selected.Split)
+	resolved := s.datasetSeedPath(h.repo, selected.Config, selected.Split)
 	if h.cache != nil {
 		resolved += "&cache=" + url.QueryEscape(join(h.cache.path, h.cache.snapshot))
 		if selected.revision != "" {

@@ -29,7 +29,8 @@ func checkSplashPath(path string) error {
 		return e
 	}
 	st, err := os.Stat(path)
-	if err != nil || !filepath.IsAbs(path) || filepath.Base(path) != "splash" || !st.Mode().IsRegular() || st.Mode().Perm()&0111 == 0 {
+	if err != nil || !filepath.IsAbs(path) || filepath.Base(path) != "splash" || !st.Mode().IsRegular() ||
+		st.Mode().Perm()&0111 == 0 {
 		return errors.New("未找到可执行的 Splash CLI，请检查绝对路径和执行权限（如 /opt/homebrew/bin/splash）")
 	}
 	return nil
@@ -61,7 +62,11 @@ func (s *Service) probeSplash(ctx context.Context, path string, auto bool) (stri
 	fmt.Sscanf(string(chip), "Apple M%d", &gen)
 	fmt.Sscanf(string(osVersion), "%d.%d", &major, &minor)
 	if gen < 3 || major < 26 || major == 26 && minor < 4 {
-		return "", fmt.Errorf("当前 %s、macOS %s 不兼容或无法检测。Splash 需要 Apple M3 或更新芯片及 macOS 26.4+", strings.TrimSpace(string(chip)), strings.TrimSpace(string(osVersion)))
+		return "", fmt.Errorf(
+			"当前 %s、macOS %s 不兼容或无法检测。Splash 需要 Apple M3 或更新芯片及 macOS 26.4+",
+			strings.TrimSpace(string(chip)),
+			strings.TrimSpace(string(osVersion)),
+		)
 	}
 	home, err := os.MkdirTemp("", "bq-splash-probe-")
 	if err != nil {
@@ -94,10 +99,14 @@ func parseSplashVersion(output string) (string, error) {
 // Header preflight only. Splash's model-check is authoritative for the
 // full architecture, quantization, tokenizer, tensor shapes and draft.
 func checkSplash(v weight, info, m M) (splashFamily, error) {
-	if v.partial || !filepath.IsAbs(v.path) || !slices.Contains([]string{"gguf", "mlx", "safetensors"}, v.format) || v.size <= 0 {
+	if v.partial || !filepath.IsAbs(v.path) || !slices.Contains([]string{"gguf", "mlx", "safetensors"}, v.format) ||
+		v.size <= 0 {
 		return splashFamily{}, errors.New("Splash 需要完整的本地 GGUF 文件或 MLX / Safetensors 目录")
 	}
-	if m["trust_remote_code"] == true || info["model_file"] != nil || m["is_lora"] == true || str(m, "chat_template_override") != "" || len(list(m["llama_extra_args"])) != 0 || str(m, "engram_precision") != "" {
+	if m["trust_remote_code"] == true || info["model_file"] != nil || m["is_lora"] == true ||
+		str(m, "chat_template_override") != "" ||
+		len(list(m["llama_extra_args"])) != 0 ||
+		str(m, "engram_precision") != "" {
 		return splashFamily{}, errors.New("独立 Splash 仅加载原始文本模型，不支持自定义代码、模板、适配器、Engram 或 llama.cpp 参数")
 	}
 	if m["splash_memory_gib"] != nil {
@@ -159,7 +168,13 @@ func splashEstimate(v, draft weight, m M) M {
 	if budget == 0 {
 		budget = weights
 	}
-	return M{"available": true, "weights_bytes": weights, "total_bytes": budget}
+	return M{
+		"available":          true,
+		"weights_bytes":      weights,
+		"draft_bytes":        draft.size,
+		"drafter_kv_unsized": true,
+		"total_bytes":        budget,
+	}
 }
 
 func (s *Service) loadSplash(ctx context.Context, job *loading, id, q string, m M) (any, error) {
@@ -200,7 +215,18 @@ func (s *Service) loadSplash(ctx context.Context, job *loading, id, q string, m 
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	srv := newResident(id, q, v, info, M{"disable_vision": true, "max_seq_length": m["max_seq_length"]})
+	srv := newResident(
+		id,
+		q,
+		v,
+		info,
+		M{
+			"disable_vision":   true,
+			"max_seq_length":   m["max_seq_length"],
+			"_registered":      m["_registered"],
+			"_registered_repo": m["_registered_repo"],
+		},
+	)
 	srv.engine = "splash"
 	srv.splashAuto = env["splash_auto"] == true
 	srv.splashTokenizer = str(info, "splash_tokenizer_release")
@@ -208,7 +234,8 @@ func (s *Service) loadSplash(ctx context.Context, job *loading, id, q string, m 
 	srv.alias = "local/" + srv.alias
 	srv.dependencies = append(slices.Clone(v.parts), draft.parts...)
 	srv.dependencies = append(srv.dependencies, draft.path)
-	srv.estimated = int64(num(splashEstimate(v, draft, m), "total_bytes"))
+	srv.memoryEstimate = splashEstimate(v, draft, m)
+	srv.estimated = int64(num(srv.memoryEstimate, "total_bytes"))
 	args := []string{
 		"serve", "--model", srv.alias, "--model-dir", v.path, "--draft-model", draft.path,
 		"--offline", "--language-only", "--no-webui", "--disable-ane",
@@ -245,9 +272,12 @@ func (srv *server) splashProcess(ctx context.Context, path string, args []string
 		cmd.Env = append(cmd.Env, "HF_HUB_CACHE="+cache)
 	}
 	srv.base = "http://localhost"
-	srv.client = &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
-	}, IdleConnTimeout: 30 * time.Second}, CheckRedirect: loopback.CheckRedirect}
+	srv.client = &http.Client{
+		Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		}, IdleConnTimeout: 30 * time.Second},
+		CheckRedirect: loopback.CheckRedirect,
+	}
 	return cmd, func() { srv.client.CloseIdleConnections(); os.RemoveAll(home) }, nil
 }
 
@@ -270,7 +300,8 @@ func (srv *server) splashReady(ctx context.Context) bool {
 		return false
 	}
 	for _, model := range catalog.Data {
-		if n := num(model, "context_length"); model["id"] == srv.alias && n > 0 && n <= 1048576 && model["vision"] != true {
+		if n := num(model, "context_length"); model["id"] == srv.alias && n > 0 && n <= 1048576 &&
+			model["vision"] != true {
 			srv.ctx = n
 			srv.contextEstimated = false
 			srv.readSplashBudget(ctx)
@@ -293,6 +324,9 @@ func (srv *server) readSplashBudget(ctx context.Context) {
 	budget := obj(obj(doc["memory_plan"])["budget"])
 	if n := num(budget, "hard_budget_bytes"); n > 0 {
 		srv.estimated = int64(n)
+		if srv.memoryEstimate != nil {
+			srv.memoryEstimate["total_bytes"] = int64(n)
+		}
 	}
 }
 

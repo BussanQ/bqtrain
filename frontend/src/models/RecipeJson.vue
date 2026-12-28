@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { ref, watch } from 'vue'
 const props = defineProps<{ modelValue: unknown; rows?: number; label?: string }>()
 const emit = defineEmits<{ 'update:modelValue': [value: any] }>()
@@ -41,7 +42,7 @@ function change(el: HTMLTextAreaElement) {
       v-model="text"
       @input="change($event.target as HTMLTextAreaElement)"
     />
-    <span v-if="problem" class="bad">{{ problem }}</span>
+    <span v-if="problem" class="bad">{{ translateUI(problem) }}</span>
   </label>
 </template>
 <style scoped>

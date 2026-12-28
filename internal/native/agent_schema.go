@@ -5,6 +5,7 @@ import (
 	"reflect"
 	"regexp"
 	"slices"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -16,12 +17,31 @@ func validArgument(schema M, arg any, depth int) bool {
 	}
 	for key := range schema {
 		switch key {
-		case "$schema", "type", "title", "description", "default", "examples", "enum", "const", "properties", "required", "additionalProperties", "items", "minItems", "maxItems", "minimum", "maximum", "minLength", "maxLength", "pattern":
+		case "$schema",
+			"type",
+			"title",
+			"description",
+			"default",
+			"examples",
+			"enum",
+			"const",
+			"properties",
+			"required",
+			"additionalProperties",
+			"items",
+			"minItems",
+			"maxItems",
+			"minimum",
+			"maximum",
+			"minLength",
+			"maxLength",
+			"pattern":
 		default:
 			return false
 		}
 	}
-	if vals, ok := schema["enum"]; ok && !slices.ContainsFunc(list(vals), func(v any) bool { return reflect.DeepEqual(v, arg) }) {
+	if vals, ok := schema["enum"]; ok &&
+		!slices.ContainsFunc(list(vals), func(v any) bool { return reflect.DeepEqual(v, arg) }) {
 		return false
 	}
 	if val, ok := schema["const"]; ok && !reflect.DeepEqual(val, arg) {
@@ -95,4 +115,10 @@ func validArgument(schema M, arg any, depth int) bool {
 		return schema["type"] == "null"
 	}
 	return false
+}
+func (t toolSpec) accepts(args M) bool {
+	if strings.HasPrefix(t.source, "bqm-") {
+		return validConnectorArgs(t.schema, args)
+	}
+	return validArgument(t.schema, args, 0)
 }

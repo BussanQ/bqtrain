@@ -1,17 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { Box, Copy, Cpu, Layers, Waves } from 'lucide-vue-next'
-import {
-  api,
-  alertError,
-  copy,
-  external,
-  notify,
-} from '../api'
+import { api, alertError, copy, external, notify } from '../api'
 import { errorText } from './catalog'
 import { localOwner, trackEngineWrite } from './engineChoice'
 
+import { systemEngines, type RuntimeStatus } from './managed'
 defineProps<{
+  additional: RuntimeStatus[]
   llama?: { source?: string; installed_tag?: string; supported: boolean; job: { state: string } }
   backend?: string
   checking: boolean
@@ -149,8 +145,16 @@ onMounted(() => {
         <option value="auto">自动选择</option>
         <option value="llama.cpp">llama.cpp</option>
         <option value="mlx-lm">MLX（mlx-lm）</option>
- <option value="transformers">Transformers · 本机文本</option>
+        <option value="mlx-vlm">MLX-VLM · 本机视觉</option>
+        <option value="transformers">Transformers · 文本与视觉</option>
         <option value="splash">Splash</option>
+        <option
+          v-for="item in additional.filter((i) => systemEngines.includes(i.id) && (i.ready || selected === i.id))"
+          :key="item.id"
+          :value="item.id"
+        >
+          {{ item.name }}
+        </option>
       </select>
     </div>
     <div v-if="failure" class="error-box">
@@ -180,7 +184,11 @@ onMounted(() => {
       </div>
       <div class="wrap-row">
         <button
-          v-if="llama?.supported && (!llama.installed_tag || ['system','shared'].includes(llama.source || '')) && !problem"
+          v-if="
+            llama?.supported &&
+            (!llama.installed_tag || ['system', 'shared'].includes(llama.source || '')) &&
+            !problem
+          "
           class="secondary"
           :disabled="checking || llama.job.state === 'running'"
           @click="emit('install')"

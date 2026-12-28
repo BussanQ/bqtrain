@@ -1,11 +1,37 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { engine, navigate, api, copy, confirmAction, notify } from '../api'
 import { ref } from 'vue'
 import { useLoad, useAction } from './common'
+import ClientAccess from './ClientAccess.vue'
 import SettingsHead from './SettingsHead.vue'
 const address = ref('')
-const mcp = ref<{ enabled: boolean; url: string; tools: { name: string; enabled: boolean }[] }>()
+const mcp = ref<{
+  enabled: boolean
+  url: string
+  tools: { name: string; enabled: boolean; full: boolean; description: string }[]
+}>()
 const descriptions: Record<string, string> = {
+  workbench_status: '查看计算队列和可用内存',
+  load_model: '加载本机已有模型',
+  unload_model: '卸载空闲模型',
+  plan_load: '估算加载内存',
+  download_model: '下载模型到默认缓存',
+  system_one: '结构化决策',
+  generate_image: '提交图片生成',
+  generate_video: '提交视频生成',
+  generate_audio: '生成音频',
+  transcribe: '转写音频',
+  analyze_audio: '分析音频',
+  run_recipe: '运行数据配方',
+  get_job: '查询任务',
+  datasets: '查看本机数据集',
+  start_training: '开始训练',
+  list_training_runs: '读取训练记录',
+  export_model: '导出模型到工作区',
+  list_media: '查看媒体库',
+  voices: '列出音色',
+  cancel: '取消任务',
   list_models: '列出可访问的模型',
   generate_text: '使用已加载的模型生成文本',
   embed_text: '使用已加载的嵌入模型计算向量',
@@ -17,8 +43,8 @@ function publish(enabled: boolean) {
     if (
       enabled &&
       !(await confirmAction(
-        '允许持有本机 API 密钥的客户端通过 MCP 使用勾选的推理功能？每把密钥仍受模型授权限制。',
-        '开放所选推理工具？'
+        '发布后，具有完整权限的密钥可执行所选操作，包括读取工作区数据和启动计算。仅推理密钥仍受模型和工具范围限制。',
+        '开放所选 MCP 工具？'
       ))
     )
       return
@@ -55,19 +81,20 @@ const { error, loading, reload } = useLoad(async () => {
         <span class="badge">{{ address ? '已开启' : '已关闭' }}</span>
       </div>
       <code v-if="address">{{ address }}</code>
-      <p class="hint">兼容接口只监听本机回环地址。客户端需要密钥，无法通过此接口读取桌面数据或调用本机工具。</p>
+      <p class="hint">兼容接口只监听本机回环地址。客户端使用密钥认证，可调用的操作取决于密钥权限和工具开关。</p>
       <div class="row">
         <button class="secondary" @click="navigate('settings', { tab: 'inference' })">设置端口与开关</button>
         <button class="secondary" @click="navigate('settings', { tab: 'keys' })">管理 API 密钥</button>
       </div>
     </section>
+    <ClientAccess />
     <section v-if="mcp" class="panel stack">
       <div class="between">
         <h2>本机 MCP 服务</h2>
         <span class="badge">{{ mcp.enabled ? '已开启' : '已关闭' }}</span>
       </div>
       <p class="hint">
-        通过 Streamable HTTP 向其他客户端提供已授权的推理工具。使用本机 API 的 Bearer 密钥。关闭本机 API
+        通过 Streamable HTTP 向其他客户端提供已授权的工具。使用本机 API 的 Bearer 密钥。关闭本机 API
         或退出应用时，MCP 也会关闭。
       </p>
       <p v-if="!mcp.url" class="hint">请先在推理与资源中开启本机 API。</p>
@@ -78,7 +105,8 @@ const { error, loading, reload } = useLoad(async () => {
       <div class="between" v-for="tool in mcp.tools" :key="tool.name">
         <label class="check">
           <input v-model="selected" type="checkbox" :value="tool.name" :disabled="busy || !mcp.url" />
-          {{ descriptions[tool.name] }}
+          <span :title="tool.description">{{ translateUI(descriptions[tool.name]) }}</span>
+          <small class="badge" v-if="tool.full">完整权限</small>
         </label>
         <code>{{ tool.name }}</code>
       </div>

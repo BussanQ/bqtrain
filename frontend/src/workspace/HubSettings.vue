@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { onDeactivated, ref } from 'vue'
 import { ExternalLink, FolderOpen } from 'lucide-vue-next'
 import { api, confirmAction, external, navigate, notify, pick } from '../api'
@@ -40,7 +41,15 @@ function saveHub() {
   perform(async () => {
     const h = s.hub
     const { hf_endpoint, datasets_server_follows_endpoint, source } = h
-    await api(settingsBase + 'hub', { hf_endpoint: hf_endpoint.trim(), fallback_endpoint: h.fallback_endpoint?.trim(), datasets_server_follows_endpoint }, 'PUT')
+    await api(
+      settingsBase + 'hub',
+      {
+        hf_endpoint: hf_endpoint.trim(),
+        fallback_endpoint: h.fallback_endpoint?.trim(),
+        datasets_server_follows_endpoint,
+      },
+      'PUT'
+    )
     if (source !== h.active_source) await api(settingsBase + 'hub/source', { source }, 'PUT')
     await fetchSetting('hub')
     notify('模型源已保存')
@@ -84,8 +93,13 @@ function updatePath(p: (typeof locations)[number], reset = false) {
           数据集预览服务器跟随端点
         </label>
         <template v-if="s.hub.fallback_endpoint !== undefined">
-          <label>备用下载镜像（可选）<input type="url" v-model="s.hub.fallback_endpoint" placeholder="https://huggingface.co" /></label>
-          <p class="hint">文件传输连续失败时，用备用镜像下载相同提交的文件并核对摘要。备用镜像不接收令牌。切换主端点后，如需凭据请重新保存令牌。</p>
+          <label>
+            备用下载镜像（可选）
+            <input type="url" v-model="s.hub.fallback_endpoint" placeholder="https://huggingface.co" />
+          </label>
+          <p class="hint">
+            文件传输连续失败时，用备用镜像下载相同提交的文件并核对摘要。备用镜像不接收令牌。切换主端点后，如需凭据请重新保存令牌。
+          </p>
         </template>
         <p v-if="s.hub.hf_endpoint" class="callout">请确认自定义端点可信，模型请求可能附带凭据。</p>
       </template>
@@ -141,7 +155,7 @@ function updatePath(p: (typeof locations)[number], reset = false) {
         </div>
         <p class="hint">
           自动模式使用 {{ s['download-transport'].auto_resolves_to?.toUpperCase() }}。{{
-            s['download-transport'].xet_unavailable_reason
+            translateUI(s['download-transport'].xet_unavailable_reason || '')
           }}
         </p>
       </div>
@@ -168,13 +182,13 @@ function updatePath(p: (typeof locations)[number], reset = false) {
       <template v-for="p in locations" :key="p.key">
         <div class="stack" v-if="s[p.key]">
           <div>
-            <h3>{{ p.title }}</h3>
-            <p class="hint">{{ p.desc }}</p>
+            <h3>{{ translateUI(p.title) }}</h3>
+            <p class="hint">{{ translateUI(p.desc) }}</p>
           </div>
           <div class="row">
             <input
               class="mono"
-              :aria-label="p.title"
+              :aria-label="translateUI(p.title)"
               :title="s[p.key][p.field]"
               v-model="s[p.key][p.field]"
               :readonly="!s[p.key].editable"
@@ -185,7 +199,7 @@ function updatePath(p: (typeof locations)[number], reset = false) {
               title="选择目录"
               v-if="s[p.key].editable"
               @click="
-                pick('directory', p.title).then((dir) => {
+                pick('directory', translateUI(p.title)).then((dir) => {
                   if (dir) s[p.key][p.field] = dir
                 })
               "
@@ -194,19 +208,12 @@ function updatePath(p: (typeof locations)[number], reset = false) {
             </button>
           </div>
           <div v-if="s[p.key].editable" class="end">
-            <button
-              :disabled="busy || !(s[p.key].is_custom)"
-              @click="updatePath(p, true)"
-            >
-              恢复默认
-            </button>
+            <button :disabled="busy || !s[p.key].is_custom" @click="updatePath(p, true)">恢复默认</button>
             <button class="secondary" @click="updatePath(p)" :disabled="busy">保存路径</button>
           </div>
           <p v-else class="hint">
             当前路径由运行环境指定。
-            <button class="flat-btn"  @click="navigate('runtime')">
-              前往运行环境修改
-            </button>
+            <button class="flat-btn" @click="navigate('runtime')">前往运行环境修改</button>
           </p>
           <p class="hint" v-if="s[p.key].free_bytes != null">剩余 {{ bytes(s[p.key].free_bytes) }}</p>
         </div>

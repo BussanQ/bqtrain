@@ -5,13 +5,13 @@ import {
   ArchiveRestore,
   ArrowLeft,
   Brain,
-  ChevronRight,
   Download,
   FilePlus2,
   FileText,
   Folder,
   FolderOpen,
   FolderPlus,
+  Pin,
   Link2Off,
   MessageSquare,
   MessagesSquare,
@@ -39,14 +39,17 @@ import { useLoad, useAction, id, date, bytes, esc, lines, errorText } from './co
 import Blank from './Blank.vue'
 import Knowledge from './Knowledge.vue'
 import Sheet from './Sheet.vue'
+import ProjectIndex from './ProjectIndex.vue'
+import ProjectExport from './ProjectExport.vue'
 import SourceControl from './SourceControl.vue'
 type Project = {
   id: string
   name: string
   instructions: string
-  memoryMode: string
+  memoryMode: 'default' | 'project_only' | 'off'
   archived: boolean
   updatedAt: number
+  createdAt: number
   workingFolder?: string
   workingFolderDisplay?: string
   workingFolderStatus?: string
@@ -61,9 +64,10 @@ const root = '/api/chat/projects'
 const projects = ref<Project[]>([]),
   threads = ref<any[]>([])
 const selected = ref(route.params.project || ''),
-  search = ref(''),
-  archived = ref(false),
-  page = ref('chat')
+  groups = ref<{ name: string; parentId: string | null; id: string; version: string }[]>([]),
+  groupId = ref(''),
+  pinned = ref<string[]>([]),
+  page = ref(route.params.tab === 'git' ? 'git' : 'chat')
 const current = computed(() => projects.value.find((x) => x.id === selected.value))
 const prompt = ref(''),
   editing = ref(''),
@@ -71,6 +75,7 @@ const prompt = ref(''),
   memory = ref('default'),
   mcp = ref(''),
   disableMCP = ref(false),
+  filePermission = ref(false),
   folderSkills = ref(false)
 const workingServer = ref(''),
   deleting = ref(false)
@@ -78,20 +83,34 @@ const memoryScope = ref('project'),
   memoryText = ref(''),
   memoryOriginal = ref(''),
   memoryRevision = ref('')
-const shown = computed(() =>
-  projects.value.filter(
-    (p) =>
-      p.archived === archived.value && (!search.value || p.name.toLowerCase().includes(search.value.toLowerCase()))
-  )
-)
 const activeThreads = computed(() =>
-  threads.value.filter((t) => t.projectId === selected.value && !t.archived && t.modelType !== 'model2')
+  threads.value
+    .filter((t) => t.projectId === selected.value && !t.archived && t.modelType !== 'model2')
+    .sort((a, b) => Number(isPinned(b)) - Number(isPinned(a)))
 )
+const isPinned = (thread: any) => pinned.value.includes(thread.pairId || thread.id)
+function pinThread(t: any) {
+  perform(async () => {
+    const key = t.pairId || t.id
+    const next = isPinned(t) ? pinned.value.filter((id) => id !== key) : [key, ...pinned.value]
+    await api('/api/chat/settings', { pinnedChatIds: next }, 'PUT')
+    pinned.value = next
+  })
+}
+function threadAction(t: any, action: string) {
+  perform(async () => {
+    const update = action === 'read' ? (t.unread ? 'read' : 'unread') : action === 'unfile' ? 'move' : 'archive'
+    await api(
+      '/api/chat/threads',
+      { ids: [t.id], action: update, projectId: action === 'unfile' ? null : undefined },
+      'PATCH'
+    )
+    await reload()
+  })
+}
 const path = computed(() => root + '/' + esc(selected.value))
 const writable = computed(() => nativeOwner() && !!current.value && !current.value.archived)
-const localPicker = computed(
-  () => nativeOwner() || (engine.value?.platform !== 'windows')
-)
+const localPicker = computed(() => nativeOwner() || engine.value?.platform !== 'windows')
 const tabs = { chat: '对话', files: '文件', sources: '资料与检索', git: '版本控制' }
 const popup = ref(''),
   listing = ref<any>(),
@@ -107,7 +126,13 @@ const popup = ref(''),
   listError = ref('')
 const { busy, perform } = useAction()
 const { reload, error, loading } = useLoad(async () => {
-  const [p, t] = await Promise.all([api(root + '?include_archived=true'), api('/api/chat/threads')])
+  const [p, t, prefs] = await Promise.all([
+    api(root + '?include_archived=true'),
+    api('/api/chat/threads'),
+    api('/api/chat/settings'),
+  ])
+  groups.value = p.folders || []
+  pinned.value = prefs.settings?.pinnedChatIds || []
   projects.value = p.projects
   threads.value = t.threads
   if (selected.value && !current.value) selected.value = ''
@@ -121,7 +146,7 @@ watch(
     popup.value = ''
     listing.value = undefined
     selected.value = route.params.project || ''
-    page.value = 'chat'
+    page.value = route.params.tab === 'git' ? 'git' : 'chat'
   }
 )
 function show(p?: Project) {
@@ -160,13 +185,15 @@ async function saveMemory() {
   await closeMemory()
   notify('本机记忆已保存')
 }
-function edit(p?: Project) {
+function edit(p?: Project, group = '') {
+  groupId.value = group
   editing.value = p?.id || ''
   name.value = p?.name || ''
   prompt.value = p?.instructions || ''
   memory.value = p?.memoryMode || 'default'
   mcp.value = (p?.mcpServerIds || []).join('\n')
   disableMCP.value = !!p?.mcpServerIds && !p.mcpServerIds.length
+  filePermission.value = !!p?.sandboxWorkingFolder
   folderSkills.value = !!p?.folderSkills
   popup.value = 'edit'
 }
@@ -178,6 +205,7 @@ function save() {
       name: name.value.trim(),
       instructions: prompt.value,
       memoryMode: memory.value,
+      sandboxWorkingFolder: filePermission.value,
       mcpServerIds: nativeOwner() && disableMCP.value ? [] : lines(mcp.value).length ? lines(mcp.value) : null,
       updatedAt: now,
     }
@@ -192,7 +220,7 @@ function save() {
           },
           'PATCH'
         )
-      : await api(root, { ...settings, id: id(), createdAt: now })
+      : await api(root, { ...settings, id: id(), createdAt: now, folderId: groupId.value })
     popup.value = ''
     await reload()
     if (!editing.value) show(data)
@@ -366,55 +394,15 @@ function chooseTab(key: string) {
 <template>
   <div class="page space">
     <div v-if="error" class="failure">{{ error }}</div>
-    <template v-if="!current">
-      <div class="page-head">
-        <div>
-          <h1>项目</h1>
-          <p>用独立的工作目录、知识来源和指令组织对话。</p>
-        </div>
-        <button class="primary" @click="edit()">
-          <FolderPlus :size="16" />
-          新建项目
-        </button>
-      </div>
-      <div class="tabs-row">
-        <button :class="{ active: !archived }" @click="archived = false">我的项目</button>
-        <button :class="{ active: archived }" @click="archived = true">已归档</button>
-      </div>
-      <div class="tools">
-        <input v-model.trim="search" type="search" placeholder="查找项目" />
-        <button class="icon" title="刷新" @click="reload">
-          <RefreshCw :class="{ spin: loading }" :size="15" />
-        </button>
-      </div>
-      <div class="grid3 spaced" v-if="shown.length">
-        <button class="panel tile" v-for="p in shown" :key="p.id" @click="show(p)">
-          <span class="between">
-            <Folder :size="24" />
-            <ChevronRight :size="15" />
-          </span>
-          <b class="truncate">{{ p.name }}</b>
-          <span class="truncate hint">{{ p.workingFolderDisplay || p.instructions || '独立工作区' }}</span>
-          <span class="between hint">
-            <span>
-              {{ threads.filter((t) => t.projectId === p.id && t.modelType !== 'model2').length }} 个对话
-            </span>
-            <span>{{ date(p.updatedAt) }}</span>
-          </span>
-        </button>
-      </div>
-      <Blank
-        v-else
-        :title="archived ? '没有归档项目' : search ? '没有匹配项目' : '创建一个新项目'"
-        :icon="FolderOpen"
-        :loading="loading"
-      >
-        <button v-if="!archived && !search" class="secondary" @click="edit()">
-          <Plus :size="15" />
-          新建项目
-        </button>
-      </Blank>
-    </template>
+    <ProjectIndex
+      v-if="!current"
+      :projects="projects"
+      :folders="groups"
+      :threads="threads"
+      :loading="loading"
+      @reload="reload"
+      @create="(id) => edit(undefined, id)"
+    />
     <template v-else>
       <div class="page-head">
         <div class="row fill">
@@ -465,14 +453,33 @@ function chooseTab(key: string) {
         </button>
       </div>
       <template v-if="page === 'chat'">
+        <div class="tools"><ProjectExport :project="current.id" /></div>
         <div v-if="current.instructions" class="callout instructions">{{ current.instructions }}</div>
         <div class="list panel spaced" v-if="activeThreads.length">
           <div v-for="t in activeThreads" :key="t.id" class="between">
             <button class="row fill subject" @click="navigate('chat', { thread: t.id })">
               <MessageSquare :size="16" />
-              <span class="truncate">{{ t.title }}</span>
+              <span class="truncate">{{ t.unread ? '● ' : '' }}{{ t.title }}</span>
             </button>
             <span class="hint">{{ date(t.updatedAt || t.createdAt) }}</span>
+            <button
+              class="icon"
+              :title="isPinned(t) ? '取消置顶' : '置顶对话'"
+              :disabled="busy"
+              @click="pinThread(t)"
+            >
+              <Pin :size="14" :fill="isPinned(t) ? 'currentColor' : 'none'" />
+            </button>
+            <button :disabled="busy" @click="threadAction(t, 'read')">
+              {{ t.unread ? '标为已读' : '标为未读' }}
+            </button>
+            <ProjectExport :thread="t.id" />
+            <button title="移出项目，保留对话" :disabled="busy" @click="threadAction(t, 'unfile')">
+              移出项目
+            </button>
+            <button :disabled="busy" class="icon" title="归档对话" @click="threadAction(t, 'archive')">
+              <Archive :size="14" />
+            </button>
           </div>
         </div>
         <Blank
@@ -618,6 +625,13 @@ function chooseTab(key: string) {
                 此项目禁用 MCP
               </label>
             </template>
+            <label v-if="nativeOwner()" class="check">
+              <input v-model="filePermission" type="checkbox" />
+              允许在对话中选择项目文件工具
+            </label>
+            <p v-if="filePermission" class="hint">
+              每个对话还需选择只读或读写。审批会标明项目文件路径。更换关联目录后授权会重置。
+            </p>
             <label class="check" v-if="editing && current?.workingFolder">
               <input type="checkbox" v-model="folderSkills" />
               允许使用工作目录中的技能
@@ -756,34 +770,6 @@ function chooseTab(key: string) {
   </div>
 </template>
 <style scoped>
-.tile {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  justify-items: start;
-  gap: 7px;
-  text-align: left;
-  padding: 18px;
-}
-.tile .between {
-  width: 100%;
-}
-.tile .between:first-child {
-  color: var(--accent);
-  margin-bottom: 9px;
-}
-.tile .truncate {
-  width: 100%;
-}
-.tile:hover:not(:disabled) {
-  border-color: var(--accent);
-  background: var(--surface);
-}
-.tile b {
-  font-size: 16px;
-}
-.tile .between:last-child {
-  margin-top: 12px;
-}
 .subject {
   justify-content: flex-start;
   padding-block: 4px;

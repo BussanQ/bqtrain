@@ -32,8 +32,9 @@ const embeddingSetting = "bq_local_embeddings"
 type embeddingState struct {
 	// A single encoder owns its pipe. Never hold the workspace DB open during
 	// model loading, inference or the wait for another batch.
-	gate   chan struct{}
-	worker atomic.Pointer[encoder]
+	gate    chan struct{}
+	release func()
+	worker  atomic.Pointer[encoder]
 	sync.Mutex
 	cancel context.CancelFunc
 	job    M
@@ -67,6 +68,12 @@ func (s *Service) encoderID() string {
 func (s *Service) lockEncoder(ctx context.Context) error {
 	select {
 	case s.embedding.gate <- struct{}{}:
+		release, e := s.compute.reserve(ctx, "embedding", false, false, nil)
+		if e != nil {
+			<-s.embedding.gate
+			return e
+		}
+		s.embedding.release = release
 		return nil
 	case <-s.ctx.Done():
 		return s.ctx.Err()
@@ -74,14 +81,18 @@ func (s *Service) lockEncoder(ctx context.Context) error {
 		return ctx.Err()
 	}
 }
-func (s *Service) unlockEncoder() { <-s.embedding.gate }
+func (s *Service) unlockEncoder() {
+	s.embedding.release()
+	s.embedding.release = nil
+	<-s.embedding.gate
+}
 func (s *Service) stopEncoder() {
 	if worker := s.embedding.worker.Swap(nil); worker != nil {
 		worker.cancel()
 	}
 }
 func (s *Service) newEncoder(cfg M) (*encoder, error) {
-	py := hostenv.Interpreter(s.root, s.cfg)
+	py := s.TrainingPython()
 	if py == "" {
 		return nil, errors.New("请选择已安装 sentence-transformers 的训练解释器")
 	}
@@ -360,7 +371,14 @@ func (s *Service) indexVectors(ctx context.Context, cfg M, chunks []M, progress 
 	return nil
 }
 
-func (s *Service) semanticHits(ctx context.Context, cfg M, query string, hits []M, hybrid bool, threshold float64) ([]M, error) {
+func (s *Service) semanticHits(
+	ctx context.Context,
+	cfg M,
+	query string,
+	hits []M,
+	hybrid bool,
+	threshold float64,
+) ([]M, error) {
 	if len(hits) == 0 {
 		return hits, nil
 	}
@@ -381,7 +399,11 @@ func (s *Service) semanticHits(ctx context.Context, cfg M, query string, hits []
 		}
 		var score float64
 		for i := 0; i < len(q); i += 4 {
-			a, b := math.Float32frombits(binary.LittleEndian.Uint32(v[i:])), math.Float32frombits(binary.LittleEndian.Uint32(q[i:]))
+			a, b := math.Float32frombits(
+				binary.LittleEndian.Uint32(v[i:]),
+			), math.Float32frombits(
+				binary.LittleEndian.Uint32(q[i:]),
+			)
 			score += float64(a) * float64(b)
 		}
 		if hybrid {
@@ -532,7 +554,7 @@ func (s *Service) embeddingAPI(w http.ResponseWriter, r *http.Request, grant api
 		apiError(w, 404, "model_not_found", "Model is not loaded")
 		return
 	}
-	done := s.trackRequest("api-"+randomID(), r.URL.Path, model, true)
+	done := s.trackAPI(grant, "api-"+randomID(), r.URL.Path, model)
 	result, e := encoder.batch(ctx, texts)
 	if e != nil {
 		done("failed", nil)

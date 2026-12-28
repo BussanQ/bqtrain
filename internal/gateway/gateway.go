@@ -7,9 +7,11 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -23,15 +25,85 @@ type Gateway struct {
 }
 
 func OpenLocal(route http.HandlerFunc) (*Gateway, error) {
-	listener, err := net.Listen("tcp4", "127.0.0.1:0")
-	if err != nil {
-		return nil, err
+	return OpenLocalAt(route, 0)
+}
+
+// https://fetch.spec.whatwg.org/#port-blocking
+func blockedPort(port int) bool {
+	switch port {
+	case 1719,
+		1720,
+		1723,
+		2049,
+		3659,
+		4045,
+		4190,
+		5060,
+		5061,
+		6000,
+		6566,
+		6665,
+		6666,
+		6667,
+		6668,
+		6669,
+		6679,
+		6697,
+		10080:
+		return true
+	}
+	return false
+}
+func CheckPort(port int) error {
+	if port == 0 {
+		return nil
+	}
+	if port < 1024 || port > 65515 || blockedPort(port) {
+		return errors.New("请选择浏览器允许的 1024 至 65515 端口，或使用 0 自动分配")
+	}
+	return nil
+}
+func OpenLocalAt(route http.HandlerFunc, port int) (*Gateway, error) {
+	if e := CheckPort(port); e != nil {
+		return nil, e
+	}
+	var listener net.Listener
+	var err error
+	for i := 0; i <= 20; i++ {
+		next := port
+		if port > 0 {
+			next += i
+		}
+		if blockedPort(next) {
+			continue
+		}
+		listener, err = net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(next))
+		if err != nil {
+			if port == 0 {
+				return nil, err
+			}
+			continue
+		}
+		if blockedPort(listener.Addr().(*net.TCPAddr).Port) {
+			_ = listener.Close()
+			listener = nil
+			continue
+		}
+		break
+	}
+	if listener == nil {
+		return nil, fmt.Errorf("无法分配本机端口 %d 至 %d", port, port+20)
 	}
 	key := make([]byte, 32)
 	rand.Read(key)
 	g := &Gateway{local: route, host: listener.Addr().String(), key: "/" + base64.RawURLEncoding.EncodeToString(key)}
 	g.Base = "http://" + g.host + g.key
-	g.server = http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 90 * time.Second, MaxHeaderBytes: 65536}
+	g.server = http.Server{
+		Handler:           g,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       90 * time.Second,
+		MaxHeaderBytes:    65536,
+	}
 	go g.server.Serve(listener)
 	return g, nil
 }
@@ -76,7 +148,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	origin := r.Header.Get("Origin")
 	switch origin {
-	case "", "null", "wails://wails", "wails://localhost", "http://wails.localhost", "https://wails.localhost", "http://localhost:34115", "http://127.0.0.1:5173":
+	case "",
+		"null",
+		"wails://wails",
+		"wails://localhost",
+		"http://wails.localhost",
+		"https://wails.localhost",
+		"http://localhost:34115",
+		"http://127.0.0.1:5173":
 	default:
 		http.Error(w, "Forbidden", 403)
 		return

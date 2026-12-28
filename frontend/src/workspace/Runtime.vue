@@ -1,12 +1,17 @@
 <script setup lang="ts">
 import Engines from '../models/Engines.vue'
+import { browserMode, remote } from '../web'
+import ServerTraining from './ServerTraining.vue'
+import WorkspaceLocation from './WorkspaceLocation.vue'
+import WindowsPaths from './WindowsPaths.vue'
+import TrainingInstall from './TrainingInstall.vue'
+import { label, diagnostic } from '../words'
 import { pendingEngineWrites } from '../models/engineChoice'
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   CheckCircle2,
   Clipboard,
   Download,
-  ExternalLink,
   FolderOpen,
   Loader2,
   Play,
@@ -22,7 +27,6 @@ import {
   copy,
   desktop,
   engine,
-  external,
   navigate,
   notify,
   pick,
@@ -83,7 +87,6 @@ const config = computed<Config>(() => ({
   llamaDir: running.value ? engine.value?.config.llamaDir : draft.value.llamaDir,
 }))
 const changed = computed(() => JSON.stringify(config.value) !== JSON.stringify(engine.value?.config))
-const noRuntime = computed(() => !engine.value?.python && !draft.value.python)
 watch(
   () => JSON.stringify({ ...engine.value?.config, llamaDir: undefined }),
   () => {
@@ -101,8 +104,10 @@ watch(
 )
 let interval = 0
 async function read() {
-  if (!window.go) return
-  const data = await desktop().Logs()
+  if (!window.go && !browserMode) return
+  const data = await desktop()
+    .Logs()
+    .catch(() => [])
   if (data.at(-1) === logs.value.at(-1) && data.length === logs.value.length) return
   const el = logBox.value
   const bottom = !el || el.scrollHeight - el.scrollTop - el.clientHeight < 34
@@ -124,28 +129,37 @@ onMounted(start)
 onActivated(start)
 onUnmounted(stop)
 onDeactivated(stop)
-async function perform(action: 'start' | 'stop' | 'install' | 'llama' | 'save') {
+async function perform(action: 'start' | 'stop' | 'install' | 'repair' | 'llama' | 'save') {
   if (busy.value) return
   busy.value = true
   try {
     await pendingEngineWrites()
     const go = desktop()
-    const install = action === 'install' || action === 'llama'
+    const install = action === 'install' || action === 'llama' || action === 'repair'
     const planned = { ...config.value }
-    if (action === 'install') planned.python = ''
+    if (action === 'install' || action === 'repair') planned.python = ''
+    if (action === 'repair') planned.trainingBackend = engine.value?.trainingInstall?.repair || 'auto'
     if (action === 'llama') planned.llamaDir = ''
     if (action === 'start' || action === 'save' || install) {
       await go.ValidateConfig(planned)
     }
     if (install) {
       const engineOnly = action === 'llama'
-      const body = engineOnly
-        ? '从 llama.cpp 官方仓库下载并校验适合本机的版本。完成后将切换到 BQTrain 专用目录中的引擎，保留原来的安装。'
-        : '使用 uv 在 BQTrain 专用目录下载并安装独立的 Python 环境与训练库，可能占用数 GB 磁盘。原有 Python 环境不会被删除。'
+      const body =
+        action === 'repair'
+          ? label('将使用 uv 创建并验证新的独立环境。原环境与工作区数据会保留，安装可能需要数 GB 空间。') +
+            ' ' +
+            String(planned.trainingBackend).toUpperCase()
+          : engineOnly
+            ? '从 llama.cpp 官方仓库下载并校验适合本机的版本。完成后将切换到 BQTrain 专用目录中的引擎，保留原来的安装。'
+            : '使用 uv 在 BQTrain 专用目录下载并安装独立的 Python 环境与训练库，目标为' +
+              (engine.value?.trainingFlavors?.find((o) => o.id === (planned.trainingBackend || 'auto'))?.name ||
+                '自动检测') +
+              '，可能占用数 GB 磁盘。原有 Python 环境不会被删除。'
       if (
         !(await confirmAction(
           body + ' 安装成功后会应用当前本机配置并启动服务。',
-          engineOnly ? '安装独立 llama.cpp？' : '安装独立运行时？'
+          engineOnly ? '安装独立 llama.cpp？' : action === 'repair' ? '修复训练环境？' : '安装独立运行时？'
         ))
       )
         return
@@ -164,7 +178,7 @@ async function perform(action: 'start' | 'stop' | 'install' | 'llama' | 'save') 
     }
     if (action === 'stop') return
     if (install) {
-      await go.Install(action === 'llama' ? 'llama' : 'training', planned)
+      await go.Install(action === 'llama' ? 'llama' : action === 'repair' ? 'repair' : 'training', planned)
       return
     }
     await go.Configure(config.value)
@@ -205,7 +219,7 @@ async function browse() {
         </div>
         <div class="grow">
           <h2>
-            本机 Go 网关 ·
+            {{ browserMode ? '独立 Go 服务' : '本机 Go 网关' }} ·
             {{ desc }}
           </h2>
           <div class="row detail">
@@ -218,7 +232,7 @@ async function browse() {
         </button>
         <button
           class="secondary"
-          v-if="(active && !progress) || phase === 'installing'"
+          v-if="!browserMode && ((active && !progress) || phase === 'installing')"
           :disabled="busy"
           @click="perform('stop')"
         >
@@ -264,9 +278,11 @@ async function browse() {
           <p class="hint">以上版本来自当前解释器的安装记录。实际训练还取决于驱动、设备和模型兼容性。</p>
         </div>
       </template>
-      <p class="warn" v-if="engine.error">{{ engine.error }}</p>
+      <p class="warn" v-if="engine.error">{{ diagnostic(engine.error) }}</p>
     </section>
-    <section class="panel stack">
+    <WorkspaceLocation v-if="!browserMode" />
+    <WindowsPaths />
+    <section class="panel stack" v-if="!browserMode">
       <h2>本机训练环境</h2>
       <label>
         Python 解释器
@@ -316,35 +332,27 @@ async function browse() {
           <p>留空使用默认目录。更改后请应用并重启，已有文件需要自行迁移。</p>
         </div>
       </details>
-      <div class="install between">
-        <div>
-          <h3>{{ noRuntime ? '未检测到 训练 Python' : '独立安装' }}</h3>
-          <p>
-            {{
-              engine.canInstall
-                ? '使用 uv 安装独立 Python 环境与 MLX 或 PyTorch 训练库。'
-                : '安装 uv 后可在此创建独立环境，也可直接选择现有解释器。'
-            }}
-          </p>
-        </div>
-        <button
-          v-if="engine.canInstall"
-          class="secondary"
-          @click="perform('install')"
+      <label v-if="engine.canInstall && engine.trainingFlavors?.length">
+        安装目标
+        <select
+          :value="draft.trainingBackend || 'auto'"
+          @change="draft.trainingBackend = ($event.target as HTMLSelectElement).value"
           :disabled="busy || progress"
         >
-          <Download :size="15" />
-          安装运行时
-        </button>
-        <button
-          v-else
-          class="secondary"
-          @click="external('https://docs.astral.sh/uv/getting-started/installation/')"
-        >
-          获取 uv
-          <ExternalLink :size="15" />
-        </button>
-      </div>
+          <option v-for="option in engine.trainingFlavors" :value="option.id" :key="option.id">
+            {{ label(option.name) }}
+          </option>
+        </select>
+      </label>
+      <TrainingInstall
+        :plan="engine.trainingInstall"
+        :available="engine.canInstall"
+        :busy="busy || progress"
+        :choice="draft.trainingBackend || 'auto'"
+        :options="engine.trainingFlavors || []"
+        @install="perform('install')"
+        @repair="perform('repair')"
+      />
       <div class="between">
         <div class="row">
           <button v-if="!active" class="secondary" :disabled="!changed || busy" @click="perform('save')">
@@ -357,6 +365,7 @@ async function browse() {
         </div>
       </div>
     </section>
+    <ServerTraining v-if="browserMode && !remote && engine.canManageTraining" />
     <section class="stack management">
       <h2>推理引擎</h2>
       <Engines v-if="running && route.page === 'runtime'" :key="engine.base" />
@@ -482,11 +491,6 @@ async function browse() {
 }
 .engine-path {
   overflow-wrap: anywhere;
-}
-.install {
-  background: var(--soft);
-  border-radius: 10px;
-  padding: 13px 15px;
 }
 .runtime .warn {
   color: var(--danger);

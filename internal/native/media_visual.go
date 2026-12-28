@@ -19,18 +19,43 @@ import (
 )
 
 func validateVisual(kind string, m M) error {
-	if text := strings.TrimSpace(str(m, "prompt")); text == "" || len(text) > 64<<10 || len(str(m, "negative_prompt")) > 64<<10 {
+	if text := strings.TrimSpace(str(m, "prompt")); text == "" || len(text) > 64<<10 ||
+		len(str(m, "negative_prompt")) > 64<<10 {
 		return errors.New("请检查提示词长度")
 	}
 	w, h := num(m, "width"), num(m, "height")
 	if (w != 0 || h != 0) && (w < 16 || w > 6272 || h < 16 || h > 6272 || w*h > 40_000_000) {
 		return errors.New("无效的图片尺寸")
 	}
-	if kind == "video" && (w > 2048 || h > 2048 || num(m, "num_frames") < 0 || num(m, "num_frames") > 1024 || num(m, "fps") < 0 || num(m, "fps") > 120) {
+	if kind == "video" &&
+		(w > 2048 || h > 2048 || num(m, "num_frames") < 0 || num(m, "num_frames") > 1024 || num(m, "fps") < 0 || num(m, "fps") > 120) {
 		return errors.New("视频尺寸或帧率超出范围")
 	}
-	if num(m, "batch_size") < 0 || num(m, "batch_size") > 32 || num(m, "steps") < 0 || num(m, "steps") > 100 || mediaFloat(m, "guidance", 0) < 0 || mediaFloat(m, "guidance", 0) > 50 {
+	if num(m, "batch_size") < 0 || num(m, "batch_size") > 32 || num(m, "steps") < 0 || num(m, "steps") > 100 ||
+		mediaFloat(m, "guidance", 0) < 0 ||
+		mediaFloat(m, "guidance", 0) > 50 {
 		return errors.New("批量、步数或引导强度超出范围")
+	}
+	for _, k := range []string{"flow_shift", "audio_flow_shift", "shift", "base_shift", "max_shift"} {
+		if e := visualRange(m, k, .0001, 100, false); e != nil {
+			return e
+		}
+	}
+	for _, k := range []string{"cfg_rescale", "variation_strength", "cfg_interval_end", "strength"} {
+		if e := visualRange(m, k, 0, 1, false); e != nil {
+			return e
+		}
+	}
+	for _, item := range []struct {
+		key       string
+		low, high float64
+	}{{"layers", 1, 12}, {"clip_skip", 0, 24}, {"mask_blur", 0, 128}, {"inpaint_padding", 0, 1024}, {"variation_seed", 0, 4294967295}} {
+		if e := visualRange(m, item.key, item.low, item.high, true); e != nil {
+			return e
+		}
+	}
+	if e := visualRange(m, "guidance_2", 0, 20, false); e != nil {
+		return e
 	}
 	if str(m, "provider_id") != "" && str(m, "model") == "" {
 		return errors.New("请选择提供商的媒体模型")
@@ -44,12 +69,20 @@ func validateVisual(kind string, m M) error {
 }
 
 func mediaVisualMeta(model mediaModel, m M) M {
-	meta := M{"model": model.id, "prompt": str(m, "prompt"), "workflow": m["workflow"], "engine": model.exe, "steps": m["steps"], "guidance": m["guidance"], "seed": m["seed"]}
+	meta := M{
+		"model":    model.id,
+		"prompt":   str(m, "prompt"),
+		"workflow": m["workflow"],
+		"engine":   model.exe,
+		"steps":    m["steps"],
+		"guidance": m["guidance"],
+		"seed":     m["seed"],
+	}
 	if str(m, "provider_id") != "" {
 		meta["model"], meta["engine"] = str(m, "model"), "provider"
 		meta["steps"], meta["guidance"], meta["seed"] = nil, nil, nil
 	} else {
-		for _, k := range []string{"negative_prompt", "sampler", "schedule_type", "strength"} {
+		for _, k := range []string{"negative_prompt", "sampler", "schedule_type", "strength", "flow_shift", "audio_flow_shift", "guidance_2", "continuation_keep", "reference_image_size", "enable_sound", "clip_skip", "cfg_rescale"} {
 			if m[k] != nil {
 				meta[k] = m[k]
 			}
@@ -109,8 +142,38 @@ func (s *Service) recipeImage(parent context.Context, m M) ([]byte, error) {
 }
 
 func (s *Service) renderImages(ctx context.Context, model mediaModel, m M, update func(M)) ([]M, error) {
+	if m["xy"] != nil {
+		return s.renderGrid(ctx, model, m, update)
+	}
 	count := max(1, num(m, "batch_size"))
 	entries := []M{}
+	var batch *renderBatch
+	var stage string
+	if m["combine_batch"] == true {
+		var err error
+		if err = batchEligible(model, m); err != nil {
+			return nil, err
+		}
+		batch, err = newImageBatch(m, count)
+		if err != nil {
+			return nil, err
+		}
+		stage, err = os.MkdirTemp("", "bq-batch-")
+		if err != nil {
+			return nil, err
+		}
+		defer os.RemoveAll(stage)
+		req := maps.Clone(m)
+		trial := &renderExperiment{batch: batch}
+		req["_experiment"] = trial
+		req["seed"] = batch.Seeds[0]
+		if _, err = s.runSD(ctx, model, "image", stage, req, update); err != nil {
+			return nil, err
+		}
+		if num(trial.response, "count") != count {
+			return nil, errors.New("合批输出数量异常")
+		}
+	}
 	var remote [][]byte
 	if provider := str(m, "provider_id"); provider != "" {
 		c, err := s.mediaProvider(provider, str(m, "model"))
@@ -137,7 +200,14 @@ func (s *Service) renderImages(ctx context.Context, model mediaModel, m M, updat
 		}
 		request := maps.Clone(m)
 		var raw []byte
-		if remote == nil {
+		if batch != nil {
+			request["prompt"], request["seed"] = batch.Prompts[i], batch.Seeds[i]
+			var e error
+			raw, e = readMediaOutput(join(stage, fmt.Sprintf("batch-%02d.png", i)), mediaPictureMax)
+			if e != nil {
+				return nil, e
+			}
+		} else if remote == nil {
 			if prompts := list(m["prompts"]); i < len(prompts) {
 				request["prompt"] = prompts[i]
 			}
@@ -160,17 +230,50 @@ func (s *Service) renderImages(ctx context.Context, model mediaModel, m M, updat
 		} else {
 			raw = remote[i]
 		}
+		if request["detailer"] != nil && remote == nil {
+			improved, e := s.improveImage(ctx, model, request, raw, update)
+			if e != nil {
+				return nil, e
+			}
+			raw = improved
+		}
 		data, width, height, err := renderMediaPNG(raw)
 		if err != nil {
 			return nil, err
 		}
 		meta := mediaVisualMeta(model, request)
+		if request["_detail_count"] != nil {
+			meta["detail_count"] = request["_detail_count"]
+		}
+		if batch != nil {
+			meta["batch_size"], meta["batch_index"], meta["coalesced_batch_size"] = count, i, count
+		}
+		if m["_cell"] != nil {
+			meta["cell"] = m["_cell"]
+		}
 		meta["width"], meta["height"] = width, height
 		entry, err := s.saveMedia(ctx, "image", meta, bytes.NewReader(data))
 		if err != nil {
 			return nil, err
 		}
 		entries = append(entries, entry)
+		if layers, ok := request["_generated_layers"].([][]byte); ok {
+			for n, b := range layers {
+				raw, w, h, e := renderMediaPNG(b)
+				if e != nil {
+					return nil, e
+				}
+				child := maps.Clone(meta)
+				child["layer_index"], child["layer_count"], child["composite_id"] = n+1, len(layers), entry["id"]
+				child["width"], child["height"] = w, h
+				child["prompt"] = fmt.Sprintf("图层 %d/%d · %s", n+1, len(layers), str(meta, "prompt"))
+				item, e := s.saveMedia(ctx, "image", child, bytes.NewReader(raw))
+				if e != nil {
+					return nil, e
+				}
+				entries = append(entries, item)
+			}
+		}
 		progress := M{"step": i + 1, "total_steps": count, "fraction": float64(i+1) / float64(count)}
 		if m["live_preview"] == true && i+1 < count {
 			if preview, e := mediaThumb(bytes.NewReader(data), 480); e == nil {
@@ -178,6 +281,9 @@ func (s *Service) renderImages(ctx context.Context, model mediaModel, m M, updat
 			}
 		}
 		update(progress)
+		if endRequested(ctx) {
+			break
+		}
 	}
 	ok = true
 	return entries, nil
@@ -207,6 +313,14 @@ func (s *Service) renderVideo(ctx context.Context, model mediaModel, m M, update
 		if err != nil {
 			return nil, err
 		}
+		if model.exe == "diffusers" {
+			meta := mediaVisualMeta(model, m)
+			rec, e := s.saveEncodedVideo(ctx, meta, obj(m["_video_meta"]), file)
+			if e != nil {
+				return nil, e
+			}
+			return []M{rec}, nil
+		}
 		update(M{"phase": "encoding"})
 		file, err = mediaMP4(ctx, dir, file)
 		if err != nil {
@@ -222,7 +336,26 @@ func (s *Service) renderVideo(ctx context.Context, model mediaModel, m M, update
 
 func mediaMP4(ctx context.Context, dir, path string) (string, error) {
 	dst := join(dir, "output.mp4")
-	err := ffmpegMedia(ctx, dir, path, "-map", "0:v:0", "-map", "0:a:0?", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", "-fs", strconv.Itoa(mediaVideoMax+65536), dst)
+	err := ffmpegMedia(
+		ctx,
+		dir,
+		path,
+		"-map",
+		"0:v:0",
+		"-map",
+		"0:a:0?",
+		"-c:v",
+		"libx264",
+		"-pix_fmt",
+		"yuv420p",
+		"-c:a",
+		"aac",
+		"-movflags",
+		"+faststart",
+		"-fs",
+		strconv.Itoa(mediaVideoMax+65536),
+		dst,
+	)
 	return dst, err
 }
 
@@ -232,6 +365,9 @@ func (s *Service) localImage(ctx context.Context, model mediaModel, m M, progres
 		return nil, err
 	}
 	defer os.RemoveAll(dir)
+	if err = s.prepareSource(ctx, model, m, progress); err != nil {
+		return nil, err
+	}
 	output, err := s.runSD(ctx, model, "image", dir, m, progress)
 	if err != nil {
 		return nil, err
@@ -239,6 +375,21 @@ func (s *Service) localImage(ctx context.Context, model mediaModel, m M, progres
 	b, err := readMediaOutput(output, mediaPictureMax)
 	if err != nil {
 		return nil, err
+	}
+	if model.family == "qwen-layered" {
+		files, e := filepath.Glob(join(dir, "layer-??.png"))
+		if e != nil || len(files) == 0 || len(files) > 16 {
+			return nil, errors.New("没有可用的分层结果")
+		}
+		data := make([][]byte, 0, len(files))
+		for _, path := range files {
+			b, e := readMediaOutput(path, mediaPictureMax)
+			if e != nil {
+				return nil, e
+			}
+			data = append(data, b)
+		}
+		m["_generated_layers"] = data
 	}
 	if hires := obj(m["hires"]); len(hires) > 0 {
 		scale, denoise := mediaFloat(hires, "scale", 1.5), mediaFloat(hires, "denoise", 0.5)
@@ -249,20 +400,38 @@ func (s *Service) localImage(ctx context.Context, model mediaModel, m M, progres
 		if e != nil {
 			return nil, e
 		}
-		w, h := int(float64(img.Bounds().Dx())*scale)/8*8, int(float64(img.Bounds().Dy())*scale)/8*8
+		mult := max(8, renderFamily(model.family).multiple)
+		w, h := int(float64(img.Bounds().Dx())*scale)/mult*mult, int(float64(img.Bounds().Dy())*scale)/mult*mult
 		next := maps.Clone(m)
 		next["width"], next["height"] = w, h
 		if err = validateVisual("image", next); err != nil {
 			return nil, err
 		}
-		up, e := encodeMediaPNG(resizeMedia(img, w, h))
+		if hires["steps"] != nil {
+			next["steps"] = hires["steps"]
+		}
+		if hires["guidance"] != nil {
+			next["guidance"] = hires["guidance"]
+		}
+		if e = validateVisual("image", next); e != nil {
+			return nil, e
+		}
+		up, e := s.upscalePixels(ctx, img, w, h, str(hires, "upscaler"), progress)
 		if e != nil {
 			return nil, e
+		}
+		if denoise == 0 {
+			return up, nil
 		}
 		next["init_image"], next["strength"] = base64.StdEncoding.EncodeToString(up), denoise
 		delete(next, "mask_image")
 		delete(next, "hires")
+		delete(next, "localized_edit")
 		delete(next, "workflow")
+		delete(next, "reference_images")
+		delete(next, "mask_blur")
+		delete(next, "inpaint_only_masked")
+		delete(next, "inpaint_padding")
 		return s.localImage(ctx, model, next, progress)
 	}
 	return b, nil
@@ -280,7 +449,14 @@ func (p sdProgress) Write(b []byte) (int, error) {
 			step, _ := strconv.Atoi(string(matches[1]))
 			total, _ := strconv.Atoi(string(matches[2]))
 			if total > 0 && step <= total {
-				p.update(M{"phase": "sampling", "step": step, "total_steps": total, "fraction": float64(step) / float64(total)})
+				p.update(
+					M{
+						"phase":       "sampling",
+						"step":        step,
+						"total_steps": total,
+						"fraction":    float64(step) / float64(total),
+					},
+				)
 			}
 		}
 	}
@@ -288,17 +464,32 @@ func (p sdProgress) Write(b []byte) (int, error) {
 }
 
 func (s *Service) runSD(ctx context.Context, model mediaModel, kind, dir string, m M, progress func(M)) (string, error) {
-	if model.exe != "sd-cli" {
+	if model.exe != "sd-cli" && model.exe != "diffusers" {
 		return "", errors.New("请先在多媒体中选择本机模型")
 	}
-	if err := checkMediaWeight(model.path, false); err != nil {
-		return "", err
+	if model.exe == "sd-cli" {
+		if err := checkMediaWeight(model.path, false); err != nil {
+			return "", err
+		}
 	}
 	select {
 	case s.media.gpu <- struct{}{}:
 		defer func() { <-s.media.gpu }()
 	case <-ctx.Done():
 		return "", ctx.Err()
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	release, err := s.compute.reserve(ctx, kind, true, true, cancel)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	if err = s.yieldChatForMedia(ctx); err != nil {
+		return "", err
+	}
+	if model.exe == "diffusers" {
+		return s.runDiffusers(ctx, model, kind, dir, m, progress)
 	}
 	args, err := sdArgs(ctx, dir, kind, model, m)
 	if err != nil {
@@ -318,7 +509,8 @@ func sdArgs(ctx context.Context, dir, kind string, model mediaModel, m M) ([]str
 	text := str(m, "prompt")
 	for _, v := range []string{text, str(m, "negative_prompt")} {
 		low := strings.ToLower(strings.TrimSpace(v))
-		if strings.Contains(low, "<lora:") || strings.HasPrefix(low, "@") || strings.HasPrefix(low, "--") || strings.ContainsRune(v, '\x00') {
+		if strings.Contains(low, "<lora:") || strings.HasPrefix(low, "@") || strings.HasPrefix(low, "--") ||
+			strings.ContainsRune(v, '\x00') {
 			return nil, errors.New("请通过 LoRA 选择器添加权重，提示词不能包含文件或命令选项")
 		}
 	}
@@ -531,7 +723,8 @@ func mediaOutpaint(data string, width, height int) (string, string, error) {
 		return "", "", err
 	}
 	w, h := img.Bounds().Dx(), img.Bounds().Dy()
-	if width < w || height < h || width == w && height == h || width > 6272 || height > 6272 || width*height > 40_000_000 {
+	if width < w || height < h || width == w && height == h || width > 6272 || height > 6272 ||
+		width*height > 40_000_000 {
 		return "", "", errors.New("扩图需要更大的目标画布，宽高均不得小于原图")
 	}
 	bounds := image.Rect(0, 0, width, height)

@@ -13,11 +13,12 @@ import {
   unique,
 } from './config'
 import Numbers from './Numbers.vue'
+import RemoteCode from './RemoteCode.vue'
 import MediaData from './MediaData.vue'
 import MediaPresets from './MediaPresets.vue'
 import { suggestedSteps } from './media'
 
-const props = defineProps<{ form: TrainForm; info?: MediaInfo; step: number; device: string }>()
+const props = defineProps<{ form: TrainForm; info?: MediaInfo; step: number; device: string; gpuCount?: number }>()
 const emit = defineEmits<{ reload: [] }>()
 const m = computed(() => props.form.media)
 const family = computed(() => props.info?.families.find((item) => item.name === m.value.model_family))
@@ -25,7 +26,7 @@ const dataset = computed(() => props.info?.datasets.find((d) => [d.name, d.path]
 const hint = computed(() => suggestedSteps(props.form, family.value, dataset.value))
 const spec = computed(() => family.value?.base_specs?.[m.value.base_model])
 const sdxl = computed(() => ['sdxl', 'sd15'].includes(family.value?.name || ''))
-const mediaCPU = computed(() => ['cpu', 'mlx', 'xpu'].includes(props.device))
+const mediaCPU = computed(() => ['cpu', 'mlx'].includes(props.device))
 const swap = computed({
   get: () =>
     m.value.block_swap == null ? 'default' : typeof m.value.block_swap === 'number' ? 'count' : m.value.block_swap,
@@ -47,6 +48,7 @@ watch(
   }
 )
 function setFamily(f?: Family) {
+  props.form.trustFingerprint = ''
   if (!f) {
     m.value.model_family = ''
     return
@@ -60,7 +62,7 @@ function setFamily(f?: Family) {
     data_dir: m.value.data_dir,
     output_dir: m.value.output_dir,
     instance_prompt: m.value.instance_prompt,
-    mixed_precision: ['cpu', 'mlx', 'xpu'].includes(props.device) ? 'no' : fresh.mixed_precision,
+    mixed_precision: ['cpu', 'mlx'].includes(props.device) ? 'no' : fresh.mixed_precision,
   })
   moduleText.value = m.value.lora_target_modules.join(', ')
 }
@@ -143,6 +145,12 @@ async function browse() {
       <p v-if="mediaCPU" class="ft-warn">
         当前服务在这台设备上使用 CPU 和 FP32 训练扩散模型，训练与预览可能耗时较长。
       </p>
+      <RemoteCode
+        v-if="m.model_family === 'moss-image'"
+        v-model="form.trustFingerprint"
+        :name="m.base_model"
+        :token="form.hfToken"
+      />
       <MediaPresets :form="form" :info="info" />
     </section>
   </template>
@@ -168,7 +176,7 @@ async function browse() {
             ['learning_rate', '学习率', 1e-12, 0.999999, 'any'],
             ['train_batch_size', '每批样本数', 1, family?.max_train_batch_size || 64],
             ['gradient_accumulation_steps', '梯度累积步数', 1, 256],
-            ['resolution', '分辨率', 64, 2048, sdxl ? 8 : 16],
+            ['resolution', '分辨率', 64, 2048, family?.resolution_multiple || 8],
             ['seed', '随机种子'],
             ['max_grad_norm', '梯度范数上限', 0, undefined, 'any'],
             ['lr_warmup_steps', '预热步数', 0],
@@ -177,7 +185,16 @@ async function browse() {
         <Numbers
           v-if="family?.is_video"
           :target="m"
-          :fields="[['num_frames', '每段视频采样帧数', 5, 129, 4, '取 4 的倍数加 1，如 17、33 或 49。']]"
+          :fields="[
+            [
+              'num_frames',
+              '每段视频采样帧数',
+              family.min_frames || 5,
+              129,
+              family.frame_stride || 4,
+              '从 ' + (family.min_frames || 5) + ' 帧开始，每次增加 ' + (family.frame_stride || 4) + ' 帧。',
+            ],
+          ]"
         />
         <label class="ft-label">
           调度器
@@ -294,7 +311,21 @@ async function browse() {
             <option value="no">关闭</option>
           </select>
         </label>
-        <label v-if="family?.precision_modes.length" class="ft-label">
+        <Numbers
+          v-if="gpuCount && gpuCount > 1 && !mediaCPU"
+          :target="m"
+          :fields="[
+            [
+              'num_gpus',
+              '并行加速卡数',
+              1,
+              gpuCount,
+              1,
+              '按设备顺序使用前 N 张卡。DDP 在每张卡上加载一份完整基座。',
+            ],
+          ]"
+        />
+        <label v-if="device === 'cuda' && family && family.precision_modes.length > 1" class="ft-label">
           基座精度
           <select v-model="m.base_precision">
             <option v-for="key in family.precision_modes" :key="key">{{ key }}</option>
@@ -309,7 +340,7 @@ async function browse() {
               <option value="off">关闭</option>
             </select>
           </label>
-          <template v-if="m.base_precision === 'bf16' && family?.supports_block_swap">
+          <template v-if="!mediaCPU && m.base_precision === 'bf16' && family?.supports_block_swap">
             <label class="ft-label">
               层交换
               <select v-model="swap">

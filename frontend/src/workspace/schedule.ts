@@ -1,3 +1,5 @@
+import { englishUI, label } from '../words.ts'
+
 export const frequencies = { once: '指定时间', hourly: '按小时', daily: '每天', weekly: '每周', monthly: '每月' }
 export const weekdays = ['一', '二', '三', '四', '五', '六', '日']
 export type Schedule = {
@@ -65,6 +67,18 @@ export function toSchedule(d: ReturnType<typeof scheduleDraft>): Schedule {
 }
 export function describeSchedule(v: Schedule) {
   if (v.kind === 'once') return v.at?.replace('T', ' ')
+  if (englishUI.value) {
+    const days = (v.days || []).map((day) => label('周' + weekdays[day - 1])).join(', ')
+    if (v.kind === 'hourly')
+      return [days, v.hours === 1 ? 'Every hour' : 'Every ' + v.hours + ' hours', v.between?.join('–')]
+        .filter(Boolean)
+        .join(' ')
+    const unit = { daily: 'days', weekly: 'weeks', monthly: 'months' }[v.kind]
+    const rate = (v.every || 1) > 1 ? 'Every ' + v.every + ' ' + unit : label(frequencies[v.kind])
+    return [rate, v.kind === 'monthly' ? 'on day ' + v.day : v.kind === 'weekly' ? days : '', v.time]
+      .filter(Boolean)
+      .join(' ')
+  }
   const days = v.days?.length ? '周' + v.days.map((day) => weekdays[day - 1]).join('、') : ''
   if (v.kind === 'hourly') return [days, '每 ' + v.hours + ' 小时', v.between?.join('–')].filter(Boolean).join(' ')
   const unit = { daily: '天', weekly: '周', monthly: '月' }[v.kind]

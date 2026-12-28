@@ -11,8 +11,6 @@ import (
 	"path/filepath"
 	"slices"
 	"time"
-
-	"bqtrain/internal/hostenv"
 )
 
 // The operator selects a trusted AMD converter. Never execute a script
@@ -33,7 +31,7 @@ func (s *Service) q4nxPython() string {
 		}
 		return ""
 	}
-	return hostenv.Interpreter(s.root, s.cfg)
+	return s.TrainingPython()
 }
 
 func (s *Service) validateQ4NX(m M) error {

@@ -53,7 +53,8 @@ def train(c, backend, emit):
     mx.random.seed(seed)
     emit("phase", phase="loading_model", message="正在加载 MLX 模型")
     source = model_path(c)
-    model, tokenizer, config = load(source, return_config=True, trust_remote_code=False)
+    model, tokenizer, config = load(source, return_config=True, trust_remote_code=bool(c.get("_reviewed")))
+    source = c.get("_original_model", source)
     if not Path(source).is_absolute():
         from huggingface_hub import snapshot_download
 

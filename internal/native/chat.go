@@ -9,6 +9,7 @@ import (
 	"io"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +17,10 @@ import (
 )
 
 type run struct {
+	contextWindow                          int
+	turnMode                               string
+	personalLogin                          <-chan struct{}
+	viewers                                runViewers
 	expiry                                 *time.Timer
 	mu                                     sync.Mutex
 	id, thread, assistant, status, problem string
@@ -30,6 +35,7 @@ func (j *run) snapshot() M {
 		"status":             j.status,
 		"threadId":           j.thread,
 		"assistantMessageId": j.assistant,
+		"turnMode":           j.turnMode,
 		"error":              j.problem,
 		"createdAt":          j.started,
 		"startedAt":          j.started,
@@ -55,6 +61,10 @@ func (j *run) follow(w http.ResponseWriter, r *http.Request) (any, error) {
 	if after < 0 {
 		return nil, errors.New("事件位置无效")
 	}
+	unsubscribe := j.viewers.subscribe()
+	defer unsubscribe()
+	heartbeat := time.NewTicker(20 * time.Second)
+	defer heartbeat.Stop()
 	w.Header().Set("Content-Type", "text/event-stream")
 	ctl := http.NewResponseController(w)
 	for {
@@ -72,6 +82,10 @@ func (j *run) follow(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 		select {
 		case <-ch:
+		case <-heartbeat.C:
+			if _, e := io.WriteString(w, ": active\n\n"); e != nil || ctl.Flush() != nil {
+				return nil, sent
+			}
 		case <-r.Context().Done():
 			return nil, sent
 		}
@@ -105,6 +119,12 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M) (a
 					g.cancel()
 				}
 			case "events":
+				if j.personalLogin != nil {
+					login := s.turnLogin(r.Context())
+					if login == nil || login.Done() != j.personalLogin {
+						return nil, noAccess
+					}
+				}
 				return j.follow(w, r)
 			default:
 				return nil, errors.New("无效生成路径")
@@ -138,26 +158,97 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M) (a
 	if id == "" {
 		id = randomID()
 	}
+	var permit turnPermit
+	if value, requested := m["turnPermit"]; requested {
+		delete(m, "turnPermit")
+		token, _ := value.(string)
+		if p != base || token == "" || str(req, "thread_id") != str(m, "threadId") ||
+			str(req, "user_message_id") != str(m, "userMessageId") ||
+			m["assistantRoleplay"] != nil ||
+			req["native_tools"] != true {
+			return nil, noAccess
+		}
+		s.mu.Lock()
+		model := s.resident(str(req, "model"))
+		s.mu.Unlock()
+		var err error
+		permit, err = s.consumePersonalTurn(r.Context(), token, model, req)
+		if err != nil {
+			return nil, err
+		}
+	}
+	memoryThread := ""
+	liveSettings := p == "inference/chat/completions" && s.owner() && req["use_chat_settings"] == true
+	window := num(m, "context_window")
+	if p == base {
+		memoryThread = str(m, "threadId")
+	} else if liveSettings && req["use_chat_memory"] == true {
+		memoryThread = str(req, "thread_id")
+	}
+	delete(req, "use_chat_settings")
+	delete(req, "use_chat_memory")
+	delete(req, "context_window")
+	if s.member != nil || r.Context().Value(limitedRemoteKey{}) == true {
+		if r.Context().Value(limitedRemoteKey{}) == true && req["provider_id"] != nil {
+			return nil, noAccess
+		}
+		if e := memberChatRequest(req); e != nil {
+			return nil, e
+		}
+	}
 	_, projectContext := req["native_project_context"]
-	if projectContext && (p != base && p != "inference/chat/completions" || !s.owner() || !validProjectContextRequest(req)) {
+	if projectContext &&
+		(p != base && p != "inference/chat/completions" || !s.owner() || !validProjectContextRequest(req)) {
 		return nil, noAccess
 	}
-	if p == "/v1/chat/completions" && (req["enable_tools"] == true || req["native_tools"] == true || req["mcp_enabled"] == true) {
+	if window > 0 && req["enable_tools"] == true && (p == base || liveSettings) {
+		req["tool_context_window"] = window
+	}
+	if p == "/v1/chat/completions" &&
+		(req["enable_tools"] == true || req["native_tools"] == true || req["mcp_enabled"] == true) {
 		return nil, noAccess
 	}
 	if req["enable_tools"] == true && req["native_tools"] == nil && p != "inference/chat/count_tokens" {
 		req["native_tools"] = true
 	}
 	nativeTools := req["native_tools"] == true && req["enable_tools"] == true
-	if nativeTools && (len(list(req["tools"])) > 0 || req["provider_base_url"] != nil || req["encrypted_api_key"] != nil) {
+	if hasComputer := slices.Contains(list(req["enabled_tools"]), any("computer")); hasComputer ||
+		req["computer_session"] != nil {
+		client := location(r.Context())
+		if !hasComputer || p != base || !nativeTools || !client.Desktop || client.Remote || s.member != nil ||
+			str(req, "computer_session") == "" {
+			return nil, noAccess
+		}
+	}
+	if nativeTools &&
+		(len(list(req["tools"])) > 0 || req["provider_base_url"] != nil || req["encrypted_api_key"] != nil) {
 		return nil, noAccess
 	}
 	if nativeTools && (!s.owner() || !s.cfg.Tools) {
 		return nil, noAccess
 	}
-	if p == base {
+	if memoryThread != "" || liveSettings {
 		external := str(req, "provider_id") != "" || str(req, "external_model") != ""
-		if text := strings.TrimSpace(s.chatInstructions(str(m, "threadId"), external) + "\n" + s.skillInstructions(req)); text != "" {
+		if !external {
+			s.mu.Lock()
+			if local := s.resident(str(req, "model")); local != nil {
+				window = local.ctx
+			}
+			s.mu.Unlock()
+		}
+		var skills string
+		if p == base && s.owner() && r.Context().Value(limitedRemoteKey{}) != true {
+			req["thread_id"] = m["threadId"]
+			var e error
+			skills, e = s.resolveTurnSkills(req)
+			if e != nil {
+				return nil, e
+			}
+		}
+		global := s.globalChatPrompt(external)
+		prefix := strings.TrimSpace(global + "\n" + skills)
+		memory := s.chatMemory(memoryThread, "", external, memoryThread == "", false, memoryBudget(req, window, prefix))
+		if text := strings.TrimSpace(global + "\n" + memory.Text + "\n" + skills); text != "" {
 			messages := list(req["messages"])
 			if len(messages) > 0 && obj(messages[0])["role"] == "system" && str(obj(messages[0]), "content") != "" {
 				system := obj(messages[0])
@@ -167,10 +258,12 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M) (a
 			}
 		}
 	}
+	delete(req, "skill_selection")
 	model := str(req, "model")
 	var srv *server
 	if str(req, "provider_id") != "" || str(req, "external_model") != "" {
-		if !nativeTools && (req["enable_tools"] == true || req["mcp_enabled"] == true) || len(list(req["tools"])) > 0 || p == "inference/chat/count_tokens" {
+		if !nativeTools && (req["enable_tools"] == true || req["mcp_enabled"] == true) || len(list(req["tools"])) > 0 ||
+			p == "inference/chat/count_tokens" {
 			return nil, pass
 		}
 		model = str(req, "external_model")
@@ -190,6 +283,40 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M) (a
 			return nil, errors.New("提供商配置已更改，请重新选择模型")
 		}
 	}
+	parent := r.Context()
+	if p == base {
+		parent = context.WithValue(s.ctx, locationKey{}, location(r.Context()))
+	}
+	if permit.srv != nil {
+		parent = context.WithValue(parent, personalTurnKey{}, permit)
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if permit.srv != nil {
+		cancelTurn := cancel
+		onLogout := context.AfterFunc(permit.login, cancelTurn)
+		limit := time.AfterFunc(30*time.Minute, cancelTurn)
+		cancel = func() { onLogout(); limit.Stop(); cancelTurn() }
+	}
+	var unpin func()
+	handedOff := false
+	cleanup := func() {
+		cancel()
+		if unpin != nil {
+			unpin()
+		}
+	}
+	defer func() {
+		if !handedOff {
+			cleanup()
+		}
+	}()
+	if s.member != nil && srv == nil {
+		var err error
+		srv, unpin, err = s.member.borrow(model, cancel)
+		if err != nil {
+			return nil, err
+		}
+	}
 	s.mu.Lock()
 	if srv == nil {
 		srv = s.resident(model)
@@ -202,6 +329,10 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M) (a
 		s.mu.Unlock()
 		return nil, errors.New("请求的本地模型未加载，请先加载模型")
 	}
+	if permit.srv != nil && (srv != permit.srv || permit.login.Err() != nil) {
+		s.mu.Unlock()
+		return nil, noAccess
+	}
 	if s.active[id] != nil || s.runs[id] != nil {
 		s.mu.Unlock()
 		return nil, errors.New("生成标识重复")
@@ -210,14 +341,10 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M) (a
 		s.mu.Unlock()
 		return nil, errors.New("正在切换模型")
 	}
-	parent := r.Context()
-	if p == base {
-		parent = s.ctx
-	}
-	ctx, cancel := context.WithCancel(parent)
+	handedOff = true
 	s.active[id] = &generation{srv: srv, cancel: cancel}
 	s.mu.Unlock()
-	release := func() { cancel(); s.releaseGeneration(id) }
+	release := func() { cleanup(); s.releaseGeneration(id) }
 	if projectContext {
 		thread, user := str(req, "thread_id"), str(req, "user_message_id")
 		if p == base {
@@ -232,8 +359,22 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M) (a
 		req["cancel_id"] = id
 		req["thread_id"] = m["threadId"]
 		req["user_message_id"] = m["userMessageId"]
-		j := &run{id: id, thread: str(m, "threadId"), assistant: str(m, "assistantMessageId"), status: "running", started: now(), changed: make(chan struct{})}
-		metadata := M{"generationRunId": id, "generationSettled": false, "bqNativePending": true, "generationStatus": "running", "serverManaged": true}
+		j := &run{
+			contextWindow: window,
+			id:            id,
+			thread:        str(m, "threadId"),
+			assistant:     str(m, "assistantMessageId"),
+			status:        "running",
+			started:       now(),
+			changed:       make(chan struct{}),
+		}
+		metadata := M{
+			"generationRunId":   id,
+			"generationSettled": false,
+			"bqNativePending":   true,
+			"generationStatus":  "running",
+			"serverManaged":     true,
+		}
 		if role := m["assistantRoleplay"]; role != nil {
 			metadata["roleplay"] = role
 		}
@@ -246,7 +387,16 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M) (a
 			"content":   []M{},
 			"metadata":  metadata,
 		}
-		result, e := s.db.Exec("INSERT INTO chat_messages(id,thread_id,role,parent_id,created_at,content_json,metadata_json) SELECT ?,?,'assistant',?,?,'[]',? WHERE EXISTS(SELECT 1 FROM chat_messages WHERE thread_id=? AND id=?)", j.assistant, j.thread, m["userMessageId"], j.started, encode(metadata), j.thread, m["userMessageId"])
+		result, e := s.db.Exec(
+			"INSERT INTO chat_messages(id,thread_id,role,parent_id,created_at,content_json,metadata_json) SELECT ?,?,'assistant',?,?,'[]',? WHERE EXISTS(SELECT 1 FROM chat_messages WHERE thread_id=? AND id=?)",
+			j.assistant,
+			j.thread,
+			m["userMessageId"],
+			j.started,
+			encode(metadata),
+			j.thread,
+			m["userMessageId"],
+		)
 		if e != nil {
 			release()
 			return nil, e
@@ -255,10 +405,21 @@ func (s *Service) chat(w http.ResponseWriter, r *http.Request, p string, m M) (a
 			release()
 			return nil, errors.New("未找到本次请求对应的用户消息")
 		}
+		if s.member == nil && !location(r.Context()).Remote && !strings.HasPrefix(j.thread, "temp-") &&
+			req["enable_tools"] != true {
+			ctx = context.WithValue(ctx, savedConversation{}, true)
+		}
+		grace := s.chatGrace(srv, req, j.thread, str(m, "userMessageId"))
+		if permit.srv != nil {
+			j.turnMode = permit.mode
+			j.personalLogin = permit.login.Done()
+			grace = 0
+		}
+		j.viewers.start(cancel, grace)
+		initial := j.snapshot()
 		s.mu.Lock()
 		s.runs[id] = j
 		s.mu.Unlock()
-		initial := j.snapshot()
 		s.wg.Add(1)
 		go func() { defer s.wg.Done(); s.generate(ctx, srv, req, j, msg, release) }()
 		return initial, nil
@@ -316,11 +477,32 @@ func (srv *server) count(ctx context.Context, m M) (int, error) {
 		e = json.NewDecoder(io.LimitReader(res.Body, 32<<20)).Decode(&data)
 		return data, e
 	}
+	if pythonEngine(srv.engine) && srv.textOptions["processor"] == true {
+		data, e := get(
+			"/count",
+			M{"messages": m["messages"], "tools": m["tools"], "chat_template_kwargs": m["chat_template_kwargs"]},
+		)
+		return num(data, "count"), e
+	}
+	if srv.managed != nil {
+		v, e := get("/tokenize", M{"model": srv.alias, "messages": m["messages"], "tools": m["tools"]})
+		if e != nil {
+			return 0, e
+		}
+		n := max(num(v, "count"), len(list(v["tokens"])), num(v, "num_tokens"))
+		if n < 1 {
+			return 0, errors.New("此引擎不支持精确上下文计数")
+		}
+		return n, nil
+	}
 	if srv.engine == "splash" {
 		v, e := get("/v1/chat/completions/count_tokens", m)
 		return num(v, "input_tokens"), e
 	}
-	a, e := get("/apply-template", M{"messages": m["messages"], "chat_template_kwargs": m["chat_template_kwargs"]})
+	a, e := get(
+		"/apply-template",
+		M{"messages": m["messages"], "tools": m["tools"], "chat_template_kwargs": m["chat_template_kwargs"]},
+	)
 	if e != nil {
 		return 0, e
 	}
@@ -369,6 +551,16 @@ func (s *Service) complete(ctx context.Context, srv *server, m M) (*http.Respons
 	if srv.engine != "splash" {
 		if v := m["repetition_penalty"]; v != nil {
 			m["repeat_penalty"] = v
+		}
+		if v, ok := m["reasoning_effort"].(string); ok {
+			kwargs := obj(m["chat_template_kwargs"])
+			if v == "none" {
+				kwargs["enable_thinking"] = false
+			} else {
+				kwargs["reasoning_effort"] = v
+			}
+			m["chat_template_kwargs"] = kwargs
+			delete(m, "reasoning_effort")
 		}
 		if v, ok := m["enable_thinking"].(bool); ok {
 			kwargs := obj(m["chat_template_kwargs"])
@@ -427,6 +619,7 @@ func (s *Service) complete(ctx context.Context, srv *server, m M) (*http.Respons
 }
 
 func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg M, release func()) {
+	defer j.viewers.finish()
 	finishMonitor := s.trackRequest(j.id, "/api/inference/chat-runs", srv.id, false)
 	req["stream"] = true
 	if srv.external == nil {
@@ -440,6 +633,7 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 	}
 	lastSave := time.Now()
 	var finish string
+	var quoteCut bool
 	consume := func() error {
 		res, e := s.complete(ctx, srv, req)
 		if e != nil {
@@ -466,6 +660,7 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 				return e
 			}
 			at := now()
+			quoteCut = quoteCut || chunk["quote_cut"] == true || chunk["type"] == "quote_cut"
 			if !recordTool(&parts, chunk) && chunk["error"] != nil {
 				return errors.New(encode(chunk["error"]))
 			}
@@ -536,10 +731,15 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 		j.problem = e.Error()
 		usage["error"] = j.problem
 		reason = "interrupted"
-	} else if finish == "length" {
-		reason = "length"
+	} else {
+		window := srv.ctx
+		if window <= 0 {
+			window = j.contextWindow
+		}
+		reason = responseStop(parts, finish, quoteCut, stats, window)
 	}
 	stats.save(usage)
+	usage["completedAt"] = j.ended
 	if j.ended > j.started {
 		usage["elapsed"] = j.ended - j.started
 	}
@@ -548,6 +748,11 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 	meta["bq"] = usage
 	meta["generationSettled"] = true
 	meta["generationStatus"] = j.status
+	if j.status == "completed" {
+		if remembered := s.rememberRequest(j.thread, str(msg, "parentId")); remembered != "" {
+			meta["remembered"] = remembered
+		}
+	}
 	meta["generationSeq"] = len(j.events) + 1
 	if reason != "" {
 		meta["incomplete"] = M{"reason": reason}
@@ -564,7 +769,7 @@ func (s *Service) generate(ctx context.Context, srv *server, req M, j *run, msg 
 		j.problem = e.Error()
 	}
 	release()
-	finishMonitor(j.status, M{"prompt_tokens": usage["promptTokens"], "completion_tokens": usage["tokens"]})
+	finishMonitor(j.status, M{"prompt_tokens": usage["input"], "completion_tokens": usage["tokens"]})
 	j.emit("status", M{"status": j.status, "error": j.problem}, j.ended)
 	j.mu.Unlock()
 	// Keep completed runs for reconnects. Settled history is already on disk.

@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"runtime"
 	"strings"
+
+	"bqtrain/internal/engines"
 )
 
 const defaultEngineKey = "bq_default_engine"
@@ -16,12 +18,24 @@ func (s *Service) defaultEngineSettings(r *http.Request, m M) (any, error) {
 	switch r.Method {
 	case "PUT":
 		switch m["engine"] {
-		case "auto", "llama.cpp", "mlx-lm", "transformers", "splash":
+		case "auto",
+			"llama.cpp",
+			"mlx-lm",
+			"mlx-vlm",
+			"transformers",
+			"splash",
+			engines.VLLM,
+			engines.SGLang,
+			engines.ExLlama,
+			engines.Strata:
+			if engines.Server(str(m, "engine")) && !s.engineStore().Status(str(m, "engine")).Ready {
+				return nil, errors.New("请先安装并检查所选推理引擎")
+			}
 			if err := s.set(defaultEngineKey, m["engine"]); err != nil {
 				return nil, err
 			}
 		default:
-			return nil, errors.New("请选择自动、llama.cpp、MLX、Transformers 或 Splash")
+			return nil, errors.New("请选择可用的推理引擎")
 		}
 	case "GET":
 	default:
@@ -52,13 +66,24 @@ func chooseEngine(v weight, info, opts M, global string) engineChoice {
 	default:
 		return engineChoice{Engine: e}
 	}
-	text := (v.format == "mlx" || v.format == "safetensors") && info["vision_config"] != true && info["model_file"] == nil && opts["is_lora"] != true && !v.splashDraft
+	text := (v.format == "mlx" || v.format == "safetensors") && info["vision_config"] != true &&
+		info["model_file"] == nil &&
+		opts["is_lora"] != true &&
+		!v.splashDraft
 	if kind := str(info, "adapter_engine"); kind != "" {
 		return engineChoice{Engine: kind}
 	}
+	vision := info["vision_config"] == true && info["model_file"] == nil && !v.splashDraft
 	auto := "unsupported"
-	if v.format == "gguf" {
+	if v.format == "exl3" {
+		auto = engines.ExLlama
+	} else if v.format == "gguf" {
 		auto = "llama.cpp"
+	} else if vision && (v.format == "mlx" || v.format == "safetensors") {
+		auto = "transformers"
+		if v.format == "mlx" {
+			auto = "mlx-vlm"
+		}
 	} else if text {
 		auto = "mlx-lm"
 		if v.format == "safetensors" && (runtime.GOOS != "darwin" || runtime.GOARCH != "arm64") {
@@ -67,15 +92,26 @@ func chooseEngine(v weight, info, opts M, global string) engineChoice {
 	}
 	reason := ""
 	switch global {
+	case engines.VLLM, engines.SGLang, engines.ExLlama, engines.Strata:
+		if e := managedFormat(global, v, info); e == nil {
+			return engineChoice{Engine: global}
+		} else {
+			reason = e.Error()
+		}
 	case "transformers":
-		if text && v.format == "safetensors" && !v.partial {
+		if (text || vision) && v.format == "safetensors" && !v.partial {
 			return engineChoice{Engine: global}
 		}
-		reason = "Transformers 需要本机 Safetensors 文本模型"
+		reason = "Transformers 需要本机 Safetensors 模型"
 	case "llama.cpp":
 		if auto != "llama.cpp" {
 			reason = "llama.cpp 需要 GGUF 权重"
 		}
+	case "mlx-vlm":
+		if vision && (v.format == "mlx" || v.format == "safetensors") && !v.partial {
+			return engineChoice{Engine: global}
+		}
+		reason = "MLX-VLM 需要兼容的多模态模型"
 	case "mlx-lm":
 		if text && !v.partial && str(info, "model_type") != "" {
 			return engineChoice{Engine: global}
@@ -95,6 +131,12 @@ func chooseEngine(v weight, info, opts M, global string) engineChoice {
 }
 
 func (s *Service) modelChoice(id, q string, opts M) engineChoice {
+	if prefix, tail, ok := strings.Cut(id, ":"); ok && prefix == "npu" {
+		engine, _, _ := strings.Cut(tail, ":")
+		if engines.NPU(engine) {
+			return engineChoice{Engine: engine}
+		}
+	}
 	if e := str(opts, "engine"); e != "" && e != "auto" {
 		return chooseEngine(weight{}, nil, opts, "auto")
 	}
@@ -106,7 +148,8 @@ func (s *Service) modelChoice(id, q string, opts M) engineChoice {
 	if !ok {
 		v, ok = s.find(id, q)
 	}
-	if !ok && (gguf(id) || validRepo(id) && (strings.Contains(strings.ToLower(id), "gguf") || q != "" && !strings.Contains(strings.ToLower(id), "mlx"))) {
+	if !ok &&
+		(gguf(id) || validRepo(id) && (strings.Contains(strings.ToLower(id), "gguf") || q != "" && !strings.Contains(strings.ToLower(id), "mlx"))) {
 		v = weight{format: "gguf", partial: true}
 	}
 	var info M

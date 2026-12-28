@@ -16,7 +16,9 @@ import {
   Loader2,
   Link2Off,
 } from 'lucide-vue-next'
-import { nativeOwner, api, confirmAction, desktop, engine, navigate, upload, download, notify, route } from '../api'
+import { browserMode, user } from '../web'
+import DocumentOptions from './DocumentOptions.vue'
+import { nativeOwner, api, confirmAction, desktop, navigate, upload, download, notify, route } from '../api'
 import { esc, date, useLoad, useAction, errorText } from './common'
 import Blank from './Blank.vue'
 import Sheet from './Sheet.vue'
@@ -42,7 +44,10 @@ const query = ref(''),
   queryError = ref('')
 const files = ref<HTMLInputElement>(),
   ocr = ref(false),
-  caption = ref(false),
+  language = ref(''),
+  vision = ref(''),
+  linkOcr = ref(false),
+  linkLanguage = ref(''),
   embedding = ref<any>(),
   uploadProgress = ref('')
 const active = computed(() => bases.value.find((k) => k.id === selected.value))
@@ -51,7 +56,7 @@ const projectNative = computed(() => !!props.project && nativeOwner())
 const nativeIndex = computed(() => nativeOwner())
 const root = '/api/rag/'
 const base = computed(() => root + (props.project ? 'projects/' : 'knowledge-bases/') + esc(owner.value))
-const local = computed(() => projectNative.value || (engine.value?.platform !== 'windows'))
+const local = computed(() => user.value?.owner !== false)
 const stateNames: Record<string, string> = {
   completed: '已索引',
   failed: '失败',
@@ -85,7 +90,10 @@ async function load() {
   )
   // Opening a project can synchronize linked sources. Read the document
   // list after that transaction so additions and removals appear together.
-  const [d, f] = await Promise.all([projectNative.value ? folders.then(() => api(documents)) : api(documents), folders])
+  const [d, f] = await Promise.all([
+    projectNative.value ? folders.then(() => api(documents)) : api(documents),
+    folders,
+  ])
   if (id !== owner.value) return
   docs.value = d.documents
   links.value = f.linkedFolders
@@ -151,10 +159,17 @@ function add() {
         const data = new FormData()
         data.append('file', f)
         if (ocr.value) data.append('ocr', 'true')
-        if (caption.value) data.append('caption', 'true')
+        data.append('ocr_language', language.value)
+        if (vision.value) {
+          data.append('caption', 'true')
+          data.append('vision_model', vision.value)
+        }
         await upload(path, data)
       }
-      notify(nativeIndex.value ? '文档已在本机完成索引。' : '已提交索引任务。首次使用可能需要下载嵌入模型。', 'info')
+      notify(
+        nativeIndex.value ? '文档已在本机完成索引。' : '已提交索引任务。首次使用可能需要下载嵌入模型。',
+        'info'
+      )
     } finally {
       uploadProgress.value = ''
       await load()
@@ -169,13 +184,16 @@ async function removeDoc(d: any) {
 }
 async function saveDoc(d: any) {
   const signed = await api(root + 'documents/' + esc(d.id) + '/file-url')
-  if (projectNative.value && signed.url !== base.value.replace('/api/rag/', '/api/chat/') + '/documents/' + esc(d.id))
+  if (
+    projectNative.value &&
+    signed.url !== base.value.replace('/api/rag/', '/api/chat/') + '/documents/' + esc(d.id)
+  )
     throw new Error('项目文档地址已失效，请刷新后再试。')
   await download(signed.url, d.filename.replace(/[\\/:*?"<>|]/g, '-'))
 }
 function linkPicker() {
   perform(async () => {
-    sources.value = projectNative.value ? [] : await api(root + 'server-source-folders')
+    sources.value = await api(root + 'server-source-folders')
       .then((d) => d.folders)
       .catch(() => [])
     source.value = sources.value[0]?.id || ''
@@ -187,14 +205,17 @@ function linkPicker() {
 function submitLink(native = false) {
   perform(async () => {
     const path = base.value
-    const lease = native ? projectNative.value ? await desktop().PickWorkspaceFolder() : await desktop().PickWorkspaceFolder() : ''
+    const lease = native ? await desktop().PickWorkspaceFolder() : ''
     if (native && !lease) return
     const result = await api(path + (native ? '/linked-folders' : '/server-linked-folders'), {
       autoSync: sync.value,
+      background: true,
+      ocr: linkOcr.value,
+      language: linkLanguage.value,
       displayName: name.value || undefined,
       ...(native ? { nativePathLease: lease } : { serverFolderId: source.value }),
     })
-    if (projectNative.value && result?.error) notify(result.error, 'error')
+    if (result?.error) notify(result.error, 'error')
     popup.value = ''
     await load()
   })
@@ -207,8 +228,8 @@ async function linkAction(f: any, op: string) {
   } else if (op === 'auto') await api(path, { autoSync: !f.autoSync }, 'PATCH')
   else {
     if (op === 'rebuild' && !(await confirmAction('重新处理此目录的全部文档并生成索引？'))) return
-    const result = await api(path + '/' + op, {})
-    if (projectNative.value && result?.error) notify(result.error, 'error')
+    const result = await api(path + '/' + op, { background: true })
+    if (result?.error) notify(result.error, 'error')
   }
   await load()
 }
@@ -246,7 +267,7 @@ async function search() {
         <p>为对话提供可检索的参考资料</p>
       </div>
       <div class="row">
-        <button v-if="!nativeIndex" class="secondary" @click="navigate('settings', { tab: 'embedding' })">
+        <button class="secondary" @click="navigate('settings', { tab: 'embedding' })">
           <Settings2 :size="15" />
           嵌入模型
         </button>
@@ -257,8 +278,8 @@ async function search() {
       </div>
     </div>
     <p class="hint" v-if="nativeIndex">
-      本机离线检索支持 UTF-8 文本、有文字层的 PDF、Office 文档、HTML 和电子书。每个文件最多 8 MiB，正文最多 1 MiB。同名上传会替换旧索引。
-      {{ projectNative ? '上传的项目资料会保留原文件，关联资料从选定目录读取。' : '独立知识库仅保留解析文本。' }}
+      支持文本、PDF、图片、Office 文档、HTML 和电子书。上传文件最多 32 MiB，关联文档最多 8 MiB，单份正文最多 1
+      MiB。上传时保留原文件，关联资料从选定目录读取。
     </p>
     <div class="failure" v-if="error || unavailable">{{ error || unavailable }}</div>
     <div
@@ -307,7 +328,7 @@ async function search() {
             文档
             <span class="badge">{{ docs.length }}</span>
           </button>
-          <button v-if="!nativeIndex || projectNative" :class="{ active: mode === 'folders' }" @click="mode = 'folders'">
+          <button v-if="local" :class="{ active: mode === 'folders' }" @click="mode = 'folders'">
             关联目录
             <span class="badge">{{ links.length }}</span>
           </button>
@@ -320,14 +341,7 @@ async function search() {
               {{ uploadProgress || '添加文档' }}
             </button>
             <input ref="files" hidden type="file" multiple @change="add" />
-            <label v-if="!nativeIndex" class="check">
-              <input type="checkbox" v-model="ocr" />
-              启用 OCR
-            </label>
-            <label v-if="!nativeIndex" class="check">
-              <input type="checkbox" v-model="caption" />
-              图片描述
-            </label>
+            <DocumentOptions v-model:ocr="ocr" v-model:language="language" v-model:model="vision" />
             <div class="fill" />
             <button class="icon" title="刷新" @click="reload">
               <RefreshCw :size="15" :class="{ spin: loading }" />
@@ -343,8 +357,21 @@ async function search() {
               <span class="badge" :class="{ tinted: d.status === 'completed' }">
                 {{ stateNames[d.status] || d.status }}
               </span>
-              <button v-if="!nativeIndex || d.downloadable" class="icon" title="保存文件" :disabled="busy" @click="perform(() => saveDoc(d))"><Download :size="15" /></button>
-              <button class="icon danger" :title="d.managed ? '请从关联目录移除原文档后同步' : '移除文档'" :disabled="d.managed || busy" @click="perform(() => removeDoc(d))">
+              <button
+                v-if="!nativeIndex || d.downloadable"
+                class="icon"
+                title="保存文件"
+                :disabled="busy"
+                @click="perform(() => saveDoc(d))"
+              >
+                <Download :size="15" />
+              </button>
+              <button
+                class="icon danger"
+                :title="d.managed ? '请从关联目录移除原文档后同步' : '移除文档'"
+                :disabled="d.managed || busy"
+                @click="perform(() => removeDoc(d))"
+              >
                 <Trash2 :size="15" />
               </button>
             </div>
@@ -352,11 +379,17 @@ async function search() {
           <Blank
             v-else
             title="还没有文档"
-            :info="nativeIndex ? '可上传文本、PDF 或办公文档，无需下载嵌入模型。' : '可上传 PDF、文本或办公文档，首次生成向量时可能需要下载嵌入模型。'"
+            :info="
+              nativeIndex
+                ? '可上传文本、PDF 或办公文档，无需下载嵌入模型。'
+                : '可上传 PDF、文本或办公文档，首次生成向量时可能需要下载嵌入模型。'
+            "
           />
         </template>
         <template v-else-if="mode === 'folders'">
-          <p v-if="projectNative" class="hint">开启自动同步后，查看资料或检索项目时会检查文件变化，两次检查至少间隔 15 秒。隐藏文件和符号链接会跳过。</p>
+          <p class="hint">
+            自动同步约每分钟检查一次，打开资料或检索时也会检查，至少间隔 15 秒。隐藏文件和符号链接会跳过。
+          </p>
           <div class="tools">
             <button class="secondary" @click="linkPicker">
               <Link2 :size="15" />
@@ -374,25 +407,38 @@ async function search() {
             <p class="danger" v-if="f.error">{{ f.error }}</p>
             <div class="tools">
               <label class="check">
-                <input type="checkbox" :checked="f.autoSync" :disabled="busy" @click.prevent="perform(() => linkAction(f, 'auto'))" />
+                <input
+                  type="checkbox"
+                  :checked="f.autoSync"
+                  :disabled="busy"
+                  @click.prevent="perform(() => linkAction(f, 'auto'))"
+                />
                 自动同步
               </label>
               <div class="fill" />
-              <button class="secondary" @click="perform(() => linkAction(f, 'sync'))" :disabled="busy || !!f.activeJobId">
+              <button
+                class="secondary"
+                @click="perform(() => linkAction(f, 'sync'))"
+                :disabled="busy || !!f.activeJobId"
+              >
                 <FolderSync :size="15" />
                 同步
               </button>
-              <button @click="perform(() => linkAction(f, 'rebuild'))" :disabled="busy || !!f.activeJobId">重建</button>
-              <button class="icon danger" title="取消关联" :disabled="busy" @click="perform(() => linkAction(f, 'unlink'))">
+              <button v-if="f.activeJobId" @click="perform(() => linkAction(f, 'cancel'))">取消同步</button>
+              <button @click="perform(() => linkAction(f, 'rebuild'))" :disabled="busy || !!f.activeJobId">
+                重建
+              </button>
+              <button
+                class="icon danger"
+                title="取消关联"
+                :disabled="busy"
+                @click="perform(() => linkAction(f, 'unlink'))"
+              >
                 <Link2Off :size="15" />
               </button>
             </div>
           </div>
-          <Blank
-            v-if="!links.length"
-            title="没有关联目录"
-            info="选择文档目录后，将为其中支持的文件建立索引。"
-          />
+          <Blank v-if="!links.length" title="没有关联目录" info="选择文档目录后，将为其中支持的文件建立索引。" />
         </template>
         <template v-else>
           <form class="panel stack" @submit.prevent="search">
@@ -457,6 +503,7 @@ async function search() {
           <input type="checkbox" v-model="sync" />
           自动同步改变的文件
         </label>
+        <DocumentOptions folder v-model:ocr="linkOcr" v-model:language="linkLanguage" />
         <label v-if="sources.length">
           服务器目录
           <select v-model="source">
@@ -464,12 +511,14 @@ async function search() {
           </select>
         </label>
         <p v-else-if="!local" class="info">
-          服务器未配置来源目录，请在服务器设置 UNSLOTH_RAG_SOURCE_FOLDERS 后重新启动服务。
+          服务器未配置来源目录，请在服务器设置 BQTRAIN_RAG_SOURCE_FOLDERS 后重新启动服务。
         </p>
       </div>
       <template #footer>
         <button v-if="source" class="secondary" @click="submitLink(false)" :disabled="busy">关联服务器目录</button>
-        <button v-if="local" class="primary" @click="submitLink(true)" :disabled="busy">选择本机文件夹</button>
+        <button v-if="local" class="primary" @click="submitLink(true)" :disabled="busy">
+          {{ browserMode ? '选择服务端路径' : '选择本机文件夹' }}
+        </button>
       </template>
     </Sheet>
   </div>

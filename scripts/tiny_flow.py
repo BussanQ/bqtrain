@@ -139,6 +139,82 @@ def build(root):
         tokenizer_3=tok,
     )
     sd3.save_pretrained(root / "sd3")
+    wan.register_to_config(expand_timesteps=True)
+    wan.save_pretrained(root / "wan2.2-ti2v-5b")
+    if len(sys.argv) > 2:
+        from diffusers import (
+            AutoencoderKLFlux2,
+            Flux2KleinPipeline,
+            Flux2Transformer2DModel,
+            ZImagePipeline,
+            ZImageTransformer2DModel,
+        )
+        from transformers import Qwen3ForCausalLM, Qwen3Config
+
+        tok.chat_template = (
+            "{{ bos_token }}{% for m in messages %}{{ m['content'] }}{% endfor %}{{ eos_token }}"
+        )
+
+        def qwen(layers):
+            return Qwen3ForCausalLM(
+                Qwen3Config(
+                    vocab_size=6,
+                    hidden_size=16,
+                    intermediate_size=32,
+                    num_attention_heads=2,
+                    num_key_value_heads=2,
+                    head_dim=8,
+                    num_hidden_layers=layers,
+                    max_position_embeddings=1024,
+                    pad_token_id=0,
+                    bos_token_id=1,
+                    eos_token_id=2,
+                )
+            )
+
+        flux2 = Flux2KleinPipeline(
+            schedule,
+            AutoencoderKLFlux2(
+                block_out_channels=(8, 16, 16, 16),
+                latent_channels=4,
+                norm_num_groups=4,
+                sample_size=64,
+                layers_per_block=1,
+            ),
+            qwen(27),
+            tok,
+            Flux2Transformer2DModel(
+                in_channels=16,
+                out_channels=16,
+                num_layers=1,
+                num_single_layers=1,
+                attention_head_dim=16,
+                num_attention_heads=2,
+                joint_attention_dim=48,
+                timestep_guidance_channels=32,
+                axes_dims_rope=(4, 4, 4, 4),
+                guidance_embeds=False,
+            ),
+        )
+        flux2.save_pretrained(root / "flux.2-klein")
+        z = ZImagePipeline(
+            schedule,
+            vae,
+            qwen(2),
+            tok,
+            ZImageTransformer2DModel(
+                in_channels=4,
+                dim=32,
+                n_layers=1,
+                n_refiner_layers=1,
+                n_heads=2,
+                n_kv_heads=2,
+                cap_feat_dim=16,
+                axes_dims=[4, 6, 6],
+                axes_lens=[1024, 64, 64],
+            ),
+        )
+        z.save_pretrained(root / "z-image")
     samples = root / "samples"
     samples.mkdir(exist_ok=True)
     Image.new("RGB", (64, 64), "#1166cc").save(samples / "blue.png")

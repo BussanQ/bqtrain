@@ -81,8 +81,47 @@ func validateTrainingOptions(kind int, m M, backend string) error {
 	if m["max_seq_length"] != nil && num(m, "max_seq_length") < 2 {
 		return errors.New("序列长度至少为两个词元")
 	}
-	if e := validateRange(m, "loraplus_lr_ratio", math.SmallestNonzeroFloat64, 1e6, false); e != nil {
+	if e := validateRange(m, "loraplus_lr_ratio", math.SmallestNonzeroFloat64, 1024, false); e != nil {
 		return e
+	}
+	if e := validateRange(m, "embedding_learning_rate", math.SmallestNonzeroFloat64, math.Nextafter(1, 0), false); e != nil {
+		return e
+	}
+	if m["training_type"] == "Continued Pretraining" && m["target_modules"] != nil {
+		hasProjection := false
+		for _, target := range list(m["target_modules"]) {
+			name, _ := target.(string)
+			if strings.TrimSpace(name) != "" && name != "lm_head" && name != "embed_tokens" {
+				hasProjection = true
+			}
+		}
+		if !hasProjection {
+			return errors.New("继续预训练至少需要一个投影模块，例如 q_proj")
+		}
+	}
+	switch str(m, "rl_method") {
+	case "kto", "orpo", "dpo":
+		pref := obj(m["preference"])
+		if e := validateRange(pref, "beta", math.SmallestNonzeroFloat64, 10, false); e != nil {
+			return e
+		}
+		limit := 131072
+		if seq := num(m, "max_seq_length"); seq > 0 {
+			limit = min(seq-1, limit)
+		}
+		if e := validateRange(pref, "max_prompt_length", 8, float64(limit), true); e != nil {
+			return e
+		}
+		if m["rl_method"] == "kto" {
+			if num(m, "batch_size") < 2 && pref["loss_type"] != "apo_zero_unpaired" {
+				return errors.New("KTO 每批至少需要两条样本。")
+			}
+			for _, key := range []string{"desirable_weight", "undesirable_weight"} {
+				if e := validateRange(pref, key, math.SmallestNonzeroFloat64, 100, false); e != nil {
+					return e
+				}
+			}
+		}
 	}
 	active := func(keys ...string) int {
 		n := 0
@@ -105,7 +144,8 @@ func validateTrainingOptions(kind int, m M, backend string) error {
 	if str(m, "model_subfolder") != "" && m["is_decision"] != true {
 		return errors.New("模型子目录仅适用于决策任务")
 	}
-	if m["async_checkpoint"] == true && (backend != "cuda" || num(m, "save_steps") == 0 || str(m, "parallel_mode") == "ddp") {
+	if m["async_checkpoint"] == true &&
+		(backend != "cuda" || num(m, "save_steps") == 0 || distributedMode(str(m, "parallel_mode"))) {
 		return errors.New("异步保存需要非 DDP 的 CUDA 训练和定期检查点")
 	}
 	if backend != "cuda" &&
@@ -152,7 +192,8 @@ func validateGRPO(m M, backend string) error {
 			return e
 		}
 	}
-	if seq := num(m, "max_seq_length"); seq > 0 && max(1, num(opts, "max_prompt_length"))+num(opts, "max_completion_length") > seq {
+	if seq := num(m, "max_seq_length"); seq > 0 &&
+		max(1, num(opts, "max_prompt_length"))+num(opts, "max_completion_length") > seq {
 		return errors.New("提示和回答长度之和不能超过序列长度")
 	}
 	if e := validateRange(opts, "temperature", 0.01, 4, false); e != nil {
@@ -169,15 +210,25 @@ func validateGRPO(m M, backend string) error {
 			return e
 		}
 	}
-	if cap := str(opts, "kl_cap"); cap != "" && (backend != "cuda" || cap != "clamp" && cap != "linear" && cap != "none") {
+	if cap := str(opts, "kl_cap"); cap != "" &&
+		(backend != "cuda" || cap != "clamp" && cap != "linear" && cap != "none") {
 		return errors.New("所选 KL 截断方式需要支持它的 CUDA 训练库")
 	}
 	rules := list(opts["rewards"])
 	if len(rules) == 0 || len(rules) > 8 {
 		return errors.New("请为 GRPO 配置 1 至 8 条奖励规则")
 	}
+	nonzero := false
 	for _, r := range rules {
 		rule := obj(r)
+		if weight, present := rule["weight"]; present {
+			if weight == nil || validateRange(rule, "weight", -100, 100, false) != nil {
+				return errors.New("GRPO 奖励权重必须在 -100 到 100 之间")
+			}
+			nonzero = nonzero || weight != float64(0)
+		} else {
+			nonzero = true
+		}
 		switch str(rule, "type") {
 		case "xml_format", "exact_match":
 		case "numeric_match":
@@ -195,6 +246,9 @@ func validateGRPO(m M, backend string) error {
 		default:
 			return errors.New("未知的 GRPO 奖励规则")
 		}
+	}
+	if !nonzero {
+		return errors.New("至少一项 GRPO 奖励的权重需要非零")
 	}
 	return nil
 }

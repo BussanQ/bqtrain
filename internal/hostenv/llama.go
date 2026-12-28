@@ -6,7 +6,6 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -32,7 +31,8 @@ func LlamaDir(root string, c Config) (string, string) {
 	if c.LlamaDir != "" && filepath.Clean(c.LlamaDir) != private {
 		return c.LlamaDir, "selected"
 	}
-	if b, e := os.ReadFile(filepath.Join(root, "llama-active")); e == nil && regexp.MustCompile("^llama-b[0-9]+-[0-9]+$").Match(b) {
+	if b, e := os.ReadFile(filepath.Join(root, "llama-active")); e == nil &&
+		(installName.Match(b) || string(b) == "llama.cpp") {
 		d := filepath.Join(root, string(b))
 		if executable(filepath.Join(d, llamaBinary())) {
 			return d, "private"
@@ -68,11 +68,13 @@ func platformAsset() string {
 }
 
 type Release struct {
-	Tag    string `json:"tag_name"`
-	Notes  string `json:"body"`
-	URL    string `json:"html_url"`
-	Assets []Asset
-	Asset  Asset
+	Tag        string `json:"tag_name"`
+	Notes      string `json:"body"`
+	URL        string `json:"html_url"`
+	Assets     []Asset
+	Asset      Asset   `json:"-"`
+	Companions []Asset `json:"-"`
+	Backend    string  `json:"-"`
 }
 
 type Asset struct {
@@ -82,36 +84,10 @@ type Asset struct {
 }
 
 func Latest(ctx context.Context) (Release, error) {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, "GET", "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=5", nil)
-	res, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return Release{}, err
+	if runtime.GOOS == "darwin" && runtime.GOARCH == "amd64" {
+		return LatestFor(ctx, LlamaOptimized)
 	}
-	defer res.Body.Close()
-	if res.StatusCode == 403 || res.StatusCode == 429 {
-		return latestPage(ctx)
-	}
-	if res.StatusCode != 200 {
-		return Release{}, fmt.Errorf("GitHub HTTP %d", res.StatusCode)
-	}
-	var releases []Release
-	if err = json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(&releases); err != nil {
-		return Release{}, err
-	}
-	for _, r := range releases {
-		if !regexp.MustCompile("^b[0-9]+$").MatchString(r.Tag) {
-			continue
-		}
-		for _, a := range r.Assets {
-			if a.Name == "llama-"+r.Tag+"-bin-"+platformAsset() && a.URL == "https://github.com/ggml-org/llama.cpp/releases/download/"+r.Tag+"/"+a.Name && regexp.MustCompile("^sha256:[a-f0-9]{64}$").MatchString(a.Digest) && a.Size > 0 && a.Size <= 1<<30 {
-				r.Asset = a
-				return r, nil
-			}
-		}
-	}
-	return Release{}, errors.New("没有适合此平台且提供 SHA-256 的官方版本")
+	return LatestFor(ctx, LlamaOfficial)
 }
 
 func InstallLlama(ctx context.Context, root string, cfg Config, log func(string)) error {
@@ -122,58 +98,61 @@ func InstallLlama(ctx context.Context, root string, cfg Config, log func(string)
 	if e != nil {
 		return e
 	}
+	requested := strings.TrimSpace(os.Getenv("BQTRAIN_LLAMA_CPP_BACKEND"))
+	if requested == "" {
+		requested = "auto"
+	}
+	if build, ok := ChooseLlamaBuild(r.Builds(), requested, detectedTrainingFlavor()); ok {
+		r = r.WithBuild(build)
+	} else if requested != "auto" && requested != "cpu" {
+		return errors.New("当前版本没有所选后端的完整安装包")
+	}
 	return Deploy(ctx, root, r, false, log)
 }
 
 func Deploy(ctx context.Context, root string, r Release, upgrade bool, log func(string)) error {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	return DeployWithProgress(ctx, root, r, upgrade, log, nil)
+}
+
+func DeployWithProgress(
+	ctx context.Context,
+	root string,
+	r Release,
+	upgrade bool,
+	log func(string),
+	progress func(int64, int64),
+) error {
+	if !llamaReleaseTag.MatchString(r.Tag) || len(r.Companions) > 1 ||
+		r.Backend != "" && !variantID.MatchString(r.Backend) {
+		return errors.New("引擎安装清单无效")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Minute)
 	defer cancel()
 	tmp, e := os.MkdirTemp(root, ".llama-")
 	if e != nil {
 		return e
 	}
 	defer os.RemoveAll(tmp)
-	a := r.Asset
-	log("下载官方版本 " + a.Name)
-	req, e := http.NewRequestWithContext(ctx, "GET", a.URL, nil)
-	if e != nil {
-		return e
-	}
-	res, e := http.DefaultClient.Do(req)
-	if e != nil {
-		return e
-	}
-	defer res.Body.Close()
-	if res.StatusCode != 200 {
-		return fmt.Errorf("下载失败 HTTP %d", res.StatusCode)
-	}
-	archive := filepath.Join(tmp, "archive")
-	f, e := os.Create(archive)
-	if e != nil {
-		return e
-	}
-	h := sha256.New()
-	limit := a.Size
-	if limit == 0 {
-		limit = 1 << 30
-	}
-	n, e := io.Copy(io.MultiWriter(f, h), io.LimitReader(res.Body, limit+1))
-	closeErr := f.Close()
-	if e != nil {
-		return e
-	}
-	if closeErr != nil {
-		return closeErr
-	}
-	if n > limit || a.Size > 0 && n != a.Size || fmt.Sprintf("sha256:%x", h.Sum(nil)) != a.Digest {
-		return errors.New("官方安装包大小或 SHA-256 校验失败")
-	}
 	stage := filepath.Join(tmp, "stage")
 	if e = os.Mkdir(stage, 0700); e != nil {
 		return e
 	}
-	if e = extract(ctx, archive, stage, strings.HasSuffix(a.Name, ".zip")); e != nil {
-		return e
+	var done int64
+	for i, a := range append([]Asset{r.Asset}, r.Companions...) {
+		log("下载并验证 " + a.Name)
+		if e = downloadLlamaPart(ctx, tmp, stage, i, a, func(n int64) {
+			if progress != nil {
+				progress(done+n, r.Size())
+			}
+		}); e != nil {
+			return e
+		}
+		done += a.Size
+	}
+	if r.Backend != "" {
+		if e = WritePrivate(filepath.Join(stage, ".bq-backend"), []byte(r.Backend)); e != nil {
+			return e
+		}
 	}
 	version, e := LlamaVersion(ctx, stage)
 	if e != nil {
@@ -197,7 +176,7 @@ func Deploy(ctx context.Context, root string, r Release, upgrade bool, log func(
 	if e = os.Rename(stage, filepath.Join(root, name)); e != nil {
 		return e
 	}
-	return WritePrivate(filepath.Join(root, "llama-active"), []byte(name))
+	return useLlamaInstall(root, name)
 }
 
 func LlamaVersion(ctx context.Context, dir string) (string, error) {
@@ -228,7 +207,8 @@ func extract(ctx context.Context, archive, dir string, zipped bool) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if count > 4096 || size < 0 || size > budget || !filepath.IsLocal(name) || strings.ContainsAny(name, "\\:") || strings.Contains(name, "..") {
+		if count > 4096 || size < 0 || size > budget || !filepath.IsLocal(name) || strings.ContainsAny(name, "\\:") ||
+			strings.Contains(name, "..") {
 			return errors.New("不安全的安装包条目")
 		}
 		budget -= size
@@ -353,7 +333,8 @@ func latestPage(ctx context.Context) (Release, error) {
 	if e != nil {
 		return Release{}, e
 	}
-	digest := regexp.MustCompile(`aria-label="Copy to clipboard digest for ` + regexp.QuoteMeta(name) + `"[^>]*value="(sha256:[0-9a-f]{64})"`).FindStringSubmatch(html)
+	digest := regexp.MustCompile(`aria-label="Copy to clipboard digest for ` + regexp.QuoteMeta(name) + `"[^>]*value="(sha256:[0-9a-f]{64})"`).
+		FindStringSubmatch(html)
 	if digest == nil {
 		return Release{}, errors.New("未找到本平台对应的官方校验值")
 	}
@@ -363,4 +344,113 @@ func latestPage(ctx context.Context) (Release, error) {
 		Notes: "请在官方发布页查看变更。",
 		Asset: Asset{Name: name, Digest: digest[1], URL: base + "/download/" + tag + "/" + name},
 	}, nil
+}
+
+type llamaDownloadMeter struct {
+	at       time.Time
+	count    int64
+	progress func(int64)
+}
+
+func (m *llamaDownloadMeter) Write(p []byte) (int, error) {
+	m.count += int64(len(p))
+	if time.Since(m.at) >= 250*time.Millisecond {
+		m.at = time.Now()
+		m.progress(m.count)
+	}
+	return len(p), nil
+}
+func downloadLlamaPart(ctx context.Context, tmp, stage string, index int, a Asset, progress func(int64)) error {
+	if a.Size < 0 || a.Size > 1<<30 || !checksum.MatchString(a.Digest) {
+		return errors.New("引擎安装清单无效")
+	}
+	req, e := http.NewRequestWithContext(ctx, "GET", a.URL, nil)
+	if e != nil {
+		return e
+	}
+	res, e := http.DefaultClient.Do(req)
+	if e != nil {
+		return e
+	}
+	defer res.Body.Close()
+	if res.StatusCode != 200 {
+		return fmt.Errorf("下载失败 HTTP %d", res.StatusCode)
+	}
+	archive := filepath.Join(tmp, fmt.Sprintf("archive-%d", index))
+	f, e := os.OpenFile(archive, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if e != nil {
+		return e
+	}
+	h := sha256.New()
+	limit := a.Size
+	if limit == 0 {
+		limit = 1 << 30
+	}
+	meter := &llamaDownloadMeter{progress: progress}
+	n, e := io.Copy(io.MultiWriter(f, h, meter), io.LimitReader(res.Body, limit+1))
+	closed := f.Close()
+	if e != nil {
+		return e
+	}
+	if closed != nil {
+		return closed
+	}
+	if n > limit || a.Size > 0 && n != a.Size || fmt.Sprintf("sha256:%x", h.Sum(nil)) != a.Digest {
+		return errors.New("官方安装包大小或 SHA-256 校验失败")
+	}
+	progress(n)
+	return extract(ctx, archive, stage, strings.HasSuffix(a.Name, ".zip"))
+}
+
+func useLlamaInstall(root, name string) error {
+	if !installName.MatchString(name) && name != "llama.cpp" {
+		return errors.New("引擎安装清单无效")
+	}
+	current, src := LlamaDir(root, Config{})
+	if src == "private" && filepath.Base(current) != name {
+		if err := WritePrivate(filepath.Join(root, "llama-previous"), []byte(filepath.Base(current))); err != nil {
+			return err
+		}
+	}
+	return WritePrivate(filepath.Join(root, "llama-active"), []byte(name))
+}
+
+type LlamaInstall struct {
+	ID      string `json:"id"`
+	Tag     string `json:"tag"`
+	Backend string `json:"backend"`
+}
+
+func PreviousLlama(root string) *LlamaInstall {
+	v, e := os.ReadFile(filepath.Join(root, "llama-previous"))
+	if e != nil || !(installName.Match(v) || string(v) == "llama.cpp") {
+		return nil
+	}
+	dir := filepath.Join(root, string(v))
+	active, kind := LlamaDir(root, Config{})
+	if active == dir || kind != "private" {
+		return nil
+	}
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	tag, e := os.ReadFile(filepath.Join(dir, ".bq-version"))
+	if e != nil || !llamaReleaseTag.Match(tag) || !executable(filepath.Join(dir, llamaBinary())) {
+		return nil
+	}
+	return &LlamaInstall{string(v), string(tag), LlamaBackend(dir)}
+}
+func RollbackLlama(ctx context.Context, root, id string) error {
+	before := PreviousLlama(root)
+	if before == nil || before.ID != id {
+		return errors.New("没有可恢复的版本")
+	}
+	if _, e := LlamaVersion(ctx, filepath.Join(root, id)); e != nil {
+		return fmt.Errorf("llama-server 验证失败: %w", e)
+	}
+	if e := ctx.Err(); e != nil {
+		return e
+	}
+	return useLlamaInstall(root, id)
 }

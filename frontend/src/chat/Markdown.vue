@@ -1,6 +1,10 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref, watch } from 'vue'
-import { copy, external, alertError } from '../api'
+import { linkActions } from './resourceMenu'
+import { link, openPreview } from './browser'
+import { copy, alertError } from '../api'
+import { chatDisplay } from './conversation'
+import { label, locale } from '../language'
 import { renderMarkdown } from './markdown'
 
 const props = defineProps<{ text: string; streaming?: boolean }>()
@@ -12,7 +16,7 @@ function render() {
   html.value = renderMarkdown(props.text)
 }
 watch(
-  () => [props.text, props.streaming],
+  () => [props.text, props.streaming, locale.value],
   () => {
     if (!props.streaming || !html.value) {
       clearTimeout(timer)
@@ -28,17 +32,50 @@ function click(e: MouseEvent) {
   if (anchor) {
     e.preventDefault()
     const url = anchor.getAttribute('href')
-    if (url) void external(url).catch(alertError)
+    if (url) void link(url).catch(alertError)
   }
-  if (el.closest('button')) void copy(el.closest('.snippet')?.querySelector('code')?.textContent || '')
+  const action = el.closest('button')
+  if (action) {
+    const block = el.closest('.snippet')
+    const code = block?.querySelector('code')?.textContent || ''
+    if (action.classList.contains('fold-action')) {
+      const expanded = !!block?.classList.toggle('unfolded')
+      action.textContent = label(expanded ? '折叠代码' : '展开代码')
+      action.setAttribute('aria-expanded', String(expanded))
+    } else if (action.classList.contains('preview-action'))
+      openPreview(code, block?.querySelector('.code-head span')?.textContent || 'html')
+    else void copy(code)
+  }
+}
+function preview(e: MouseEvent) {
+  const anchor = (e.target as HTMLElement).closest('a')
+  if (!anchor) return
+  if (!chatDisplay.showLinkPreviews) {
+    anchor.removeAttribute('title')
+    return
+  }
+  const url = anchor.getAttribute('href')
+  if (url) anchor.setAttribute('title', url.slice(0, 500))
 }
 </script>
 
 <template>
-  <div class="markdown" @click="click" @auxclick.prevent v-html="html"></div>
+  <div
+    class="markdown"
+    :class="{ folded: chatDisplay.collapseHtml }"
+    @contextmenu="linkActions($event)"
+    @mouseover="preview"
+    @click="click"
+    @auxclick.prevent
+    v-html="html"
+  ></div>
 </template>
 
 <style scoped>
+.markdown:not(.folded) :deep(.fold-action),
+.markdown.folded :deep(.html-snippet:not(.unfolded) pre) {
+  display: none;
+}
 .markdown {
   font-size: 15px;
   line-height: 1.78;

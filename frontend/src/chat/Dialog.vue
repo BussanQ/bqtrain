@@ -2,7 +2,10 @@
 import { onActivated, onDeactivated, onBeforeUnmount, onMounted, ref } from 'vue'
 import { X } from 'lucide-vue-next'
 
-withDefaults(defineProps<{ title: string; width?: number; drawer?: boolean }>(), { width: 540 })
+const props = withDefaults(
+  defineProps<{ title: string; width?: number; drawer?: boolean; embedded?: boolean }>(),
+  { width: 540 }
+)
 const emit = defineEmits<{ close: [] }>()
 const pane = ref<HTMLElement>()
 const visible = ref(true)
@@ -30,18 +33,37 @@ function onKey(e: KeyboardEvent) {
     targets[0].focus()
   }
 }
+// An async action can disable its focused button and move focus to the
+// document. Keep Escape working for the topmost open dialog in that case.
+function bodyKey(e: KeyboardEvent) {
+  if (
+    e.key === 'Escape' &&
+    e.target === document.body &&
+    visible.value &&
+    pane.value &&
+    Array.from(document.querySelectorAll('[role="dialog"]')).at(-1) === pane.value
+  )
+    onKey(e)
+}
 onMounted(() => {
+  if (props.embedded) return
+  document.addEventListener('keydown', bodyKey)
   original = document.activeElement as HTMLElement | null
   const first = pane.value?.querySelector<HTMLElement>('[autofocus]')
   ;(first || pane.value)?.focus({ preventScroll: true })
 })
 onBeforeUnmount(() => {
+  document.removeEventListener('keydown', bodyKey)
   original?.focus({ preventScroll: true })
 })
 </script>
 
 <template>
-  <Teleport to="body">
+  <div v-if="embedded" class="embedded">
+    <slot />
+    <footer v-if="$slots.footer"><slot name="footer" /></footer>
+  </div>
+  <Teleport v-else to="body">
     <div v-if="visible" class="shade" :class="{ drawer }" @click.self="emit('close')" @keydown="onKey">
       <section
         ref="pane"
@@ -65,6 +87,14 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.embedded {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.embedded footer {
+  flex-wrap: wrap;
+  padding: 14px 0;
+}
 .shade {
   position: fixed;
   z-index: 120;

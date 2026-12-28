@@ -18,16 +18,18 @@ export const modes: Record<string, string> = {
   custom: '自定义',
 }
 export const trainingBackend = (f: TrainForm, device: string) =>
-  device === 'mlx' &&
-  !(f.mode === 'decision' && f.p.decision_head) &&
-  (f.mode !== 'text' || isRL(f.objective) || f.p.parallel_mode === 'ddp' || f.p.training_backend === 'cpu')
+  f.p.training_backend === 'cpu' && f.mode !== 'diffusion'
     ? 'cpu'
-    : device
+    : device === 'mlx' &&
+        !(f.mode === 'decision' && f.p.decision_head) &&
+        (f.mode !== 'text' || isRL(f.objective) || f.p.parallel_mode === 'ddp' || f.p.training_backend === 'cpu')
+      ? 'cpu'
+      : device
 export const cpuOptimizer = (name: string) => (['sgd', 'adafactor'].includes(name) ? name : 'adamw_torch')
 export const discreteDevice = (device: string) => ['cuda', 'rocm', 'xpu'].includes(device)
 export const ggufModel = (f: TrainForm) => f.p.model_format === 'gguf' || /gguf/i.test(f.p.model_name)
 export const explicitMulti = (mode: string) => ['ddp', 'fsdp2', 'tp', 'pp', 'cp', 'ep', 'custom'].includes(mode)
-export const asyncUnavailable = (mode: string) => ['ddp', 'fsdp2', 'tp', 'pp', 'ep'].includes(mode)
+export const asyncUnavailable = (mode: string) => explicitMulti(mode)
 export const modeSupportsAdapter = (f: TrainForm) => f.mode !== 'diffusion' && f.objective !== 'full'
 export function variantProblem(f: TrainForm, device: string, variant: string) {
   if (!modeSupportsAdapter(f) || !variant || variant === 'use_rslora') return ''

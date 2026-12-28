@@ -98,12 +98,18 @@ async function change(row: Transcript, editing = false) {
     alertError(e)
   }
 }
-function exportRecord(format: 'txt' | 'json' | 'srt') {
+function exportRecord(format: 'txt' | 'json' | 'srt' | 'vtt') {
   const r = record.value
   const title = (r?.title || '转写').replace(/[\\/:*?"<>|]/g, '-').slice(0, 100)
+  const segments = (r?.segments || []).map((seg) => {
+    const label =
+      seg.speaker &&
+      (names.value[seg.speaker] || r?.speakers?.find((s) => s.id === seg.speaker)?.label || seg.speaker)
+    return { ...seg, text: label ? label + '　' + seg.text : seg.text }
+  })
   const data =
-    format === 'srt'
-      ? serializeSrt(r?.segments || [])
+    format === 'srt' || format === 'vtt'
+      ? serializeSrt(segments, format === 'vtt')
       : format === 'json'
         ? JSON.stringify(r, null, 2)
         : text.value
@@ -115,12 +121,13 @@ function exportRecord(format: 'txt' | 'json' | 'srt') {
     <div v-if="text" class="panel stack">
       <header class="row">
         <h3 class="truncate">{{ record?.title || '语音转写' }}</h3>
+        <span v-if="record?.translated" class="badge">英译</span>
         <span v-if="record?.language" class="badge">{{ record.language }}</span>
         <span v-if="record?.duration" class="hint">{{ audioTime(record.duration) }}</span>
       </header>
       <div class="transcript">{{ text }}</div>
       <details v-if="record?.segments?.length">
-        <summary>时间轴 · {{ record.segments.length }} 段</summary>
+        <summary>时间轴 · {{ record.segments.length }} 段 {{ record.approximate ? ' · 分段估计' : '' }}</summary>
         <div class="segments">
           <div v-for="(seg, i) in record.segments" :key="i" class="segment">
             <span>{{ subtitleTime(seg.start).replace(',', '.') }}</span>
@@ -162,6 +169,7 @@ function exportRecord(format: 'txt' | 'json' | 'srt') {
           TXT
         </button>
         <button v-if="record?.segments?.length" @click="exportRecord('srt')">SRT</button>
+        <button v-if="record?.segments?.length" @click="exportRecord('vtt')">VTT</button>
         <button v-if="record" @click="exportRecord('json')">JSON</button>
       </div>
     </div>

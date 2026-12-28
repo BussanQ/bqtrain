@@ -4,6 +4,7 @@ import { MessageSquarePlus, MicOff, Save, UserRound } from 'lucide-vue-next'
 import { alertError, api, blobURL, navigate } from '../api'
 import type { Project } from './protocol'
 import type { Person, Persona, Scene } from './people'
+import { personOptions } from './personOptions'
 import Dialog from './Dialog.vue'
 
 const props = defineProps<{ scene?: Scene; initial?: string[]; people?: Person[]; assistant?: boolean }>()
@@ -15,7 +16,11 @@ const selected = ref<string[]>(props.scene?.cast.map((c) => c.characterId) || pr
 const muted = ref<string[]>(props.scene?.cast.filter((c) => c.muted).map((c) => c.characterId) || [])
 const persona = ref(props.scene?.personaId || '')
 const project = ref('')
-const name = ref('')
+const name = ref(props.scene?.userName || '')
+const greeting = ref(0)
+const opening = computed(() =>
+  rows.value.find((x) => x.id === selected.value.find((id) => !muted.value.includes(id)))
+)
 const search = ref('')
 const working = ref(false)
 const settings = reactive({
@@ -24,9 +29,9 @@ const settings = reactive({
     text: props.scene?.settings?.authorsNote?.text || '',
     depth: props.scene?.settings?.authorsNote?.depth ?? 4,
   },
-  replyOrder: props.scene?.settings?.replyOrder || 'natural',
-  allowSelfReplies: props.scene?.settings?.allowSelfReplies || false,
-  view: props.scene?.settings?.view || 'chat',
+  replyOrder: props.scene?.settings?.replyOrder || personOptions.replyOrder,
+  allowSelfReplies: props.scene?.settings?.allowSelfReplies ?? personOptions.selfReplies,
+  view: props.scene?.settings?.view || personOptions.view,
 })
 const visible = computed(() =>
   rows.value.filter((p) => p.name.toLowerCase().includes(search.value.trim().toLowerCase()))
@@ -68,6 +73,8 @@ async function submit() {
     if (props.scene) {
       const existing = props.scene.cast.map((c) => c.characterId)
       const delta = {
+        order: selected.value,
+        userName: name.value.trim(),
         remove: existing.filter((x) => !selected.value.includes(x)),
         add: selected.value.filter((x) => !existing.includes(x)),
         mute: Object.fromEntries(selected.value.map((id) => [id, muted.value.includes(id)])),
@@ -83,7 +90,8 @@ async function submit() {
     } else {
       const { threadId } = await api('/api/characters/chats', {
         characterIds: selected.value,
-        personaId: persona.value || undefined,
+        greeting: greeting.value,
+        personaId: persona.value || null,
         userName: name.value.trim(),
         projectId: project.value || undefined,
         settings,
@@ -142,6 +150,29 @@ async function submit() {
           </button>
         </div>
       </div>
+      <div v-if="selected.length > 1" class="row">
+        <span>发言顺序</span>
+        <button
+          v-for="(id, i) in selected"
+          :key="id"
+          :disabled="i === 0"
+          class="secondary"
+          title="前移一位"
+          @click="selected.splice(i - 1, 2, id, selected[i - 1])"
+        >
+          {{ i + 1 }} · {{ rows.find((p) => p.id === id)?.name || '已删除' }}
+        </button>
+      </div>
+      <label v-if="!scene && opening && (opening.firstMes || opening.alternateGreetings?.length)">
+        开场白
+        <select v-model="greeting">
+          <option :value="-1">无开场白</option>
+          <option :value="0">{{ opening.firstMes?.slice(0, 96) || '默认' }}</option>
+          <option v-for="(v, i) in opening.alternateGreetings" :key="i" :value="i + 1">
+            {{ v.slice(0, 96) }}
+          </option>
+        </select>
+      </label>
       <div class="cols">
         <label>
           我的身份
@@ -150,7 +181,7 @@ async function submit() {
             <option v-for="p in personas" :key="p.id" :value="p.id">{{ p.name }}</option>
           </select>
         </label>
-        <label v-if="!persona && !scene">
+        <label v-if="!persona">
           称呼
           <input v-model="name" placeholder="User" maxlength="200" />
         </label>

@@ -38,7 +38,8 @@ func TestTaskCalendar(t *testing.T) {
 			t.Fatalf("%v: %v %v", tt, got, e)
 		}
 	}
-	if n, e := nextTime(M{"timezone": "UTC", "schedule": M{"kind": "hourly", "hours": 1}}, 13200000, 3600000); e != nil || n != int64(14400000) {
+	if n, e := nextTime(M{"timezone": "UTC", "schedule": M{"kind": "hourly", "hours": 1}}, 13200000, 3600000); e != nil ||
+		n != int64(14400000) {
 		t.Fatal(n, e)
 	}
 	for _, v := range []M{{"kind": "hourly", "hours": 0}, {"kind": "daily", "time": "25:00"}, {"kind": "weekly", "time": "12:00", "days": []int{8}}, {"kind": "daily", "time": "02:00", "every": 0}} {
@@ -179,7 +180,13 @@ func TestTaskLifecycle(t *testing.T) {
 	})
 	s.models = []*server{{id: "mock.gguf", base: srv.URL, alias: "safe"}}
 	s.StartScheduler(func() bool { return true })
-	create := M{"title": "test", "prompt": "test", "timezone": "UTC", "schedule": M{"kind": "hourly", "hours": 1}, "archiveSuccessful": true}
+	create := M{
+		"title":             "test",
+		"prompt":            "test",
+		"timezone":          "UTC",
+		"schedule":          M{"kind": "hourly", "hours": 1},
+		"archiveSuccessful": true,
+	}
 	a := taskAPI(t, s, "POST", "", create, 201)
 	path := "/" + str(a, "id")
 	next := a["nextRunAt"]
@@ -210,7 +217,8 @@ func TestTaskLifecycle(t *testing.T) {
 		t.Fatal(history)
 	}
 	threadID := str(obj(list(history["runs"])[0]), "threadId")
-	if records, e := rows(s.db, messages+ordered, threadID); e != nil || len(records) != 2 || !strings.Contains(encode(records), "scheduledTask") {
+	if records, e := rows(s.db, messages+ordered, threadID); e != nil || len(records) != 2 ||
+		!strings.Contains(encode(records), "scheduledTask") {
 		t.Fatal(records, e)
 	}
 	if a := taskAPI(t, s, "PATCH", path, M{"enabled": true}, 200); a["status"] != "active" {
@@ -220,7 +228,8 @@ func TestTaskLifecycle(t *testing.T) {
 	taskAPI(t, s, "PATCH", path, M{"tools": []string{"web_search"}}, 200)
 	taskAPI(t, s, "POST", path+"/run", M{}, 422)
 	time.Sleep(80 * time.Millisecond)
-	if a := taskAPI(t, s, "GET", path, nil, 200); a["blockedReason"] == nil || obj(a["lastRun"])["status"] == "queued" || calls.Load() != 1 {
+	if a := taskAPI(t, s, "GET", path, nil, 200); a["blockedReason"] == nil || obj(a["lastRun"])["status"] == "queued" ||
+		calls.Load() != 1 {
 		t.Fatal(a)
 	}
 	taskAPI(t, s, "DELETE", path, nil, 204)
@@ -242,11 +251,16 @@ func TestTaskLegacyAndConcurrency(t *testing.T) {
 		return s
 	}
 	a := newService()
-	_, e := a.db.Exec(`CREATE TABLE scheduled_tasks(id TEXT PRIMARY KEY,owner_subject TEXT NOT NULL,title TEXT NOT NULL,prompt TEXT NOT NULL,schedule_json TEXT NOT NULL,timezone TEXT NOT NULL,enabled INTEGER NOT NULL,next_run_at INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,web_search INTEGER DEFAULT 0);
- INSERT INTO scheduled_tasks VALUES('legacy','unsloth','synthetic','test','{"kind":"hourly","hours":1}','UTC',1,3600000,1,1,0),('tools','unsloth','safe','test','{"kind":"hourly","hours":1}','UTC',0,NULL,1,1,1);
+	_, e := a.db.Exec(
+		`CREATE TABLE scheduled_tasks(id TEXT PRIMARY KEY,owner_subject TEXT NOT NULL,title TEXT NOT NULL,prompt TEXT NOT NULL,schedule_json TEXT NOT NULL,timezone TEXT NOT NULL,enabled INTEGER NOT NULL,next_run_at INTEGER,created_at INTEGER NOT NULL,updated_at INTEGER NOT NULL,web_search INTEGER DEFAULT 0);
+ INSERT INTO scheduled_tasks VALUES('legacy','unsloth','synthetic','test','{"kind":"hourly","hours":1}','UTC',1,3600000,1,1,0),('tools','unsloth','safe','test','{"kind":"hourly","hours":1}','UTC',0,NULL,1,1,1),('outside','bqtrain','external','test','{"kind":"hourly","hours":1}','UTC',1,1000,1,1,0);
  CREATE TABLE scheduled_task_runs(id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES scheduled_tasks(id) ON DELETE CASCADE,source TEXT NOT NULL,status TEXT NOT NULL,scheduled_for INTEGER,created_at INTEGER NOT NULL,started_at INTEGER,finished_at INTEGER,heartbeat_at INTEGER,worker_id TEXT,thread_id TEXT,model TEXT,error_code TEXT,error TEXT);
- INSERT INTO scheduled_task_runs(id,task_id,source,status,created_at,finished_at) VALUES('prev','legacy','manual','succeeded',2,4)`)
+ INSERT INTO scheduled_task_runs(id,task_id,source,status,created_at,finished_at) VALUES('prev','legacy','manual','succeeded',2,4)`,
+	)
 	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = a.db.Exec(`INSERT INTO scheduled_task_runs(id,task_id,source,status,created_at,started_at) VALUES('other','outside','manual','running',1,1)`); e != nil {
 		t.Fatal(e)
 	}
 	b := newService()
@@ -275,6 +289,15 @@ func TestTaskLegacyAndConcurrency(t *testing.T) {
 	if n.Load() != 1 {
 		t.Fatal(n.Load())
 	}
+	var migrated, protected int
+	if e = a.db.QueryRow("SELECT count(*) FROM scheduled_tasks WHERE owner_subject='bqtrain' AND bq_owned=1").Scan(&migrated); e != nil ||
+		migrated != 2 {
+		t.Fatal(e, migrated)
+	}
+	if e = a.db.QueryRow("SELECT count(*) FROM scheduled_task_runs WHERE id='other' AND status='running'").Scan(&protected); e != nil ||
+		protected != 1 {
+		t.Fatal(e, protected)
+	}
 	a.Close()
 	b.Close()
 	c := newService()
@@ -286,7 +309,11 @@ func TestTaskLegacyAndConcurrency(t *testing.T) {
 	if _, run, e := q.claim(13400000); e != nil || run != nil {
 		t.Fatal(run, e)
 	}
-	h, e := rows(c.db, "SELECT * FROM scheduled_task_runs ORDER BY created_at")
+	if e = c.db.QueryRow("SELECT count(*) FROM scheduled_task_runs WHERE id='other' AND status='running' AND finished_at IS NULL").Scan(&protected); e != nil ||
+		protected != 1 {
+		t.Fatal(e, protected)
+	}
+	h, e := rows(c.db, "SELECT * FROM scheduled_task_runs WHERE task_id='legacy' ORDER BY created_at")
 	if e != nil || len(h) != 2 || h[0]["id"] != "prev" || h[1]["error_code"] != "interrupted" {
 		t.Fatal(h, e)
 	}
@@ -315,7 +342,14 @@ func TestTaskTimerRestart(t *testing.T) {
 		return s
 	}
 	s := start()
-	task := taskAPI(t, s, "POST", "", M{"title": "timed", "prompt": "test", "timezone": "UTC", "schedule": M{"kind": "hourly", "hours": 1}}, 201)
+	task := taskAPI(
+		t,
+		s,
+		"POST",
+		"",
+		M{"title": "timed", "prompt": "test", "timezone": "UTC", "schedule": M{"kind": "hourly", "hours": 1}},
+		201,
+	)
 	s.Close()
 	db, e := openDB(root + "/workspace/bqtrain.db")
 	if e != nil {
@@ -338,7 +372,8 @@ func TestTaskTimerRestart(t *testing.T) {
 	}
 	got := taskAPI(t, s, "GET", "/"+str(task, "id"), nil, 200)
 	run := obj(got["lastRun"])
-	if run["source"] != "schedule" || run["status"] != "succeeded" || int64(num(run, "scheduledFor")) != due || int64(num(got, "nextRunAt")) != due+4*3600000 {
+	if run["source"] != "schedule" || run["status"] != "succeeded" || int64(num(run, "scheduledFor")) != due ||
+		int64(num(got, "nextRunAt")) != due+4*3600000 {
 		t.Fatal(got)
 	}
 	s.Close()

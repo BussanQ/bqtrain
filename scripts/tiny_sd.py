@@ -65,6 +65,22 @@ pipe = StableDiffusionPipeline(
     requires_safety_checker=False,
 )
 pipe.save_pretrained(out)
+if "control" in sys.argv[2:]:
+    from diffusers import ControlNetModel
+
+    control = ControlNetModel.from_unet(unet, conditioning_embedding_out_channels=(4, 8, 8, 16))
+    for layer in [
+        *control.controlnet_down_blocks,
+        control.controlnet_mid_block,
+        control.controlnet_cond_embedding.conv_out,
+    ]:
+        torch.nn.init.normal_(layer.weight, std=0.12)
+    control.save_pretrained(out / "controlnet")
+    from safetensors.torch import save_file
+
+    save_file(
+        {"clip_l": torch.randn(2, 16), "clip_g": torch.randn(2, 16)}, str(out / "tiny-vector.safetensors")
+    )
 data = out / "samples"
 data.mkdir(exist_ok=True)
 Image.new("RGB", (112, 64), "#396ac6").save(data / "a.png")

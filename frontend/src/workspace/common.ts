@@ -1,3 +1,5 @@
+import { label as translateUI } from '../words'
+import { formattedDate } from '../formatting.ts'
 import { onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
 import { alertError, connected } from '../api'
 import './common.css'
@@ -17,13 +19,12 @@ export function date(n?: number | string | null, seconds = false) {
   const d = new Date(typeof n === 'number' && n < 1e11 ? n * 1000 : n)
   return Number.isNaN(d.valueOf())
     ? '—'
-    : d.toLocaleString('zh-CN', {
+    : formattedDate(d, {
         month: '2-digit',
         day: '2-digit',
         hour: '2-digit',
         minute: '2-digit',
         second: seconds ? '2-digit' : undefined,
-        hour12: false,
       })
 }
 export const duration = (s?: number) =>
@@ -32,10 +33,10 @@ export const duration = (s?: number) =>
     : s < 1
       ? (s * 1000).toFixed(0) + ' ms'
       : s < 60
-        ? s.toFixed(1) + ' 秒'
+        ? s.toFixed(1) + translateUI(' 秒')
         : s < 3600
-          ? Math.floor(s / 60) + ' 分 ' + Math.floor(s % 60) + ' 秒'
-          : Math.floor(s / 3600) + ' 小时 ' + Math.floor((s % 3600) / 60) + ' 分'
+          ? Math.floor(s / 60) + translateUI(' 分 ') + Math.floor(s % 60) + translateUI(' 秒')
+          : Math.floor(s / 3600) + translateUI(' 小时 ') + Math.floor((s % 3600) / 60) + translateUI(' 分')
 export const id = () =>
   typeof crypto.randomUUID === 'function'
     ? crypto.randomUUID()
@@ -56,17 +57,31 @@ export function useLoad(fn: () => Promise<void>, period = 0) {
     loading = ref(false)
   let interval = 0,
     started = false
-  async function reload() {
-    if (loading.value || !connected()) return
-    loading.value = true
-    try {
-      await fn()
-      error.value = ''
-    } catch (e) {
-      error.value = errorText(e)
-    } finally {
-      loading.value = false
+  // A mutation may finish while the initial list is still in flight. Collapse
+  // overlapping refreshes into one follow-up read instead of dropping it.
+  let running: Promise<void> | undefined
+  let pending = false
+  async function reload(): Promise<void> {
+    if (!connected()) return
+    if (running) {
+      pending = true
+      return running
     }
+    loading.value = true
+    running = Promise.resolve().then(async () => {
+      do {
+        pending = false
+        try {
+          await fn()
+          error.value = ''
+        } catch (e) {
+          error.value = errorText(e)
+        }
+      } while (pending && started && connected())
+      running = undefined
+      loading.value = false
+    })
+    return running
   }
   function start() {
     if (started) return
@@ -74,7 +89,7 @@ export function useLoad(fn: () => Promise<void>, period = 0) {
     void reload()
     if (period)
       interval = window.setInterval(() => {
-        if (!document.hidden) void reload()
+        if (!document.hidden && !loading.value) void reload()
       }, period)
   }
   function stop() {

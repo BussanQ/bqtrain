@@ -1,8 +1,11 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, onMounted, ref } from 'vue'
 import { Cable, Check, Cpu, Network, Plus, RefreshCw, Trash2 } from 'lucide-vue-next'
 import { api, confirmAction, nativeOwner } from '../api'
 import { errorText } from './catalog'
+import { useRecipeLaunch } from './recipeLaunch'
+import { modelKey } from '../chat/protocol'
 import {
   clone,
   hasLiteralSecret,
@@ -31,6 +34,9 @@ const service = computed<Config | undefined>(() =>
 const local = computed(() => service.value?.is_local === true)
 const used = computed(() => draft.value.model_configs.filter((m) => m.provider === service.value?.name).length)
 const loaded = ref<{ id: string; quant?: string }[]>([])
+const runtime = useRecipeLaunch()
+const current = computed(() => runtime.locate(model.value?.model, model.value?.gguf_variant))
+const encoder = ref<string>()
 interface SavedConnection {
   id: string
   display_name: string
@@ -135,9 +141,24 @@ function pick(id: string) {
   m.model = id
   m.gguf_variant = loaded.value.find((item) => item.id === id)?.quant
 }
+function localWeight(key: string) {
+  const option = runtime.local.local.find((item) => modelKey(item) === key)
+  const selected = model.value
+  if (!selected || !option) return
+  selected.model = option.id
+  selected.gguf_variant = option.quant
+}
+async function loadHere() {
+  const item = current.value
+  if (!item || runtime.local.loading) return
+  if (!(await confirmAction('在本机加载 ' + item.name + '？已在使用的模型将继续保留。'))) return
+  if (await runtime.local.load(item, true)) await residents()
+}
 async function residents() {
   try {
-    loaded.value = (await api(nativeOwner() ? prefix + '/models' : '/api/inference/loaded-models')).data || []
+    await runtime.local.refresh()
+    loaded.value = runtime.local.local.filter((m) => m.loaded)
+    encoder.value = (await api<{ id?: string }>('/api/settings/embedding-model').catch(() => ({ id: '' }))).id
     if (nativeOwner()) {
       connections.value = (await api<{ providers: SavedConnection[] }>(prefix + '/providers')).providers
     }
@@ -261,7 +282,7 @@ onMounted(residents)
           <label v-if="service && nativeOwner()" class="field wide">
             模型来源
             <select :value="selectedSource" @change="changeSource">
-              <option value="local">本机已加载的模型</option>
+              <option value="local">本机模型</option>
               <option value="custom">自定义 OpenAI 兼容端点</option>
               <option v-if="service.bq_provider_id && !bound" :value="selectedSource" disabled>
                 原连接已变更或不可用，请重新选择
@@ -272,15 +293,19 @@ onMounted(residents)
             </select>
           </label>
           <template v-if="service && local">
-            <div class="wide">
+            <div class="wide" v-if="params.generation_type === 'embedding'">
+              <p class="hint">工作区嵌入模型 · {{ encoder || '还没有设置' }}</p>
+              <button type="button" :disabled="!encoder" class="secondary" @click="pick('local:embedding')">
+                使用工作区嵌入模型
+              </button>
+            </div>
+            <div v-else-if="params.generation_type === 'image'" class="wide">
+              <p class="hint">请在多媒体页选用图像生成模型。</p>
+              <button type="button" class="secondary" @click="pick('local')">使用当前图像模型</button>
+            </div>
+            <div v-else class="wide">
               <div class="row">
-                <span class="hint push">
-                  {{
-                    nativeOwner()
-                      ? '本机服务 · 使用已加载的模型，图像模型请先在多媒体中选择'
-                      : '本地服务 · 每次运行可使用一个已加载模型'
-                  }}
-                </span>
+                <span class="hint push">在此加载，或在运行配方时确认加载。</span>
                 <button type="button" class="link" @click="residents">
                   <RefreshCw :size="13" />
                   刷新
@@ -305,8 +330,43 @@ onMounted(residents)
                 >
                   {{ r.id }} {{ r.quant }}
                 </button>
-                <span v-if="!loaded.length" class="hint">运行前请先在模型库加载需要的模型。</span>
+                <span v-if="!loaded.length" class="hint">暂无已加载模型。</span>
               </div>
+              <div class="row">
+                <select
+                  class="fill"
+                  aria-label="配方本机模型"
+                  :disabled="runtime.local.scanning || !!runtime.local.loading"
+                  :value="current ? modelKey(current) : ''"
+                  @change="localWeight(($event.target as HTMLSelectElement).value)"
+                >
+                  <option value="" disabled>从本机模型库选择</option>
+                  <option v-for="m in runtime.local.local" :value="modelKey(m)" :key="modelKey(m)">
+                    {{ m.name }} {{ m.quant }} {{ m.loaded ? '· 已加载' : '' }}
+                  </option>
+                </select>
+                <button
+                  v-if="runtime.local.loading"
+                  type="button"
+                  class="secondary"
+                  @click="runtime.local.cancelLoad"
+                >
+                  取消加载
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="secondary"
+                  :disabled="!current || current.loaded"
+                  @click="loadHere"
+                >
+                  立即加载
+                </button>
+              </div>
+              <p class="hint" v-if="runtime.local.loading">
+                {{ runtime.local.loading.phase }} · {{ Math.round(runtime.local.loading.fraction * 100) }}%
+              </p>
+              <p class="hint" v-if="runtime.local.error">{{ runtime.local.error }}</p>
             </div>
             <label class="field">
               模型标识
@@ -435,7 +495,7 @@ onMounted(residents)
           <span v-for="t in p.tools" :key="t" class="pill">{{ t }}</span>
         </div>
       </div>
-      <div v-if="error" class="error-box">{{ error }}</div>
+      <div v-if="error" class="error-box">{{ translateUI(error) }}</div>
     </form>
     <template #footer>
       <button :disabled="busy" @click="emit('close')">取消</button>

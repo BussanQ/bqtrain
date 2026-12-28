@@ -171,8 +171,12 @@ func (s *Service) recipeTools(ctx context.Context, cfg M) (M, error) {
 }
 
 func (rt *recipeRuntime) discover(ctx context.Context, cfg M) (*recipeToolset, error) {
-	set := &recipeToolset{maxTurns: recipeInt(cfg, "max_tool_call_turns", 5), timeout: time.Duration(recipeInt(cfg, "timeout_sec", 30)) * time.Second,
-		origins: map[string]M{}, definitions: map[string]M{}}
+	set := &recipeToolset{
+		maxTurns:    recipeInt(cfg, "max_tool_call_turns", 5),
+		timeout:     time.Duration(recipeInt(cfg, "timeout_sec", 30)) * time.Second,
+		origins:     map[string]M{},
+		definitions: map[string]M{},
+	}
 	for _, v := range list(cfg["providers"]) {
 		name := v.(string)
 		spec := rt.providers[name]
@@ -183,7 +187,8 @@ func (rt *recipeRuntime) discover(ctx context.Context, cfg M) (*recipeToolset, e
 		for _, raw := range tools {
 			def := obj(raw)
 			id := str(def, "name")
-			if cfg["allow_tools"] != nil && !slices.Contains(list(cfg["allow_tools"]), any(id)) || spec["allow_tools"] != nil && !slices.Contains(list(spec["allow_tools"]), any(id)) {
+			if cfg["allow_tools"] != nil && !slices.Contains(list(cfg["allow_tools"]), any(id)) ||
+				spec["allow_tools"] != nil && !slices.Contains(list(spec["allow_tools"]), any(id)) {
 				continue
 			}
 			if set.origins[id] != nil {
@@ -191,7 +196,13 @@ func (rt *recipeRuntime) discover(ctx context.Context, cfg M) (*recipeToolset, e
 			}
 			set.origins[id] = spec
 			set.definitions[id] = def
-			set.functions = append(set.functions, M{"type": "function", "function": M{"name": id, "description": def["description"], "parameters": def["inputSchema"]}})
+			set.functions = append(
+				set.functions,
+				M{
+					"type":     "function",
+					"function": M{"name": id, "description": def["description"], "parameters": def["inputSchema"]},
+				},
+			)
 		}
 	}
 	if len(set.functions) < 1 || len(set.functions) > 64 {
@@ -209,7 +220,8 @@ func (rt *recipeRuntime) invokeTool(ctx context.Context, set *recipeToolset, cal
 		return nil, noAccess
 	}
 	var args M
-	if json.Unmarshal([]byte(str(f, "arguments")), &args) != nil || args == nil || !validArgument(obj(def["inputSchema"]), args, 0) {
+	if json.Unmarshal([]byte(str(f, "arguments")), &args) != nil || args == nil ||
+		!validConnectorArgs(obj(def["inputSchema"]), args) {
 		return nil, errors.New("MCP 工具参数不符合已确认的定义")
 	}
 	j := rt.job
@@ -218,7 +230,7 @@ func (rt *recipeRuntime) invokeTool(ctx context.Context, set *recipeToolset, cal
 	// into the execution history, traces or event log while awaiting consent.
 	prompt, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	allow, err := rt.svc.approve(prompt, info, j.id, true, func(m M) error {
+	allow, err := rt.svc.approve(prompt, info, j.id, true, false, func(m M) error {
 		j.mu.Lock()
 		defer j.mu.Unlock()
 		if j.pending == nil {
@@ -234,7 +246,7 @@ func (rt *recipeRuntime) invokeTool(ctx context.Context, set *recipeToolset, cal
 	if err != nil {
 		return nil, err
 	}
-	if !allow || !rt.svc.owner() {
+	if !allow.allowed || !rt.svc.owner() {
 		return nil, errors.New("未允许本次工具调用")
 	}
 	timed, stop := context.WithTimeout(ctx, set.timeout)

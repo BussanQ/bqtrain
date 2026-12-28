@@ -221,6 +221,8 @@ def pin_adapter_base(folder, source, commit, subfolder=None):
         return
     adapter = json.loads(config.read_text(encoding="utf-8"))
     repo = adapter.get("base_model_name_or_path") or source
+    if Path(repo) == Path.cwd() / "reviewed_model":
+        repo = source
     if Path(repo).is_absolute():
         base = Path(repo)
     else:
@@ -243,7 +245,11 @@ def pin_adapter_base(folder, source, commit, subfolder=None):
 
 
 def train(c, backend, emit):
-    if c.get("parallel_mode") != "ddp":
+    return run_ranks(c, backend, emit, fit)
+
+
+def run_ranks(c, backend, emit, fit):
+    if int(c.get("world_size", 1)) <= 1:
         return fit(c, backend, emit)
     import datetime
 
@@ -252,20 +258,32 @@ def train(c, backend, emit):
 
     rank = int(os.environ["RANK"])
     size = int(os.environ["WORLD_SIZE"])
-    if backend == "cuda":
+    if backend == "xpu":
+        torch.xpu.set_device(rank)
+    elif backend in ("cuda", "rocm"):
         torch.cuda.set_device(rank)
     else:
         os.environ["ACCELERATE_USE_CPU"] = "true"
     store = dist.FileStore(os.environ["BQTRAIN_DDP_STORE"], size)
     dist.init_process_group(
-        backend="nccl" if backend == "cuda" else "gloo",
+        backend="xccl" if backend == "xpu" else "nccl" if backend in ("cuda", "rocm") else "gloo",
         rank=rank,
         world_size=size,
         store=store,
         timeout=datetime.timedelta(minutes=5),
     )
     try:
-        result = fit(c, backend, emit if rank == 0 else lambda *args, **kwargs: None)
+        if c.get("parallel_mode") != "ddp":
+            from unsloth.parallel_env import parse_parallel_spec, translate
+
+            spec = parse_parallel_spec(os.environ["UNSLOTH_PARALLEL"])
+            translate(spec, os.environ)
+
+        def publish(event, **values):
+            if not rank or event == "offload":
+                emit(event, **values)
+
+        result = fit(c, backend, publish)
         dist.barrier()
         return result
     finally:
@@ -274,8 +292,8 @@ def train(c, backend, emit):
 
 def fit(c, backend, emit):
     # Import first so Unsloth can patch Transformers and TRL before use.
-    cuda = backend == "cuda"
-    distributed = c.get("parallel_mode") == "ddp"
+    cuda = backend in ("cuda", "rocm", "xpu")
+    distributed = int(c.get("world_size", 1)) > 1
     local_rank = int(os.environ["LOCAL_RANK"]) if distributed else 0
     structured = bool(c.get("is_decision") and c.get("decision_head"))
     if structured:
@@ -300,7 +318,7 @@ def fit(c, backend, emit):
         checkpointing = False
     elif checkpointing != "unsloth":
         checkpointing = bool(checkpointing)
-    bf16 = cuda and torch.cuda.is_bf16_supported()
+    bf16 = torch.xpu.is_bf16_supported() if backend == "xpu" else cuda and torch.cuda.is_bf16_supported()
     method = c.get("rl_method")
     report = []
     if c.get("enable_wandb"):
@@ -358,15 +376,15 @@ def fit(c, backend, emit):
 
         model = SentenceTransformer(
             source,
-            device="cuda" if cuda else "cpu",
-            trust_remote_code=False,
+            device="xpu" if backend == "xpu" else "cuda" if cuda else "cpu",
+            trust_remote_code=bool(c.get("_reviewed")),
             model_kwargs={"use_safetensors": True},
         )
         tok = model.tokenizer
         if not full:
             model.add_adapter(LoraConfig(task_type="FEATURE_EXTRACTION", **adapter))
     else:
-        kwargs = dict(trust_remote_code=False, use_safetensors=True)
+        kwargs = dict(trust_remote_code=bool(c.get("_reviewed")), use_safetensors=True)
         if not cuda:
             # On CPU a checkpoint's FP16 dtype would also be used for Adam
             # moments. Near-zero gradients can then produce NaNs on step 1,
@@ -387,7 +405,7 @@ def fit(c, backend, emit):
         )
         model = loader.from_pretrained(source, **kwargs)
         tok = (tf.AutoProcessor if vision or audio else tf.AutoTokenizer).from_pretrained(
-            source, trust_remote_code=False
+            source, trust_remote_code=bool(c.get("_reviewed"))
         )
         if not full:
             if audio:
@@ -451,7 +469,7 @@ def fit(c, backend, emit):
         fp16=cuda and not bf16,
         use_cpu=backend == "cpu",
         ddp_find_unused_parameters=False if distributed and not vision else None,
-        ddp_backend=("nccl" if cuda else "gloo") if distributed else None,
+        ddp_backend=("xccl" if backend == "xpu" else "nccl" if cuda else "gloo") if distributed else None,
         seed=seed,
         gradient_checkpointing=bool(checkpointing),
         log_level="error",
@@ -499,7 +517,7 @@ def fit(c, backend, emit):
         def publish_checkpoint(self, step):
             folder = path / f"checkpoint-{step}"
             if not full and not gguf:
-                pin_adapter_base(folder, source, commit, c.get("model_subfolder"))
+                pin_adapter_base(folder, c.get("_original_model", source), commit, c.get("model_subfolder"))
             (folder / "bq_state.json").write_text(
                 json.dumps(
                     {
@@ -521,25 +539,17 @@ def fit(c, backend, emit):
                 self.publish_checkpoint(self.pending_step)
                 self.pending_step = None
 
-        last_offload = None
+        from offload import OffloadMeter
+
+        meter = OffloadMeter()
 
         def on_step_end(self, args, state, control, **kwargs):
             if cuda:
-                swap = getattr(model, "_unsloth_block_swap", None)
-                count = len(getattr(swap, "indices", None) or ())
-                opt = kwargs.get("optimizer")
-                optimizer_offload = bool(
-                    getattr(getattr(opt, "optimizer", opt), "_unsloth_state_offloader", None)
+                snapshot = self.meter.sample(
+                    model, kwargs.get("optimizer"), state.global_step, state.global_step == state.max_steps
                 )
-                state_now = (count, optimizer_offload)
-                if self.last_offload != state_now:
-                    self.last_offload = state_now
-                    emit(
-                        "offload",
-                        active=bool(count or optimizer_offload),
-                        layers=count,
-                        optimizer=optimizer_offload,
-                    )
+                if snapshot is not None:
+                    emit("offload", **snapshot)
             self.flush_checkpoint()
             self.stopped = (path / ".stop").exists()
             if distributed:
@@ -561,9 +571,7 @@ def fit(c, backend, emit):
                 if key in (logs or {}) and not math.isfinite(float(logs[key])):
                     raise ValueError("训练或验证损失含非有限值，请降低学习率并检查训练数据")
             point = {
-                k: float(v)
-                for k, v in (logs or {}).items()
-                if isinstance(v, (int, float)) and math.isfinite(v)
+                k: float(v) for k, v in (logs or {}).items() if isinstance(v, (int, float)) and math.isfinite(v)
             }
             if "loss" not in point and "eval_loss" not in point:
                 return
@@ -640,5 +648,5 @@ def fit(c, backend, emit):
         if not structured:
             tok.save_pretrained(path)
         if not full and not gguf:
-            pin_adapter_base(path, source, commit, c.get("model_subfolder"))
+            pin_adapter_base(path, c.get("_original_model", source), commit, c.get("model_subfolder"))
     return dict(stopped=events.stopped)

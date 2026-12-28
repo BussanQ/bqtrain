@@ -68,4 +68,4 @@ go test -race ./internal/native -run '^TestSplash' -count=1
 go test . -run '^TestSplashInference$' -v -count=1
 ```
 
-浏览器复验另设 `BQ_NATIVE_PLAYWRIGHT`（模块路径）和 `BQ_NATIVE_CHROMIUM`（可执行文件），执行 `go test . -run '^TestSplashBrowser$' -v -count=1`。多引擎复验按[本机推理定向验收](native-inference.md#离线定向验收)准备 `BQ_NATIVE_ENGINE` 和 `BQ_NATIVE_FIXTURE`，执行 `go test . -run '^TestSplashAlongsideGGUF$' -v -count=1`。浏览器使用临时工作区及桌面桥替身，在临时 HOME 安放启动器，用回环 HTTP 服务传输合成草稿，首次中断后续传。需约 4 GB 额外临时磁盘空间。Vue、Go、Splash 和 Metal 均实际运行。零权重可验证请求链路、调度与资源回收，无法验证真实回答质量或作为性能基准。
+浏览器复验另设 `BQ_NATIVE_PLAYWRIGHT`（模块路径）和 `BQ_NATIVE_CHROMIUM`（可执行文件），执行 `go test . -run '^TestSplashBrowser$' -v -count=1`。多引擎复验还需准备[独立的 llama.cpp 引擎和微型权重](native-gguf.md#定向验证)。将 `BQ_NATIVE_ENGINE` 设为包含 `llama-server` 的目录，将 `BQ_NATIVE_FIXTURE` 设为另一份本地 GGUF 权重的绝对路径，执行 `go test . -run '^TestSplashAlongsideGGUF$' -v -count=1`。浏览器使用临时工作区及桌面桥替身，在临时 HOME 安放启动器，用回环 HTTP 服务传输合成草稿，首次中断后续传。需约 4 GB 额外临时磁盘空间。Vue、Go、Splash 和 Metal 均实际运行。零权重可验证请求链路、调度与资源回收，无法验证真实回答质量或作为性能基准。

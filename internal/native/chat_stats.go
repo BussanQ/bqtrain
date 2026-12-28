@@ -5,9 +5,11 @@ import "math"
 // One pass reports cumulative snapshots, often split across finish and usage
 // chunks. Preserve the engine rate: GGUF counts N-1 steps, MLX counts N.
 type chatStats struct {
-	tokens, input      int
-	ms, rate           float64
-	estimated, partial bool
+	tokens, input, cached int
+	drafted, accepted     int
+	promptMS, promptRate  float64
+	ms, rate              float64
+	estimated, partial    bool
 }
 
 func positiveMetric(v any) float64 {
@@ -56,12 +58,29 @@ func (s *chatStats) observe(chunk M, engine string) {
 			s.tokens = tokenCount(ev, "completion_tokens")
 		}
 	}
+	if cached := max(cachedCount(u), tokenCount(t, "cache_n")); cached > 0 {
+		s.cached = cached
+	}
 	if n := tokenCount(u, "prompt_tokens"); n > 0 {
 		s.input = n
 	} else if s.input == 0 {
 		s.input = tokenCount(t, "prompt_n")
 		if engine != "splash" {
 			s.input += tokenCount(t, "cache_n")
+		}
+	}
+	if ms := positiveMetric(t["prompt_ms"]); ms > 0 {
+		s.promptMS = ms
+	}
+	if rate := positiveMetric(t["prompt_per_second"]); rate > 0 {
+		s.promptRate = rate
+	} else if n := tokenCount(t, "prompt_n"); n > 0 && s.promptMS > 0 {
+		s.promptRate = positiveMetric(float64(n) * 1000 / s.promptMS)
+	}
+	if draft := tokenCount(t, "draft_n"); draft > 0 {
+		ok := tokenCount(t, "draft_n_accepted")
+		if ok > 0 && ok <= draft || t["draft_n_accepted"] == float64(0) || t["draft_n_accepted"] == 0 {
+			s.drafted, s.accepted = draft, ok
 		}
 	}
 	n, predicted := tokenCount(u, "completion_tokens"), tokenCount(t, "predicted_n")
@@ -110,8 +129,20 @@ func (s *chatStats) observe(chunk M, engine string) {
 }
 
 func (s chatStats) save(bq M) {
+	if s.promptMS > 0 {
+		bq["promptMs"] = s.promptMS
+	}
+	if s.promptRate > 0 {
+		bq["promptTps"] = s.promptRate
+	}
+	if s.drafted > 0 {
+		bq["drafted"], bq["accepted"] = s.drafted, s.accepted
+	}
 	if s.input > 0 {
 		bq["input"] = s.input
+		if s.cached > 0 {
+			bq["cached"] = min(s.cached, s.input)
+		}
 	}
 	if s.tokens > 0 {
 		bq["tokens"] = s.tokens
@@ -134,12 +165,23 @@ func (s chatStats) save(bq M) {
 // only. A pass without a window cannot be combined with a timed pass.
 func (s chatStats) plus(next chatStats) chatStats {
 	out := chatStats{
-		tokens: s.tokens + next.tokens, input: next.input,
+		tokens: s.tokens + next.tokens, input: next.input, cached: next.cached,
 		partial:   s.partial || s.tokens == 0 || next.tokens == 0,
 		estimated: s.estimated || next.estimated,
 	}
 	if out.input == 0 {
 		out.input = s.input
+		out.cached = s.cached
+	}
+	if s.drafted > 0 && next.drafted > 0 && !out.partial {
+		out.drafted = s.drafted + next.drafted
+		out.accepted = s.accepted + next.accepted
+	}
+	if s.promptMS > 0 && next.promptMS > 0 && s.promptRate > 0 && next.promptRate > 0 && !out.partial {
+		out.promptMS = positiveMetric(s.promptMS + next.promptMS)
+		if out.promptMS > 0 {
+			out.promptRate = positiveMetric((s.promptRate*s.promptMS + next.promptRate*next.promptMS) / out.promptMS)
+		}
 	}
 	if s.ms > 0 && next.ms > 0 && s.rate > 0 && next.rate > 0 && !out.partial {
 		out.ms = positiveMetric(s.ms + next.ms)
@@ -152,11 +194,23 @@ func (s chatStats) plus(next chatStats) chatStats {
 
 func (s chatStats) toolChunk(finish string) M {
 	u, t := M{}, M{}
+	if s.promptMS > 0 {
+		t["prompt_ms"] = s.promptMS
+	}
+	if s.promptRate > 0 {
+		t["prompt_per_second"] = s.promptRate
+	}
+	if s.drafted > 0 {
+		t["draft_n"], t["draft_n_accepted"] = s.drafted, s.accepted
+	}
 	if s.tokens > 0 {
 		u["completion_tokens"], t["predicted_n"] = s.tokens, s.tokens
 	}
 	if s.input > 0 {
 		u["prompt_tokens"] = s.input
+		if s.cached > 0 {
+			u["prompt_tokens_details"] = M{"cached_tokens": min(s.input, s.cached)}
+		}
 		u["total_tokens"] = s.input + s.tokens
 	}
 	if s.ms > 0 {

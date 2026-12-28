@@ -15,31 +15,84 @@ import (
 )
 
 type Config struct {
-	Python   string `json:"python"`
-	Tools    bool   `json:"tools"`
-	ShareHub bool   `json:"shareHub"`
-	CacheDir string `json:"cacheDir"`
-	LlamaDir string `json:"llamaDir"`
+	TrainingBackend string `json:"trainingBackend,omitempty"`
+	Python          string `json:"python"`
+	Tools           bool   `json:"tools"`
+	ShareHub        bool   `json:"shareHub"`
+	CacheDir        string `json:"cacheDir"`
+	LlamaDir        string `json:"llamaDir"`
 }
 
 func Root() (string, error) {
-	if override := os.Getenv("BQTRAIN_HOME"); override != "" {
-		if !filepath.IsAbs(override) {
-			return "", errors.New("BQTRAIN_HOME 必须使用绝对路径")
+	dir := os.Getenv("BQTRAIN_HOME")
+	if dir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
 		}
-		home, _ := os.UserHomeDir()
-		dir := filepath.Clean(override)
-		if dir == home || dir == filepath.Join(home, ".unsloth") || dir == filepath.Dir(dir) {
-			return "", errors.New("请指定 BQTrain 专用目录")
-		}
-		return dir, nil
+		dir = filepath.Join(home, ".bqtrain")
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
+	if err := ValidateWorkspacePath(dir); err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".bqtrain"), nil
+	return filepath.Clean(dir), nil
 }
+
+// Check the existing parent of a new path before MkdirAll. Neither a command
+// line override nor a symlink should turn another application's live data
+// into a writeable workspace. This never probes a default import source.
+func ValidateWorkspacePath(name string) error {
+	if !filepath.IsAbs(name) {
+		return errors.New("BQTRAIN_HOME 必须使用绝对路径")
+	}
+	invalid := errors.New("请指定 BQTrain 专用目录")
+	dir := filepath.Clean(name)
+	if filepath.Dir(dir) == dir || strings.ContainsAny(dir, "\r\n\x00") {
+		return invalid
+	}
+	home, _ := os.UserHomeDir()
+	reserved := func(base, target string) bool {
+		if !filepath.IsAbs(base) {
+			return false
+		}
+		if runtime.GOOS == "darwin" {
+			base, target = strings.ToLower(base), strings.ToLower(target)
+		}
+		if rel, e := filepath.Rel(target, base); e == nil && (rel == "." || filepath.IsLocal(rel)) {
+			return true
+		}
+		rel, e := filepath.Rel(filepath.Join(base, ".unsloth"), target)
+		return e == nil && (rel == "." || filepath.IsLocal(rel))
+	}
+	if reserved(home, dir) {
+		return invalid
+	}
+	if resolved, e := filepath.EvalSymlinks(home); e == nil {
+		home = resolved
+	}
+	for parent := dir; ; parent = filepath.Dir(parent) {
+		_, e := os.Lstat(parent)
+		if e == nil {
+			real, err := filepath.EvalSymlinks(parent)
+			if err != nil {
+				return invalid
+			}
+			tail, err := filepath.Rel(parent, dir)
+			if err != nil {
+				return invalid
+			}
+			target := filepath.Join(real, tail)
+			if reserved(home, target) || filepath.Dir(target) == target {
+				return invalid
+			}
+			return nil
+		}
+		if !os.IsNotExist(e) || filepath.Dir(parent) == parent {
+			return invalid
+		}
+	}
+}
+
 func Load(root string) (Config, error) {
 	cfg := Config{Tools: true}
 	if err := os.MkdirAll(root, 0700); err != nil {
@@ -166,6 +219,9 @@ func Candidates(root string) []string {
 	}
 	add(os.Getenv("BQTRAIN_PYTHON"))
 	add(InstalledPython(root))
+	for _, env := range Environments(root) {
+		add(env.Python)
+	}
 	return list
 }
 func interpreter(root string, c Config) string {
@@ -189,7 +245,10 @@ func newWorkspace(root string) (bool, error) {
 		if db, e := sql.Open("sqlite3", u.String()+"?mode=ro"); e == nil {
 			defer db.Close()
 			var virgin bool
-			if db.QueryRow("SELECT count(*)=1 AND min(name)='app_secrets' FROM sqlite_master WHERE type='table'").Scan(&virgin) == nil && virgin {
+			if db.QueryRow("SELECT count(*)=1 AND min(name)='app_secrets' FROM sqlite_master WHERE type='table'").
+				Scan(&virgin) ==
+				nil &&
+				virgin {
 				first = true
 			}
 		}

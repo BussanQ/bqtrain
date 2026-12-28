@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"bqtrain/internal/engines"
 )
 
 func smallFile(path string) []byte {
@@ -55,6 +57,9 @@ func (v weight) nativeMLX(engine string) bool {
 func (srv *server) displayName() string {
 	if srv.name != "" {
 		return srv.name
+	}
+	if srv.file == "" {
+		return srv.id
 	}
 	return filepath.Base(srv.file)
 }
@@ -112,6 +117,10 @@ func (w *weight) classifyCheckpoint(config bool) {
 		if msPrecision.MatchString(filepath.Base(w.path)) {
 			w.q = filepath.Base(w.path)
 		}
+	}
+	if config && w.format == "safetensors" &&
+		(strings.EqualFold(str(quant, "quant_method"), "exl3") || cfg["exl3"] != nil) {
+		w.format = "exl3"
 	}
 	index := join(w.path, "model.safetensors.index.json")
 	if _, err := os.Stat(index); err == nil {
@@ -178,7 +187,8 @@ func (s *Service) checkpoint(id, q string) (weight, bool) {
 		if v.format == "gguf" || q != "" && !strings.EqualFold(v.q, q) {
 			continue
 		}
-		if v.path == id || v.repo == id || v.cache == id || snapshotRoot(join(v.path, "config.json")) == id || filepath.IsAbs(id) && v.path == filepath.Dir(id) && strings.HasSuffix(id, ".safetensors") {
+		if v.path == id || v.repo == id || v.cache == id || snapshotRoot(join(v.path, "config.json")) == id ||
+			filepath.IsAbs(id) && v.path == filepath.Dir(id) && strings.HasSuffix(id, ".safetensors") {
 			return v, true
 		}
 	}
@@ -218,6 +228,9 @@ func (v weight) supportsTextEngine(engine string) bool {
 		_, kind := v.adapterBase()
 		return kind == engine && kind != ""
 	}
+	if engine == "mlx-vlm" {
+		return v.format == "mlx" || v.format == "safetensors"
+	}
 	if engine == "transformers" {
 		return v.format == "safetensors"
 	}
@@ -242,9 +255,21 @@ func (v weight) metadata() (M, error) {
 	if b := smallFile(join(v.path, "chat_template.jinja")); len(b) > 0 {
 		template = string(b)
 	}
-	info := M{"adapter_engine": adapterEngine, "tokenizer.chat_template": template, "vision_config": len(obj(cfg["vision_config"])) > 0,
-		"model_file": cfg["model_file"], "model_type": cfg["model_type"], "embedding_length": text["hidden_size"], "attention.head_count": text["num_attention_heads"],
-		"attention.head_count_kv": text["num_key_value_heads"], "block_count": text["num_hidden_layers"], "head_dim": text["head_dim"]}
+	info := M{
+		"quantized":               len(obj(cfg["quantization_config"])) > 0 || len(obj(cfg["quantization"])) > 0,
+		"quant_method":            obj(cfg["quantization_config"])["quant_method"],
+		"auto_map":                cfg["auto_map"],
+		"adapter_engine":          adapterEngine,
+		"tokenizer.chat_template": template,
+		"vision_config":           len(obj(cfg["vision_config"])) > 0,
+		"model_file":              cfg["model_file"],
+		"model_type":              cfg["model_type"],
+		"embedding_length":        text["hidden_size"],
+		"attention.head_count":    text["num_attention_heads"],
+		"attention.head_count_kv": text["num_key_value_heads"],
+		"block_count":             text["num_hidden_layers"],
+		"head_dim":                text["head_dim"],
+	}
 	for _, n := range []int{num(text, "max_position_embeddings"), num(text, "n_positions"), num(text, "seq_length"), num(cfg, "max_position_embeddings"), num(tok, "model_max_length")} {
 		if n > 0 && n <= 1<<24 {
 			info["context_length"] = n
@@ -271,17 +296,23 @@ func (s *Service) describe(v weight, row M) M {
 }
 
 func (s *Service) describeWith(v weight, row, prefs M, global string) M {
+	return s.describeEntry(v, row, prefs, global, false)
+}
+
+func (s *Service) describeEntry(v weight, row, prefs M, global string, picker bool) M {
 	info, _ := v.metadata()
 	row["model_format"] = v.format
 	row["context_length"] = window(info)
 	row["context_estimated"] = num(info, "context_length") != window(info)
 	caps := obj(row["capabilities"])
+	caps["quantized"] = info["quantized"] == true
 	if v.format == "drafter" || v.format == "decision" {
 		caps["can_chat"], caps["can_train"] = false, false
 		row["engine"] = "辅助权重"
 		if v.format == "decision" {
 			row["engine"] = "结构化决策"
-			caps["can_train"] = nonemptyWeight(join(v.path, "joint_head.safetensors")) && !nonemptyWeight(join(v.path, "adapter_config.json"))
+			caps["can_train"] = nonemptyWeight(join(v.path, "joint_head.safetensors")) &&
+				!nonemptyWeight(join(v.path, "adapter_config.json"))
 		}
 		row["capabilities"] = caps
 		return row
@@ -315,15 +346,26 @@ func (s *Service) describeWith(v weight, row, prefs M, global string) M {
 		caps["tools"] = s.cfg.Tools
 		caps["vision"] = false
 		row["context_estimated"] = true
+	} else if engines.Server(choice.Engine) {
+		caps["can_chat"] = true
+		caps["vision"] = info["vision_config"] == true && prefs["disable_vision"] != true
+		caps["tools"] = s.cfg.Tools && managedParser(choice.Engine, info) != ""
+		if v.format == "exl3" {
+			caps["can_train"] = false
+		}
 	} else if choice.Engine == "llama.cpp" {
 		caps["vision"] = visionProjector(sidecar(v.path, "mmproj"))
 		caps["tools"] = s.cfg.Tools && templateTools(str(info, "tokenizer.chat_template"))
-	} else if choice.Engine == "mlx-lm" || choice.Engine == "transformers" {
-		caps["vision"] = false
-		caps["tools"] = false
+	} else if pythonEngine(choice.Engine) {
+		caps["vision"] = info["vision_config"] == true && choice.Engine != "mlx-lm" && prefs["disable_vision"] != true
+		caps["tools"] = s.cfg.Tools && templateTools(str(info, "tokenizer.chat_template"))
 	}
 	caps["supports_vision"] = row["engine"] != "splash" && (caps["vision"] == true || info["vision_config"] == true)
 	caps["template_tools"] = templateTools(str(info, "tokenizer.chat_template"))
+	if picker && caps["can_chat"] != false {
+		row["repo_id"] = v.repo
+		row["memory"] = s.pickerMemory(v, info, prefs, choice.Engine)
+	}
 	row["capabilities"] = caps
 	return row
 }
@@ -338,8 +380,14 @@ func checkMLX(v weight, info, m M) error {
 	if str(info, "model_type") == "" {
 		return errors.New("config.json 缺少 model_type")
 	}
-	if info["vision_config"] == true {
-		return errors.New("独立 mlx-lm 仅支持文本模型")
+	if info["vision_config"] == true && m["engine"] != "transformers" && m["engine"] != "mlx-vlm" {
+		return errors.New("请选择 MLX-VLM 或 Transformers 加载视觉模型")
+	}
+	if m["engine"] == "mlx-vlm" && info["vision_config"] != true {
+		return errors.New("MLX-VLM 需要视觉模型")
+	}
+	if info["vision_config"] == true && len(obj(info["auto_map"])) > 0 && str(info, "model_type") == "" {
+		return errReview
 	}
 	if str(m, "chat_template_override") == "" && str(info, "tokenizer.chat_template") == "" {
 		return errors.New("未找到对话模板，请在启动参数指定模板")

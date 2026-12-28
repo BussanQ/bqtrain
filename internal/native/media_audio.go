@@ -15,6 +15,9 @@ import (
 )
 
 func (s *Service) mediaAudio(w http.ResponseWriter, r *http.Request, path string, m M) (any, error) {
+	if path == "preferences" || path == "dictation" {
+		return s.dictation(r, path, m)
+	}
 	if r.Method == "GET" {
 		switch path {
 		case "catalog":
@@ -23,6 +26,8 @@ func (s *Service) mediaAudio(w http.ResponseWriter, r *http.Request, path string
 			return s.mediaStatus("audio"), nil
 		case "load-progress":
 			return s.mediaProgress("audio"), nil
+		case "stt/capabilities":
+			return s.sttCapabilities(r, m)
 		case "stt/status":
 			return s.mediaSTTStatus(), nil
 		case "system-voices":
@@ -43,17 +48,33 @@ func (s *Service) mediaAudio(w http.ResponseWriter, r *http.Request, path string
 		if err != nil {
 			return nil, err
 		}
-		return wav.analyze(), nil
+		return wav.levels(r.Context())
 	case "download-plan":
 		return s.mediaPlan(r, "audio", m)
+	case "prepare":
+		ctx, stop, e := s.mediaTask(r.Context(), "", "")
+		if e != nil {
+			return nil, e
+		}
+		defer stop()
+		// Cache a narrator without disturbing the selected workspace model.
+		return s.audioModel(r.WithContext(ctx), m, &mediaLoad{}, nil)
 	case "load":
 		return s.loadMedia(r, "audio", m)
 	case "unload":
-		return s.unloadMedia("audio", str(m, "cancel_load_request_id"), str(m, "model_path"))
+		token := str(m, "cancel_load_request_id")
+		if token == "" {
+			token = str(m, "load_id")
+		}
+		return s.unloadMedia("audio", token, str(m, "model_path"))
+	case "stt/validate", "stt/capabilities":
+		return s.sttCapabilities(r, m)
 	case "stt/load":
 		return s.loadMedia(r, "stt", m)
 	case "stt/unload":
-		return s.unloadMedia("stt", "", r.URL.Query().Get("model"))
+		return s.unloadMedia("stt", r.URL.Query().Get("load_id"), r.URL.Query().Get("model"))
+	case "dictate":
+		return s.dictateWithProvider(r, m)
 	case "transcribe/raw", "transcribe/source":
 		return s.transcribeMedia(w, r, path == "transcribe/raw", m)
 	case "run", "speech":
@@ -143,6 +164,26 @@ func (s *Service) runMediaAudio(w http.ResponseWriter, r *http.Request, m M, spe
 		m["workflow"], m["text"] = "speak", m["input"]
 	}
 	model, flow, provider := str(m, "model"), str(m, "workflow"), str(m, "provider_id")
+	if speech && provider == "" {
+		if model == "" {
+			model = s.selectedMedia("audio").id
+			if model == "" {
+				model = systemSpeech
+			}
+			m["model"] = model
+		}
+		if voice := str(m, "voice"); voice != "" && mediaID.MatchString(voice) && model != systemSpeech {
+			if record, e := s.mediaRecord("voice", voice); e == nil {
+				if !audioSpec(model).supports("clone") {
+					return nil, errors.New("已保存的音色需要支持克隆的语音模型")
+				}
+				m["inputs"] = M{"reference": M{"voice_id": voice}, "reference_text": record["transcript"]}
+				delete(m, "voice")
+				flow = "clone"
+				m["workflow"] = flow
+			}
+		}
+	}
 	if !slices.Contains([]string{"speak", "clone", "convert", "edit", "music", "separate"}, flow) {
 		return nil, errors.New("无效的音频任务")
 	}
@@ -153,7 +194,8 @@ func (s *Service) runMediaAudio(w http.ResponseWriter, r *http.Request, m M, spe
 	if strings.TrimSpace(model) == "" {
 		return nil, errors.New("请选择音频模型")
 	}
-	if len(str(m, "text")) > 65536 || flow != "separate" && flow != "convert" && strings.TrimSpace(str(m, "text")) == "" {
+	if len(str(m, "text")) > 65536 ||
+		flow != "separate" && flow != "convert" && flow != "edit" && strings.TrimSpace(str(m, "text")) == "" {
 		return nil, errors.New("请输入长度合适的文本")
 	}
 	if v := mediaFloat(m, "speed", 1); v < 0.25 || v > 4 {
@@ -170,14 +212,21 @@ func (s *Service) runMediaAudio(w http.ResponseWriter, r *http.Request, m M, spe
 	defer done()
 	var tracks []audioTrack
 	if provider == "" {
-		if model != systemSpeech {
-			return nil, errors.New("请选用系统语音，或在模型提供商中设置兼容音频服务")
+		if model == systemSpeech {
+			if flow != "speak" {
+				return nil, errors.New("系统语音仅支持朗读")
+			}
+			tracks, err = systemSay(ctx, m)
+		} else {
+			tracks, err = s.localAudio(ctx, m, speech)
 		}
-		tracks, err = systemSay(ctx, m)
 	} else {
 		c, e := s.mediaProvider(provider, model)
 		if e != nil {
 			return nil, e
+		}
+		if m["version"] != nil && str(m, "version") != str(c.config, "updated_at") {
+			return nil, errors.New("语音连接已变更，请重新确认")
 		}
 		if flow == "speak" && m["audio_cpp"] != true && len(obj(m["inputs"])) == 0 {
 			voice := str(m, "voice")
@@ -192,7 +241,16 @@ func (s *Service) runMediaAudio(w http.ResponseWriter, r *http.Request, m M, spe
 			}
 			tracks, err = c.requestTracks(ctx, "/audio/speech", payload)
 		} else {
-			tracks, err = s.audioCpp(ctx, c, m)
+			if !c.mediaLoopback() {
+				return nil, errors.New("此任务需要通过 127.0.0.1 或 [::1] 连接本机 audio.cpp 服务")
+			}
+			tracks, err = s.audioCpp(ctx, m, func(_ string, body M, path string) ([]audioTrack, error) {
+				if flow == "convert" || flow == "music" {
+					delete(body, "model")
+					body = M{"model": model, "request": body}
+				}
+				return c.requestTracks(ctx, path, body)
+			})
 		}
 	}
 	if err != nil {
@@ -204,28 +262,7 @@ func (s *Service) runMediaAudio(w http.ResponseWriter, r *http.Request, m M, spe
 	if speech {
 		return serveMedia(w, r, "speech.wav", "audio/wav", bytes.NewReader(tracks[0].sound.bytes()))
 	}
-	clips := []M{}
-	saved := false
-	defer func() {
-		if !saved {
-			for _, clip := range clips {
-				s.deleteMedia("audio", str(clip, "id"))
-			}
-		}
-	}()
-	for _, track := range tracks {
-		meta := track.sound.meta()
-		meta["prompt"], meta["model"], meta["workflow"], meta["audio_type"] = str(m, "text"), model, flow, flow
-		meta["settings"] = M{"instructions": m["instructions"], "speed": m["speed"], "voice": m["voice"]}
-		meta["seed"], meta["role"] = m["seed"], track.role
-		rec, err := s.saveMedia(ctx, "audio", meta, bytes.NewReader(track.sound.bytes()))
-		if err != nil {
-			return nil, err
-		}
-		clips = append(clips, rec)
-	}
-	saved = true
-	return M{"model": model, "clips": clips}, nil
+	return s.saveAudioTracks(ctx, m, tracks)
 }
 
 func (c *connection) requestTracks(ctx context.Context, path string, body M) ([]audioTrack, error) {
@@ -278,10 +315,11 @@ func (c *connection) requestTracks(ctx context.Context, path string, body M) ([]
 
 // audio.cpp task requests accept paths on the host. Build them from checked
 // source IDs in a private working directory, never from arbitrary paths or URLs.
-func (s *Service) audioCpp(ctx context.Context, c *connection, m M) ([]audioTrack, error) {
-	if !c.mediaLoopback() {
-		return nil, errors.New("此任务需要通过 127.0.0.1 或 [::1] 连接本机 audio.cpp 服务")
-	}
+func (s *Service) audioCpp(
+	ctx context.Context,
+	m M,
+	run func(string, M, string) ([]audioTrack, error),
+) ([]audioTrack, error) {
 	dir, err := os.MkdirTemp("", "bq-audio-task-")
 	if err != nil {
 		return nil, err
@@ -322,6 +360,16 @@ func (s *Service) audioCpp(ctx context.Context, c *connection, m M) ([]audioTrac
 		}
 		if key != "source" && wav.duration() > 30 {
 			return nil, errors.New("参考音频最长 30 秒")
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if key == "source" && str(m, "provider_id") == "" && m["workflow"] == "separate" {
+			tracks := map[string]int{"htdemucs": 4, "htdemucs_6stems": 6, "mel_band_roformer": 2, "bs_roformer": 2}[audioSpec(str(m, "model")).family]
+			wav, err = wav.convertPCM(ctx, 44100, 2, mediaSoundMax/max(2, tracks)-1024)
+			if err != nil {
+				return nil, err
+			}
 		}
 		probe[key] = wav.duration()
 		paths[key], err = mediaTemp(dir, key+".wav", bytes.NewReader(wav.bytes()), mediaSoundMax)
@@ -371,7 +419,7 @@ func (s *Service) audioCpp(ctx context.Context, c *connection, m M) ([]audioTrac
 		case edit["mode"] == "delivery":
 			opt["template_name"] = "acoustic_edit"
 			speed, pitch := mediaFloat(edit, "speed", 1), num(edit, "pitch_steps")
-			if speed < 0.5 || speed > 2 || pitch < 0 || pitch > 12 {
+			if speed < 0.5 || speed > 2 || pitch < -12 || pitch > 12 {
 				return nil, errors.New("语速或音高超出编辑范围")
 			}
 			if speed != 1 {
@@ -384,6 +432,9 @@ func (s *Service) audioCpp(ctx context.Context, c *connection, m M) ([]audioTrac
 				return nil, errors.New("请先设置语速或音高")
 			}
 		case str(edit, "markup") != "":
+			if len(str(edit, "markup")) > 16384 {
+				return nil, errors.New("编辑标记过长")
+			}
 			opt["template_name"] = "edit"
 			body["text"], body["source_audio"] = str(edit, "markup"), source
 		case len(list(edit["instructions"])) > 0:
@@ -396,6 +447,9 @@ func (s *Service) audioCpp(ctx context.Context, c *connection, m M) ([]audioTrac
 				edits = append(edits, strings.TrimSpace(v))
 			}
 		default:
+			if strings.TrimSpace(text) == "" {
+				return nil, errors.New("请填写编辑后的文本")
+			}
 			body["source_audio"], body["target_text"] = source, text
 			if strings.Contains(strings.ToLower(model), "vevo") {
 				body["route"] = "editing"
@@ -437,7 +491,10 @@ func (s *Service) audioCpp(ctx context.Context, c *connection, m M) ([]audioTrac
 			if str(inputs, "source_text") == "" || conv["mode"] == "singing" {
 				return nil, errors.New("目标风格需要说话模式、源音频文本和参考音色")
 			}
-			body["route"], body["style_ref"], body["target_text"] = "style_converted_vc", target, str(inputs, "source_text")
+			body["route"], body["style_ref"], body["target_text"] = "style_converted_vc", target, str(
+				inputs,
+				"source_text",
+			)
 		case vevo:
 			if conv["pitch_auto"] != true {
 				opt["use_pitch_shift"] = strconv.FormatBool(pitch != 0)
@@ -481,7 +538,8 @@ func (s *Service) audioCpp(ctx context.Context, c *connection, m M) ([]audioTrac
 					}
 					start, end = mediaFloat(obj(items[0]), "start_s", -1), mediaFloat(obj(items[0]), "end_s", -1)
 				}
-				if start < 0 || end <= start || start > duration || action != "extend" && end > duration || end > duration+600 {
+				if start < 0 || end <= start || start > duration || action != "extend" && end > duration ||
+					end > duration+600 {
 					return nil, errors.New("音频编辑时间段无效")
 				}
 				if action == "inpaint" {
@@ -534,7 +592,7 @@ func (s *Service) audioCpp(ctx context.Context, c *connection, m M) ([]audioTrac
 		}
 		for i, line := range edits {
 			body["audio"], opt["instruction"] = source, line
-			tracks, err := c.requestTracks(ctx, path, body)
+			tracks, err := run(dir, body, path)
 			if err != nil {
 				return nil, err
 			}
@@ -544,7 +602,12 @@ func (s *Service) audioCpp(ctx context.Context, c *connection, m M) ([]audioTrac
 			if i+1 == len(edits) {
 				return tracks, nil
 			}
-			source, err = mediaTemp(dir, fmt.Sprintf("step-%d.wav", i), bytes.NewReader(tracks[0].sound.bytes()), mediaSoundMax)
+			source, err = mediaTemp(
+				dir,
+				fmt.Sprintf("step-%d.wav", i),
+				bytes.NewReader(tracks[0].sound.bytes()),
+				mediaSoundMax,
+			)
 			if err != nil {
 				return nil, err
 			}
@@ -556,11 +619,7 @@ func (s *Service) audioCpp(ctx context.Context, c *connection, m M) ([]audioTrac
 		if m["seed"] != nil {
 			req["seed"] = strconv.Itoa(num(m, "seed") + i)
 		}
-		if flow == "convert" || flow == "music" {
-			delete(req, "model")
-			req = M{"model": model, "request": req}
-		}
-		tracks, err := c.requestTracks(ctx, path, req)
+		tracks, err := run(dir, req, path)
 		if err != nil {
 			return nil, err
 		}

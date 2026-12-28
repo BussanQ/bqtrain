@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, onBeforeUnmount, onDeactivated, reactive, ref } from 'vue'
 import {
   Boxes,
@@ -16,6 +17,11 @@ import { api, copy, desktop, external, confirmAction, navigate, notify } from '.
 import { esc, lines, useAction, useLoad, errorText } from './common'
 import Sheet from './Sheet.vue'
 import Blank from './Blank.vue'
+import ProviderInfo from './ProviderInfo.vue'
+import ClaudeSetup from './ClaudeSetup.vue'
+import { accountKey, remote, user } from '../web'
+const clientID = ref('')
+const welcome = ref(false)
 const root = '/api/providers/'
 const saved = ref<any[]>([]),
   registry = ref<any[]>([]),
@@ -33,14 +39,16 @@ const title = ref(''),
 const selected = ref<string[]>([]),
   available = ref<string[]>([])
 const mediaKinds = ['image', 'video'] as const
-type MediaKind = typeof mediaKinds[number]
+type MediaKind = (typeof mediaKinds)[number]
 const mediaLabels = { image: '生图模型', video: '视频模型' }
 const modelKind = ref<'chat' | MediaKind>('chat')
 const media = reactive({
   image: { selected: [] as string[], available: [] as string[], manual: '' },
   video: { selected: [] as string[], available: [] as string[], manual: '' },
 })
-const mediaEnabled = computed(() => catalog.value?.native && apiType.value !== 'systemone')
+const mediaEnabled = computed(
+  () => catalog.value?.native && !catalog.value?.local_account && apiType.value !== 'systemone'
+)
 const activeMedia = computed(() =>
   mediaEnabled.value && modelKind.value !== 'chat' ? media[modelKind.value] : null
 )
@@ -98,9 +106,7 @@ const filtered = computed(() =>
     )
     .sort((a, b) => Number(b.provider_type === 'custom') - Number(a.provider_type === 'custom'))
 )
-const models = computed(() =>
-  choices.value.filter((id) => id.toLowerCase().includes(filter.value.toLowerCase()))
-)
+const models = computed(() => choices.value.filter((id) => id.toLowerCase().includes(filter.value.toLowerCase())))
 const labels: Record<string, string> = { custom: '自定义兼容接口' }
 const path = (p: any) => root + esc(p.id)
 const method = computed(() => (edit.value?.auth_kind === 'github_oauth' ? 'github' : 'oauth'))
@@ -124,13 +130,19 @@ function start(p: any, existing?: any) {
   catalog.value = p
   title.value = existing?.display_name || labels[p.provider_type] || p.display_name
   kind.value = p.provider_type
+  clientID.value = existing?.oauth_client_id || ''
   url.value = existing?.base_url || p.base_url || ''
   key.value = filter.value = ''
   clearKey.value = false
   result.value = null
   selected.value = [...(existing?.models || p.default_models || [])]
   available.value = [
-    ...new Set<string>([...(existing?.available_models || []), ...p.default_models, ...selected.value]),
+    ...new Set<string>([
+      ...(existing?.available_models || []),
+      ...p.default_models,
+      ...(p.extra_models || []),
+      ...selected.value,
+    ]),
   ]
   manual.value = (existing?.manual_models || []).join('\n')
   selectKind('chat')
@@ -149,7 +161,7 @@ function start(p: any, existing?: any) {
   usage.value = !!existing?.request_usage
   serverTools.value = !!existing?.remote_tools_only
   share.value = !!existing?.shared
-  apiType.value = existing?.api_type || 'chat_completions'
+  apiType.value = existing?.api_type || p.api_type || 'chat_completions'
   compact.value = existing?.compaction_mode || 'summary'
   reasoning.value = existing?.reasoning_config?.enabled ? existing.reasoning_config.style : ''
   timeouts.value = existing?.first_token_timeout_minutes ?? ''
@@ -215,7 +227,8 @@ function checkConnection(fetchModels = false) {
     }
     result.value = {
       success: !data.media_warning,
-      message: data.media_warning ||
+      message:
+        data.media_warning ||
         `已读取 ${r.length} 个通用模型、${data.image_models.length} 个生图模型、${data.video_models.length} 个视频模型。`,
     }
   })
@@ -235,7 +248,8 @@ function save() {
     const payload = {
       ...(await credentials()),
       display_name: title.value.trim(),
-      shared: share.value,
+      shared: !catalog.value?.local_account && share.value,
+      oauth_client_id: kind.value === 'github_copilot' ? clientID.value.trim() : undefined,
       models: selected.value,
       available_models: available.value,
       manual_models: lines(manual.value),
@@ -250,13 +264,26 @@ function save() {
             request_usage: usage.value,
             remote_tools_only: serverTools.value,
             ...(kind.value === 'custom'
-              ? { reasoning_config: apiType.value === 'chat_completions' && reasoning.value ? { enabled: true, style: reasoning.value } : null }
+              ? {
+                  reasoning_config:
+                    apiType.value === 'chat_completions' && reasoning.value
+                      ? { enabled: true, style: reasoning.value }
+                      : null,
+                }
               : {}),
           }),
       first_token_timeout_minutes: timeouts.value ? Number(timeouts.value) : null,
       auto_compact_percent: threshold.value ? Number(threshold.value) : null,
       compaction_mode: compact.value,
     }
+    if (
+      kind.value === 'claude_agent' &&
+      !prev &&
+      !(await confirmAction(
+        '启用后，发送给此连接的文本和上下文会交给已登录的本机 Claude Code 并使用其账户额度。BQTrain 会禁用本机客户端的工具和项目配置。'
+      ))
+    )
+      return
     const p = await api(prev ? path(prev) : root, payload, prev ? 'PUT' : 'POST')
     const login = !prev && isSubscription.value
     reset()
@@ -275,7 +302,12 @@ function action(p: any, op: string) {
       await api(path(p), undefined, 'DELETE')
     } else if (op === 'signout') {
       if (!(await confirmAction('退出「' + p.display_name + '」登录？'))) return
-      await api(path(p) + (p.auth_kind === 'github_oauth' ? '/github' : '/oauth'), undefined, 'DELETE')
+      const loggedOut = await api(
+        path(p) + (p.auth_kind === 'github_oauth' ? '/github' : '/oauth'),
+        undefined,
+        'DELETE'
+      )
+      if (loggedOut.message) notify(loggedOut.message, 'info')
     } else await api(path(p), { is_enabled: !p.is_enabled }, 'PUT')
     await reload()
   })
@@ -291,9 +323,24 @@ async function updateFlow() {
     if (flow.value?.flow_id !== id) return
     flow.value = { ...flow.value, ...data }
     if (data.status === 'connected') {
+      const item = edit.value
       reset()
       await reload()
       notify('提供商已登录')
+      if (item?.provider_type === 'openai_codex') {
+        const key = accountKey('bq-chatgpt-welcome')
+        if (localStorage.getItem(key) !== '1') {
+          welcome.value = true
+          localStorage.setItem(key, '1')
+        }
+      }
+      try {
+        const next = await api(path(item) + '/catalog', {})
+        await reload()
+        notify('已同步 ' + next.count + ' 个模型')
+      } catch {
+        notify('账户已授权，请在提供商卡片点击“同步模型信息”重试。', 'info')
+      }
       return
     }
     if (!['failed', 'expired', 'cancelled', 'error'].includes(data.status))
@@ -302,8 +349,21 @@ async function updateFlow() {
     suberror.value = errorText(e)
   }
 }
+function completeLogin() {
+  void perform(async () => {
+    try {
+      await api(flowPath() + '/complete', { callback_url: callback.value })
+      callback.value = ''
+      clearTimeout(timer)
+      await updateFlow()
+    } catch (e) {
+      suberror.value = errorText(e)
+    }
+  })
+}
 function login(mode: string) {
   perform(async () => {
+    suberror.value = ''
     const github = method.value === 'github'
     flow.value = await api(path(edit.value) + '/' + method.value + '/start', github ? {} : { method: mode })
     timer = window.setTimeout(updateFlow, Math.max(1, flow.value.interval || 2) * 1000)
@@ -344,14 +404,21 @@ function setAll(all: boolean) {
           <div class="fill col">
             <h3 class="truncate">{{ p.display_name }}</h3>
             <span class="hint">
-              {{ p.provider_type }} · {{ p.models?.length || 0 }} 个模型
-              <template v-if="p.native && p.image_models?.length"> · {{ p.image_models.length }} 个生图模型</template>
-              <template v-if="p.native && p.video_models?.length"> · {{ p.video_models.length }} 个视频模型</template>
+              {{ p.provider_type }} · {{ new Set([...(p.models || []), ...(p.manual_models || [])]).size }} 个模型
+              <template v-if="p.native && p.image_models?.length">
+                · {{ p.image_models.length }} 个生图模型
+              </template>
+              <template v-if="p.native && p.video_models?.length">
+                · {{ p.video_models.length }} 个视频模型
+              </template>
               {{ p.shared_by_owner ? '· 共享连接' : '' }}
             </span>
           </div>
           <template v-if="!p.shared_by_owner">
-            <label class="check">
+            <button v-if="p.available_but_off" @click="navigate('settings', { tab: 'developer' })">
+              在开发者模式中开启
+            </button>
+            <label v-else class="check">
               <input
                 type="checkbox"
                 :disabled="busy"
@@ -371,7 +438,7 @@ function setAll(all: boolean) {
             <KeyRound :size="12" />
             已设密钥
           </span>
-          <template v-if="p.auth_kind !== 'api_key' && !p.shared_by_owner">
+          <template v-if="['github_oauth', 'chatgpt_oauth'].includes(p.auth_kind) && !p.shared_by_owner">
             <button v-if="p.auth_status === 'connected'" class="secondary" @click="action(p, 'signout')">
               退出登录
             </button>
@@ -399,7 +466,7 @@ function setAll(all: boolean) {
             </button>
           </template>
           <button
-            v-if="p.is_enabled && (p.models[0] || p.manual_models?.[0])"
+            v-if="!p.available_but_off && p.is_enabled && (p.models[0] || p.manual_models?.[0])"
             class="secondary"
             @click="navigate('chat', { new: '1', provider: p.id, model: p.models[0] || p.manual_models[0] })"
           >
@@ -407,6 +474,7 @@ function setAll(all: boolean) {
             对话
           </button>
         </div>
+        <ProviderInfo v-if="user?.owner !== false && !remote" :provider="p" @reload="reload" />
       </section>
     </template>
     <div class="panel" v-else>
@@ -419,7 +487,7 @@ function setAll(all: boolean) {
           )"
           @click="start(p)"
         >
-          {{ labels[p.provider_type] || p.display_name }}
+          {{ translateUI(labels[p.provider_type] || p.display_name) }}
           <Plus :size="13" />
         </button>
       </div>
@@ -430,8 +498,16 @@ function setAll(all: boolean) {
         <div class="grid2">
           <button class="service secondary" v-for="p in filtered" :key="p.provider_type" @click="start(p)">
             <span class="col fill">
-              <b class="truncate">{{ labels[p.provider_type] || p.display_name }}</b>
-              <span class="hint">{{ p.auth_kind === 'api_key' ? 'API 接口' : '账户授权' }}</span>
+              <b class="truncate">{{ translateUI(labels[p.provider_type] || p.display_name) }}</b>
+              <span class="hint">
+                {{
+                  p.auth_kind === 'api_key'
+                    ? p.category || 'API 接口'
+                    : p.auth_kind === 'claude_agent'
+                      ? '使用本机 CLI'
+                      : '账户授权'
+                }}
+              </span>
             </span>
             <Plus :size="15" />
           </button>
@@ -508,10 +584,32 @@ function setAll(all: boolean) {
             </button>
           </div>
         </template>
-        <p v-else-if="isSubscription" class="callout">
-          保存后使用供应商的登录页面完成授权。
+        <template v-else-if="kind === 'github_copilot'">
+          <label>
+            GitHub OAuth 应用客户端 ID
+            <input
+              v-model.trim="clientID"
+              required
+              maxlength="100"
+              :readonly="edit?.auth_status === 'connected'"
+              placeholder="需要启用设备授权"
+            />
+          </label>
+          <p class="hint">
+            登录需要你自己的 GitHub 应用。读取模型和发送请求还需要本机已安装官方 Copilot CLI。
+            <button type="button" @click="external('https://github.com/settings/developers')">应用设置</button>
+          </p>
+        </template>
+        <p v-else-if="kind === 'openai_codex'" class="callout">
+          符合条件的请求会使用你在 ChatGPT 授权的套餐或余额。登录后可在 ChatGPT 设置中管理用量与访问权限。
         </p>
-        <p v-if="catalog.native" class="hint">测试连接仅使用通用模型，可能产生费用。附加请求头仅用于非敏感信息。</p>
+        <template v-else-if="kind === 'claude_agent'">
+          <ClaudeSetup v-if="!catalog.available_but_off" />
+          <p v-else class="callout">Claude Code 连接已在开发者模式中关闭。</p>
+        </template>
+        <p v-if="catalog.native && withAPIKey" class="hint">
+          测试连接仅使用通用模型，可能产生费用。附加请求头仅用于非敏感信息。
+        </p>
         <div v-if="result" :class="result.success ? 'callout' : 'failure'">{{ result.message }}</div>
         <div v-if="mediaEnabled" class="tools" aria-label="模型用途">
           <button
@@ -544,14 +642,19 @@ function setAll(all: boolean) {
           <div class="modelset">
             <label class="check" v-for="m in models" :key="m">
               <input type="checkbox" v-model="checked" :value="m" />
-              <span>{{ m }}</span>
+              <span>{{ edit?.model_info?.[m]?.name || m }}</span>
+              <small v-if="edit?.model_info?.[m]?.name && edit.model_info[m].name !== m">{{ m }}</small>
             </label>
           </div>
         </div>
         <template v-if="activeMedia">
           <p class="hint">
             {{ choices.length ? '勾选并保存后，可在多媒体中下拉选择。' : '暂无可选模型，请读取模型或手动添加。' }}
-            {{ modelKind === 'image' ? '生图默认使用 /images/generations，本机 Magpie 的千问图像 3.0 Pro 优先使用百炼原生接口。' : '视频使用 /videos 接口。' }}
+            {{
+              modelKind === 'image'
+                ? '生图默认使用 /images/generations，本机 Magpie 的千问图像 3.0 Pro 优先使用百炼原生接口。'
+                : '视频使用 /videos 接口。'
+            }}
           </p>
           <label>
             手动添加{{ modelKind === 'image' ? '生图' : '视频' }}模型 ID
@@ -561,6 +664,7 @@ function setAll(all: boolean) {
         <label v-else-if="catalog.model_ids_editable && !isSubscription">
           手动添加模型 ID
           <textarea v-model="manual" placeholder="每行一个" rows="2"></textarea>
+          <small v-if="kind === 'claude_agent'">填写以 claude- 开头的完整模型 ID。可用模型取决于登录账户。</small>
         </label>
         <details>
           <summary>上下文与高级设置</summary>
@@ -584,7 +688,13 @@ function setAll(all: boolean) {
               </label>
               <label v-if="!isSubscription">
                 输出上限（tokens）
-                <input type="number" min="1" v-model.number="maxTokens" placeholder="模型默认" />
+                <input
+                  type="number"
+                  min="1"
+                  :max="kind === 'claude_agent' ? 128000 : undefined"
+                  v-model.number="maxTokens"
+                  placeholder="模型默认"
+                />
               </label>
             </div>
             <label v-if="kind === 'custom' && apiType === 'chat_completions'">
@@ -608,7 +718,7 @@ function setAll(all: boolean) {
               <textarea class="mono" v-model="headers" spellcheck="false" rows="2" placeholder="{}"></textarea>
             </label>
             <div class="tools">
-              <template v-if="!isSubscription">
+              <template v-if="withAPIKey">
                 <label class="check">
                   <input type="checkbox" v-model="usage" />
                   请求用量
@@ -618,7 +728,7 @@ function setAll(all: boolean) {
                   仅远程工具
                 </label>
               </template>
-              <label class="check">
+              <label v-if="!catalog.local_account" class="check">
                 <input type="checkbox" v-model="share" />
                 共享给其他账户
               </label>
@@ -628,11 +738,26 @@ function setAll(all: boolean) {
       </form>
       <template #footer>
         <button :disabled="busy" @click="close">取消</button>
-        <button class="primary" form="provider-form" :disabled="busy || !title.trim()">
+        <button
+          class="primary"
+          form="provider-form"
+          :disabled="
+            busy || !title.trim() || (kind === 'claude_agent' && !selected.length && !lines(manual).length)
+          "
+        >
           <Loader2 v-if="busy" class="spin" :size="14" />
           保存
         </button>
       </template>
+    </Sheet>
+    <Sheet v-if="welcome" title="已启用 ChatGPT 套餐" @close="welcome = false">
+      <div class="stack">
+        <p>在 BQTrain 中选择此账户的模型后，符合条件的请求会使用你的 ChatGPT 套餐或余额。</p>
+        <div class="row">
+          <button @click="external('https://chatgpt.com/settings/usage')">管理用量</button>
+          <button class="primary" @click="welcome = false">知道了</button>
+        </div>
+      </div>
     </Sheet>
     <Sheet v-if="show === 'login'" title="账户授权" :busy="busy" @close="close">
       <div class="stack">
@@ -640,9 +765,11 @@ function setAll(all: boolean) {
           <p>选择 {{ edit.display_name }} 的登录方式。</p>
           <div class="tools">
             <button class="primary" v-if="method === 'oauth'" @click="login('browser')" :disabled="busy">
-              浏览器登录
+              继续使用 ChatGPT 登录
             </button>
-            <button class="secondary" @click="login('device')" :disabled="busy">设备代码登录</button>
+            <button v-if="method === 'github'" class="secondary" @click="login('device')" :disabled="busy">
+              设备代码登录
+            </button>
           </div>
         </template>
         <template v-else>
@@ -661,11 +788,25 @@ function setAll(all: boolean) {
             打开登录页
             <ExternalLink :size="14" />
           </button>
-          <p class="callout">{{ suberror || flow.message || flow.status || '等待登录' }}</p>
+          <p class="callout">
+            {{ suberror || flow.message || (flow.status === 'pending' ? '等待登录' : '正在核对授权') }}
+          </p>
+          <button
+            v-if="['failed', 'expired', 'cancelled', 'error'].includes(flow.status)"
+            class="secondary"
+            @click="
+              () => {
+                flow = null
+                suberror = ''
+              }
+            "
+          >
+            重新授权
+          </button>
           <form
-            v-if="flow.method === 'browser'"
+            v-if="flow.method === 'browser' && flow.status === 'pending'"
             class="row"
-            @submit.prevent="api(flowPath() + '/complete', { callback_url: callback }).then(() => (callback = ''))"
+            @submit.prevent="completeLogin"
           >
             <input type="password" v-model.trim="callback" required placeholder="浏览器无法返回时粘贴回调地址" />
             <button class="secondary">完成授权</button>

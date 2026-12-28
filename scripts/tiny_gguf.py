@@ -1,4 +1,5 @@
 """Write a deterministic random text-only GGUF for offline engine tests."""
+
 import sys
 from pathlib import Path
 
@@ -22,15 +23,17 @@ def make(path: Path):
     tokens = ["<unk>", "<s>", "</s>"] + [f"<0x{i:02X}>" for i in range(256)]
     tokens += list("▁abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
     writer.add_token_list(tokens)
-    writer.add_token_scores([0.] * len(tokens))
+    writer.add_token_scores([0.0] * len(tokens))
     writer.add_token_types([2, 3, 3] + [6] * 256 + [1] * (len(tokens) - 259))
     writer.add_bos_token_id(1)
     writer.add_eos_token_id(2)
-    writer.add_chat_template("{% for message in messages %}{{ message['role'] + ': ' + message['content'] + '\\n' }}{% endfor %}assistant: ")
+    writer.add_chat_template(
+        "{% for message in messages %}{{ message['role'] + ': ' + message['content'] + '\\n' }}{% endfor %}assistant: "
+    )
     rng = np.random.default_rng(726)
 
     def weight(name, rows, cols):
-        data = rng.normal(0, .02, (rows, cols)).astype(np.float16)
+        data = rng.normal(0, 0.02, (rows, cols)).astype(np.float16)
         if name == "output.weight":
             data[:259] = 0
         writer.add_tensor(name, data)
@@ -53,5 +56,26 @@ def make(path: Path):
     writer.close()
 
 
+def adapter(path: Path, seed: int):
+    if path.exists():
+        raise FileExistsError(path)
+    writer = gguf.GGUFWriter(path, "llama")
+    writer.add_type("adapter")
+    writer.add_string("adapter.type", "lora")
+    writer.add_float32("adapter.lora.alpha", 4.0)
+    rng = np.random.default_rng(seed)
+    for i in range(2):
+        for kind, shape in [("a", (4, 64)), ("b", (64, 4))]:
+            writer.add_tensor(
+                f"blk.{i}.attn_q.weight.lora_{kind}", rng.normal(0, 0.03, shape).astype(np.float16)
+            )
+    writer.write_header_to_file()
+    writer.write_kv_data_to_file()
+    writer.write_tensors_to_file()
+    writer.close()
+
+
 if __name__ == "__main__":
     make(Path(sys.argv[1]).resolve())
+    for i, name in enumerate(sys.argv[2:]):
+        adapter(Path(name).resolve(), 902 + i)

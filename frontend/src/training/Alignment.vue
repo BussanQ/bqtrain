@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed } from 'vue'
 import { ListChecks, Plus, Trash2 } from 'lucide-vue-next'
 import { reward, rewardTypes, type TrainForm } from './config'
@@ -88,7 +89,7 @@ const extract = {
       <div v-for="(r, i) in g.rewards" :key="i" class="ft-box ft-column">
         <div class="ft-row">
           <select v-model="r.type" aria-label="奖励类型">
-            <option v-for="(title, k) in rewardTypes" :key="k" :value="k">{{ title }}</option>
+            <option v-for="(title, k) in rewardTypes" :key="k" :value="k">{{ translateUI(title) }}</option>
           </select>
           <button
             class="icon danger"
@@ -104,7 +105,7 @@ const extract = {
           <label v-if="r.type === 'exact_match' || r.type === 'numeric_match'" class="ft-label">
             抽取方式
             <select v-model="r.extract">
-              <option v-for="(title, k) in extract" :key="k" :value="k">{{ title }}</option>
+              <option v-for="(title, k) in extract" :key="k" :value="k">{{ translateUI(title) }}</option>
             </select>
           </label>
           <label v-if="r.type === 'exact_match'" class="ft-check">

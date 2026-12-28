@@ -93,13 +93,16 @@ func (s *Service) exportHTTP(r *http.Request, p string, m M) (any, error) {
 			return nil, errors.New("请等待当前任务完成")
 		}
 		path := str(m, "checkpoint_path")
-		if path == "" || m["trust_remote_code"] == true {
+		if path == "" {
 			return nil, errors.New("请选择可安全加载的模型")
 		}
 		if !validRepo(path) {
 			if st, e := os.Stat(path); e != nil || !st.IsDir() || !filepath.IsAbs(path) {
 				return nil, errors.New("模型目录不存在")
 			}
+		}
+		if e := s.checkCode(m, path); e != nil {
+			return nil, e
 		}
 		opts, err := exportLoadOptions(m)
 		if err != nil {
@@ -128,6 +131,9 @@ func exportLoadOptions(load M) (M, error) {
 		return nil, errors.New("加载精度无效")
 	}
 	opts := M{}
+	if c, ok := load["_code_review"].(*codeReview); ok {
+		opts["_code_review"] = c
+	}
 	for _, k := range []string{"load_in_4bit", "offload_layers", "max_seq_length"} {
 		if load[k] != nil {
 			opts[k] = load[k]
@@ -146,6 +152,9 @@ func (s *Service) runExport(route string, m M) (any, error) {
 		return nil, errors.New("无效的操作标识")
 	}
 	load := obj(m["load"])
+	if e := s.checkCode(load, str(load, "checkpoint_path")); e != nil {
+		return nil, e
+	}
 	loadOpts, err := exportLoadOptions(load)
 	if err != nil {
 		return nil, err
@@ -184,12 +193,29 @@ func (s *Service) runExport(route string, m M) (any, error) {
 		source = str(m, "expected_checkpoint")
 		add(filepath.Base(route), m)
 	}
-	if len(items) == 0 || len(items) > 32 || source == "" || load["trust_remote_code"] == true ||
+	if len(items) == 0 || len(items) > 32 || source == "" ||
 		m["trust_remote_code"] == true {
 		return nil, errors.New("请检查导出来源和格式")
 	}
 	if !filepath.IsAbs(source) && !validRepo(source) {
 		return nil, errors.New("请指定本机模型的绝对路径或 Hub 标识")
+	}
+	if s.member != nil {
+		if e := s.memberArtifact(source); e != nil {
+			return nil, e
+		}
+		if len(list(m["release_models"])) > 0 {
+			return nil, noAccess
+		}
+		delete(m, "release_models")
+		for _, item := range items {
+			if !filepath.IsLocal(str(item, "save_directory")) || item["push_to_hub"] == true ||
+				item["npu_q4nx"] == true ||
+				item["reap"] != nil ||
+				str(item, "compressed_method") != "" {
+				return nil, noAccess
+			}
+		}
 	}
 	for _, item := range items {
 		if e := s.validateExport(item); e != nil {
@@ -228,11 +254,25 @@ func (s *Service) runExport(route string, m M) (any, error) {
 		},
 	}
 	t.export = j
+	j.run["phase"] = "queued"
+	t.Unlock()
+	release, err := s.compute.reserve(ctx, "export", true, true, cancel)
+	if err == nil {
+		defer release()
+		err = s.retireIdle(ctx, m["release_models"])
+	}
+	t.Lock()
+	if err == nil {
+		j.run["phase"] = "exporting"
+	}
 	t.Unlock()
 	var result M
 	var staged string
 	started := func(pid int) { t.Lock(); j.pid = pid; t.Unlock() }
 	for _, item := range items {
+		if err != nil {
+			break
+		}
 		t.Lock()
 		method := str(item, "compressed_method")
 		if method != "" {
@@ -317,6 +357,12 @@ func (s *Service) exportItem(ctx context.Context, source string, item M, started
 	kind := str(item, "kind")
 	cfg := M{"kind": kind, "source": source, "output": tmp, "options": item, "hf_token": item["hf_token"]}
 	switch {
+	case layaCheckpoint(source):
+		if kind != "merged" && kind != "base" || item["reap"] != nil || str(item, "compressed_method") != "" ||
+			str(item, "format_type") == "4-bit (FP4)" {
+			return nil, errors.New("Laya 使用合并权重导出")
+		}
+		e = copyExportFile(ctx, join(source, "model.safetensors"), tmp)
 	case str(item, "compressed_method") != "":
 		e = s.compressModel(ctx, item, tmp, started)
 	case kind == "q4nx":
@@ -359,6 +405,13 @@ func (s *Service) exportItem(ctx context.Context, source string, item M, started
 		}
 	}
 	if (kind == "lora" || kind == "merged" || kind == "base") && filepath.IsAbs(source) {
+		if layaCheckpoint(source) {
+			added, err := copyLayaConfig(ctx, source, tmp)
+			if err != nil {
+				return nil, err
+			}
+			files = append(files, added...)
+		}
 		extra, err := copyEncoderModules(ctx, source, tmp)
 		if err != nil {
 			return nil, err

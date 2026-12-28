@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onDeactivated, reactive, ref, watch } from 'vue'
+import { onBeforeUnmount, onDeactivated, reactive, ref, watch } from 'vue'
 import {
   AudioLines,
   ChartNoAxesCombined,
@@ -25,6 +25,43 @@ const file = ref<HTMLInputElement>()
 const busy = ref(false)
 const drag = ref(false)
 const trim = ref<{ start: number; end: number }>()
+const sampleRate = ref(0),
+  channels = ref(0),
+  normalize = ref(false),
+  lufs = ref(-16)
+const transcribing = ref(false)
+let transcriber: AbortController | undefined
+onBeforeUnmount(() => transcriber?.abort())
+async function voiceTranscript() {
+  const clip = source.value
+  const form = voiceForm.value
+  if (!clip || !form || busy.value) return
+  busy.value = true
+  transcribing.value = true
+  transcriber = new AbortController()
+  const { signal } = transcriber
+  try {
+    const reply = await api<{ text: string; language?: string }>(
+      sourcePath(clip) + '/transcribe',
+      { language: form.language },
+      'POST',
+      undefined,
+      signal
+    )
+    if (!signal.aborted && form === voiceForm.value && clip === source.value) {
+      if (!reply.text?.trim()) throw new Error('没有识别到语音，请选择其他录音。')
+      form.transcript = reply.text
+      if (!form.language && reply.language) form.language = reply.language
+    }
+  } catch (e) {
+    if (!signal.aborted) alertError(e)
+  } finally {
+    transcribing.value = false
+    busy.value = false
+    transcriber = undefined
+  }
+}
+
 const uploaded = ref<Source[]>()
 const native = nativeOwner()
 async function previous() {
@@ -55,6 +92,9 @@ async function crop() {
       source: sourceRef(source.value),
       start_s: trim.value.start,
       end_s: trim.value.end,
+      sample_rate: sampleRate.value || undefined,
+      channels: channels.value || undefined,
+      normalize_lufs: normalize.value ? lufs.value : undefined,
     })
     source.value = { ...record, kind: 'input' }
     notify('已另存片段并选作输入')
@@ -65,12 +105,18 @@ async function crop() {
   }
 }
 const voiceForm = ref<{ name: string; transcript: string; language: string }>()
+watch(voiceForm, () => {
+  if (!voiceForm.value) transcriber?.abort()
+})
 const stats = ref<AudioInfo>()
 const mic = reactive(useRecorder(upload))
 watch([busy, () => mic.recording], () => emit('busy', busy.value || mic.recording))
 watch(source, () => {
   stats.value = undefined
   trim.value = undefined
+  sampleRate.value = 0
+  channels.value = 0
+  normalize.value = false
   uploaded.value = undefined
 })
 onDeactivated(() => {
@@ -225,16 +271,49 @@ async function saveVoice() {
           终点（秒）
           <input type="number" min="0" step="0.01" v-model.number="trim.end" />
         </label>
+        <label class="field">
+          采样率
+          <select v-model="sampleRate" aria-label="片段采样率">
+            <option :value="0">原采样率</option>
+            <option v-for="n of [16000, 22050, 24000, 44100, 48000]" :value="n">{{ n }} Hz</option>
+          </select>
+        </label>
+        <label class="field">
+          声道
+          <select v-model="channels" aria-label="片段声道">
+            <option :value="0">原声道</option>
+            <option :value="1">单声道</option>
+            <option :value="2">立体声</option>
+          </select>
+        </label>
+        <label class="row">
+          <input type="checkbox" v-model="normalize" />
+          响度标准化
+        </label>
+        <label v-if="normalize" class="field">
+          目标 LUFS
+          <input v-model.number="lufs" type="number" min="-40" max="-5" step="1" />
+        </label>
+        <small v-if="normalize">保留至少 1 dB 峰值余量，实际响度可能低于目标。</small>
         <button class="secondary" :disabled="busy || !(trim.end > trim.start)" @click="crop">另存片段</button>
         <button @click="trim = undefined">取消</button>
       </div>
       <small v-if="stats">
         {{ stats.duration_s.toFixed(1) }} 秒 · {{ stats.sample_rate }} Hz · {{ stats.channels }} 声道
         <template v-if="stats.integrated_lufs != null">· {{ stats.integrated_lufs.toFixed(1) }} LUFS</template>
+        <template v-if="stats.true_peak_dbtp != null">
+          · 估计真峰值 {{ stats.true_peak_dbtp.toFixed(1) }} dBTP
+        </template>
         <template v-if="stats.peak_dbfs != null">· 峰值 {{ stats.peak_dbfs.toFixed(1) }} dBFS</template>
         <template v-if="stats.rms_dbfs != null">· RMS {{ stats.rms_dbfs.toFixed(1) }} dBFS</template>
         · {{ stats.clipped_samples }} 个削波采样
       </small>
+      <button
+        v-if="stats?.speech_start_s != null && stats.speech_end_s != null"
+        @click="trim = { start: stats.speech_start_s, end: stats.speech_end_s }"
+      >
+        裁去首尾静音 · {{ stats.speech_start_s.toFixed(2) }} – {{ stats.speech_end_s.toFixed(2) }} 秒
+      </button>
     </div>
     <div
       v-else
@@ -292,7 +371,13 @@ async function saveVoice() {
             placeholder="与音频内容一致的文字，供克隆模型参考"
           ></textarea>
         </label>
-        <span class="muted">请仅保存和使用有权使用的声音。</span>
+        <div class="row">
+          <button v-if="!transcribing" class="secondary" :disabled="busy" @click="voiceTranscript">
+            用本地模型转写
+          </button>
+          <button v-else class="secondary" @click="transcriber?.abort()">取消转写</button>
+          <span class="muted">请仅保存和使用有权使用的声音。</span>
+        </div>
       </div>
       <template #footer>
         <button @click="voiceForm = undefined">取消</button>

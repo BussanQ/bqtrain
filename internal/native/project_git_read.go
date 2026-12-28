@@ -93,12 +93,30 @@ func (g *projectRepo) sensitive(path string) (bool, bool) {
 	if !validGitPath(path) {
 		return true, false
 	}
-	private := strings.HasPrefix(lower, ".env") || strings.Contains(lower, "secret") || strings.Contains(lower, "credential") || strings.HasPrefix(lower, "id_rsa") || strings.HasPrefix(lower, "id_ed25519")
+	private := strings.HasPrefix(lower, ".env") || strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "credential") ||
+		strings.HasPrefix(lower, "id_rsa") ||
+		strings.HasPrefix(lower, "id_ed25519")
 	large := false
 	switch filepath.Ext(lower) {
 	case ".pem", ".key", ".p12", ".pfx", ".keystore", ".kdbx", ".jks":
 		private = true
-	case ".gguf", ".safetensors", ".ckpt", ".pth", ".pt", ".onnx", ".bin", ".parquet", ".arrow", ".sqlite", ".db", ".jsonl", ".zip", ".tar", ".gz", ".zst":
+	case ".gguf",
+		".safetensors",
+		".ckpt",
+		".pth",
+		".pt",
+		".onnx",
+		".bin",
+		".parquet",
+		".arrow",
+		".sqlite",
+		".db",
+		".jsonl",
+		".zip",
+		".tar",
+		".gz",
+		".zst":
 		large = true
 	}
 	if info, e := g.root.Lstat(path); e == nil && (info.Size() > 10<<20 || !info.Mode().IsRegular()) {
@@ -124,7 +142,17 @@ func (g *projectRepo) changes(scope, commit string) ([]M, []string, error) {
 		if !projectGitSHA.MatchString(commit) || g.value("cat-file", "-t", commit) != "commit" {
 			return nil, nil, errGitHead
 		}
-		args := []string{"diff-tree", "--root", "-r", "--no-commit-id", "--no-ext-diff", "--no-textconv", "--first-parent", "-m", commit}
+		args := []string{
+			"diff-tree",
+			"--root",
+			"-r",
+			"--no-commit-id",
+			"--no-ext-diff",
+			"--no-textconv",
+			"--first-parent",
+			"-m",
+			commit,
+		}
 		if parents := strings.Fields(g.value("rev-list", "--parents", "-n", "1", commit)); len(parents) > 1 {
 			args = []string{"diff", "--no-ext-diff", "--no-textconv", parents[1], commit}
 		}
@@ -248,7 +276,13 @@ func (g *projectRepo) changeDiff(changes []M, args []string, path string) (M, er
 }
 
 func (g *projectRepo) listBranches(filter string) (M, error) {
-	raw, e := g.output("for-each-ref", "--sort=-committerdate", "--format=%(refname)%00%(committerdate:unix)%00%(worktreepath)", "refs/heads", "refs/remotes")
+	raw, e := g.output(
+		"for-each-ref",
+		"--sort=-committerdate",
+		"--format=%(refname)%00%(committerdate:unix)%00%(worktreepath)",
+		"refs/heads",
+		"refs/remotes",
+	)
 	if e != nil {
 		return nil, e
 	}
@@ -271,7 +305,10 @@ func (g *projectRepo) listBranches(filter string) (M, error) {
 			continue
 		}
 		date, _ := strconv.ParseInt(f[1], 10, 64)
-		list = append(list, M{"name": name, "remote": remote, "current": local && name == g.branch, "date": date, "worktree": f[2]})
+		list = append(
+			list,
+			M{"name": name, "remote": remote, "current": local && name == g.branch, "date": date, "worktree": f[2]},
+		)
 		if len(list) >= 500 {
 			break
 		}
@@ -292,7 +329,13 @@ func (g *projectRepo) history(q url.Values) (M, error) {
 	if g.head == "" && q.Get("every") != "true" {
 		return M{"commits": msgs, "more": false}, nil
 	}
-	args := []string{"log", "-z", "--format=%H%x00%an%x00%at%x00%s", fmt.Sprint("--skip=", skip), fmt.Sprint("--max-count=", limit+1)}
+	args := []string{
+		"log",
+		"-z",
+		"--format=%H%x00%an%x00%at%x00%s",
+		fmt.Sprint("--skip=", skip),
+		fmt.Sprint("--max-count=", limit+1),
+	}
 	if filter := strings.TrimSpace(q.Get("q")); filter != "" {
 		args = append(args, "--fixed-strings", "-i", "--grep="+filter)
 	}
@@ -341,6 +384,9 @@ func (g *projectRepo) readGit(action string, q url.Values) (any, error) {
 		return nil, e
 	}
 	if diff {
+		if q.Get("ignore_space") == "true" {
+			args = append(args, "--ignore-all-space", "--ignore-blank-lines")
+		}
 		return g.changeDiff(changes, args, q.Get("path"))
 	}
 	over := len(changes) > 1000

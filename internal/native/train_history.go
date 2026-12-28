@@ -1,10 +1,13 @@
 package native
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -68,6 +71,9 @@ func trainedWeights(path string) bool {
 		return false
 	}
 	exists := func(name string) bool { return nonemptyWeight(join(path, name)) }
+	if layaCheckpoint(path) {
+		return true
+	}
 	if exists("unsloth_decision_config.json") {
 		switch str(configAt(join(path, "unsloth_decision_config.json")), "layout") {
 		case "clef":
@@ -144,7 +150,8 @@ func (s *Service) validateCheckpoint(path string, kind int, m M) error {
 		model, steps = "base_model", "train_steps"
 	}
 	meta := configAt(join(path, "bq_state.json"))
-	if meta["model"] != m[model] || run["model_name"] != m[model] || num(m, steps) > 0 && num(m, steps) <= num(meta, "step") {
+	if meta["model"] != m[model] || run["model_name"] != m[model] ||
+		num(m, steps) > 0 && num(m, steps) <= num(meta, "step") {
 		return errors.New("恢复时请使用相同基座，且总步数应大于已完成步数")
 	}
 	if num(original, "world_size") > 1 || num(m, "world_size") > 1 {
@@ -155,7 +162,7 @@ func (s *Service) validateCheckpoint(path string, kind int, m M) error {
 	for _, k := range []string{"model_family", "decision_head", "decision_head_width", "model_subfolder", "model_local_path", "training_type", "rl_method", "optim", "lora_rank", "lora_r", "lora_alpha", "target_modules", "use_lora", "use_dora", "use_rslora", "load_in_4bit", "is_dataset_audio", "is_dataset_image", "is_decision", "is_embedding"} {
 		// Default-valued fields can be absent from an older record.
 		if original[k] != nil && encode(m[k]) != encode(original[k]) {
-			return errors.New("恢复时不能更换模型结构、训练类型或优化器：" + k)
+			return fmt.Errorf("恢复时不能更换模型结构、训练类型或优化器：%s", k)
 		}
 	}
 	if mlx := nonemptyWeight(join(path, "optimizer.safetensors")) || nonemptyWeight(join(path, "optimizer_state.safetensors")); kind == 0 &&
@@ -167,34 +174,73 @@ func (s *Service) validateCheckpoint(path string, kind int, m M) error {
 }
 
 func (s *Service) trainingMetrics(id string, limit int) (M, error) {
-	points, err := rows(s.db, `SELECT point AS point_json FROM
- (SELECT step,point FROM bq_train_metrics WHERE id=? ORDER BY step DESC LIMIT ?) ORDER BY step`, id, limit)
+	// Read one extra record to tell the live chart whether it needs older
+	// history. Each sparse metric keeps its own steps, including evaluation.
+	queryLimit := limit
+	if limit > 0 {
+		queryLimit++
+	}
+	cursor, err := s.db.Query(
+		`SELECT step,point FROM bq_train_metrics WHERE id=? ORDER BY step DESC LIMIT ?`,
+		id,
+		queryLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
+	defer cursor.Close()
 	series := M{}
-	for _, row := range points {
-		pt := obj(row["point"])
-		if pt["loss"] != nil {
-			series["steps"] = append(list(series["steps"]), pt["step"])
-			series["loss"] = append(list(series["loss"]), pt["loss"])
-			series["lr"] = append(list(series["lr"]), pt["learning_rate"])
+	count := 0
+	for cursor.Next() {
+		if limit > 0 && count == limit {
+			series["truncated"] = true
+			break
 		}
-		for key, steps := range map[string]string{"grad_norm": "grad_norm_steps", "eval_loss": "eval_steps"} {
-			if pt[key] != nil {
-				series[key] = append(list(series[key]), pt[key])
-				series[steps] = append(list(series[steps]), pt["step"])
+		var step int
+		var data []byte
+		if e := cursor.Scan(&step, &data); e != nil {
+			return nil, e
+		}
+		var pt M
+		if e := json.Unmarshal(data, &pt); e != nil {
+			return nil, e
+		}
+		if count == 0 {
+			series["last_step"] = step
+		}
+		count++
+		series["first_step"] = step
+		for _, key := range []string{"loss", "eval_loss", "lr", "grad_norm", "video_loss", "audio_loss"} {
+			field, steps := key, key+"_steps"
+			switch key {
+			case "loss":
+				steps = "steps"
+			case "lr":
+				field, steps = "learning_rate", "lr_step_history"
+			case "eval_loss":
+				steps = "eval_steps"
+			}
+			if value, ok := pt[field].(float64); ok {
+				series[key] = append(list(series[key]), value)
+				series[steps] = append(list(series[steps]), step)
 			}
 		}
 		if rl := obj(pt["rl_metrics"]); len(rl) > 0 {
-			rl["step"] = pt["step"]
+			rl["step"] = step
 			series["rl"] = append(list(series["rl"]), rl)
 		}
-		if pt["epoch"] != nil {
-			series["final_epoch"] = pt["epoch"]
+		for _, key := range []string{"epoch", "num_tokens"} {
+			if pt[key] != nil && series["final_"+key] == nil {
+				series["final_"+key] = pt[key]
+			}
 		}
-		if pt["num_tokens"] != nil {
-			series["final_num_tokens"] = pt["num_tokens"]
+	}
+	if err = cursor.Err(); err != nil {
+		return nil, err
+	}
+	for _, v := range series {
+		if points, ok := v.([]any); ok {
+			slices.Reverse(points)
 		}
 	}
 	return series, nil
@@ -289,12 +335,23 @@ func (s *Service) trainingHistory(r *http.Request, kind int, id string, m M) (an
 		t.Lock()
 		defer t.Unlock()
 	}
-	detail, e := one(s.db, "SELECT record AS run_json,config AS config_json FROM bq_train_runs WHERE id=? AND media=?", id, kind)
+	detail, e := one(
+		s.db,
+		"SELECT record AS run_json,config AS config_json FROM bq_train_runs WHERE id=? AND media=?",
+		id,
+		kind,
+	)
 	if e != nil {
 		return nil, e
 	}
+	if r.Method == "GET" && q.Get("metrics_only") == "1" {
+		return s.trainingMetrics(id, -1)
+	}
 	run := obj(detail["run"])
 	checkTrainingFiles(run)
+	if r.Method == "GET" && q.Get("summary_only") == "1" {
+		return detail, nil
+	}
 	if r.Method == "GET" {
 		metrics, e := s.trainingMetrics(id, -1)
 		if e != nil {

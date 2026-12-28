@@ -1,4 +1,5 @@
 import { Marked } from 'marked'
+import { label as tr } from '../language'
 import DOMPurify from 'dompurify'
 
 export function escapeHTML(value: string) {
@@ -14,15 +15,31 @@ const parser = new Marked({
     html: ({ text }) => escapeHTML(text),
     image: ({ href, text }) =>
       /^https?:\/\//i.test(href)
-        ? '<a href="' + escapeHTML(href) + '">' + escapeHTML(text || '外部图片') + '</a>'
-        : escapeHTML(text || '图片'),
+        ? '<a href="' + escapeHTML(href) + '">' + escapeHTML(text || tr('外部图片')) + '</a>'
+        : escapeHTML(text || tr('图片')),
     code: ({ lang, text }) => {
-      const label = lang?.match(/^[\w+#.\-]+/)?.[0] || '代码'
+      const label = lang?.match(/^[\w+#.\-]+/)?.[0] || tr('代码')
       return (
-        '<div class="snippet"><div class="code-head"><span>' +
+        '<div class="snippet' +
+        (/^html?$/i.test(label) ? ' html-snippet' : '') +
+        '"><div class="code-head"><span>' +
         escapeHTML(label) +
-        '</span><button type="button">复制代码</button></div><pre><code>' +
-        escapeHTML(text) +
+        '</span>' +
+        (/^html?$/i.test(label)
+          ? '<button type="button" class="fold-action">' + escapeHTML(tr('展开代码')) + '</button>'
+          : '') +
+        (/^(?:html?|svg|js|jsx|react|javascript|ts|typescript|tsx)$/i.test(label)
+          ? '<button type="button" class="preview-action">' + escapeHTML(tr('预览作品')) + '</button>'
+          : '') +
+        '<button type="button">' +
+        escapeHTML(tr('复制代码')) +
+        '</button></div><pre><code>' +
+        (text.length < 300000
+          ? escapeHTML(text)
+              .split('\n')
+              .map((line) => '<span class="code-line">' + line + '</span>')
+              .join('\n')
+          : escapeHTML(text)) +
         '</code></pre></div>'
       )
     },

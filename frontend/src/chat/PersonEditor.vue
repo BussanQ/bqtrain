@@ -6,9 +6,11 @@ import { useModels } from './models'
 import { keyOf } from './protocol'
 import type { Person, CharacterVoice } from './people'
 import type { Knowledge, Mcp } from './useChat'
-import type { Voice } from './audio'
+import LocalVoice from './LocalVoice.vue'
+import { useSpeech } from './speech'
 import Dialog from './Dialog.vue'
 
+import Lorebook from './Lorebook.vue'
 const props = defineProps<{ item?: Person; assistant: boolean }>()
 const emit = defineEmits<{ close: []; saved: [item: Person] }>()
 const title = props.assistant ? '助手' : '角色'
@@ -30,7 +32,20 @@ const removeAvatar = ref(false)
 const file = ref<HTMLInputElement>()
 const sources = ref<Knowledge[]>([])
 const servers = ref<Mcp[]>([])
-const voices = ref<Voice[]>([])
+const narrator = useSpeech(() => undefined)
+const tryVoice = () =>
+  narrator.audio(
+    {
+      id: 'preview',
+      threadId: 'preview',
+      createdAt: Date.now(),
+      role: 'assistant',
+      content: [
+        { type: 'text', text: (value.firstMes || '你好，我是' + (value.name || '你的助手') + '。').slice(0, 450) },
+      ],
+    },
+    voice.engine ? { ...voice } : undefined
+  )
 const systemVoices = ref<SpeechSynthesisVoice[]>([])
 const pane = ref('basic')
 const sections = computed(() => [
@@ -87,14 +102,12 @@ onMounted(async () => {
   fetchDevices()
   window.speechSynthesis?.addEventListener('voiceschanged', fetchDevices)
   void options.refresh()
-  const [kb, mcp, audio] = await Promise.allSettled([
+  const [kb, mcp] = await Promise.allSettled([
     api<{ knowledgeBases: Knowledge[] }>('/api/rag/knowledge-bases'),
     api<Mcp[]>('/api/mcp/servers/'),
-    api<{ voices: Voice[] }>('/api/inference/audio/voices'),
   ])
   if (kb.status === 'fulfilled') sources.value = kb.value.knowledgeBases
   if (mcp.status === 'fulfilled') servers.value = mcp.value.filter((m) => m.is_enabled)
-  if (audio.status === 'fulfilled') voices.value = audio.value.voices
 })
 onBeforeUnmount(() => {
   if (preview.value) URL.revokeObjectURL(preview.value)
@@ -157,6 +170,7 @@ function payload() {
     clear: value.id ? clear : undefined,
     ...(props.assistant
       ? {
+          firstMes: value.firstMes,
           assistant: compact({
             ...assistant,
             emoji: assistant.emoji?.trim(),
@@ -284,6 +298,10 @@ async function save() {
               添加
             </button>
           </div>
+          <label>
+            开场白
+            <textarea v-model="value.firstMes" rows="3" placeholder="新对话中助手发送的第一条消息"></textarea>
+          </label>
           <p class="hint" v-if="!starters.length">开场建议会显示在新对话的输入框下方。</p>
           <div v-for="(_, i) in starters" :key="i" class="row">
             <textarea
@@ -430,16 +448,7 @@ async function save() {
               <input v-model.number="depth.depth" type="number" min="0" max="100" />
             </label>
           </div>
-          <label>
-            世界书（JSON）
-            <textarea
-              v-model="book"
-              class="mono"
-              rows="6"
-              spellcheck="false"
-              placeholder='{"entries":[]}'
-            ></textarea>
-          </label>
+          <Lorebook v-model="book" />
         </template>
       </fieldset>
       <fieldset v-if="pane === 'voice'" :disabled="saving">
@@ -461,19 +470,7 @@ async function save() {
             </option>
           </select>
         </label>
-        <template v-if="voice.engine === 'local'">
-          <label>
-            语音模型
-            <input v-model="voice.localModel" placeholder="已加载的语音模型 ID" />
-          </label>
-          <label>
-            音色
-            <select v-model="voice.localVoiceId">
-              <option value="">模型默认音色</option>
-              <option v-for="v in voices" :key="v.id" :value="v.id">{{ v.name }}</option>
-            </select>
-          </label>
-        </template>
+        <LocalVoice v-if="voice.engine === 'local'" :voice="voice" />
         <template v-if="voice.engine === 'custom'">
           <label>
             服务商
@@ -503,6 +500,11 @@ async function save() {
             音高
             <input v-model.number="voice.pitch" type="number" min="0" max="2" step=".1" placeholder="1.0" />
           </label>
+        </div>
+        <div class="row">
+          <button type="button" class="secondary" @click="tryVoice">
+            {{ narrator.voiceId.value ? '停止试听' : '试听角色声音' }}
+          </button>
         </div>
       </fieldset>
       <fieldset v-if="pane === 'metadata'" :disabled="saving">

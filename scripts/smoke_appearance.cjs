@@ -1,0 +1,96 @@
+const assert = require('node:assert/strict')
+module.exports = async function (page, state, requests, errors) {
+  page.setDefaultTimeout(8000)
+  const btn = (name, scope = page) => scope.getByRole('button', { name, exact: true })
+  const dialog = page.getByRole('dialog')
+  const visit = async () => {
+    await page.locator('button[title="设置"]').first().click()
+    await btn('外观与布局').click()
+    await page.getByLabel('明暗模式').waitFor()
+  }
+  const upload = async (title, file) => {
+    const event = page.waitForEvent('filechooser')
+    await btn(title).click()
+    await (await event).setFiles(file)
+  }
+  await visit()
+  const data = await page.evaluate(async (base) => {
+    window.go.main.App.Download = async (path) => {
+      const r = await fetch(base + path)
+      if (!r.ok) throw Error('theme export failed')
+      window.themeJSON = await r.text()
+      return true
+    }
+    const v = document.createElement('canvas')
+    v.width = 160
+    v.height = 80
+    const c = v.getContext('2d')
+    c.fillStyle = '#339975'
+    c.fillRect(12, 12, 36, 36)
+    const f = await (await fetch(base + '/api/settings/appearance/asset?id=go')).arrayBuffer()
+    return [
+      v.toDataURL().split(',')[1],
+      btoa(Array.from(new Uint8Array(f), (b) => String.fromCharCode(b)).join('')),
+    ]
+  }, state.base)
+  await upload('上传字体', { name: 'demo.ttf', mimeType: 'font/ttf', buffer: Buffer.from(data[1], 'base64') })
+  await page.getByTitle('移除字体').waitFor()
+  await upload('上传聊天背景', { name: 'test.png', mimeType: 'image/png', buffer: Buffer.from(data[0], 'base64') })
+  await btn('移除背景').waitFor()
+  await page.getByLabel('明暗模式').selectOption('dark')
+  await btn('森林').click()
+  await page.getByLabel('聊天字体', { exact: true }).selectOption({ label: 'demo.ttf' })
+  await page.getByLabel('代码行号').check()
+  await page.getByLabel('聊天宽度').selectOption('wide')
+  await page.locator('.layout-list').first().getByRole('checkbox', { name: '技能', exact: true }).check()
+  await page.locator('nav .nav-btn[title="技能"]').waitFor()
+  await btn('保存外观').click()
+  await btn('导出主题').click()
+  await dialog.getByLabel('包含侧栏和个人菜单布局').check()
+  await dialog.getByLabel('包含背景图和使用中的导入字体').check()
+  await btn('保存主题文件', dialog).click()
+  await page.waitForFunction(() => !!window.themeJSON)
+  const raw = await page.evaluate(() => window.themeJSON)
+  assert.equal(JSON.parse(raw).assets.length, 2)
+  await btn('恢复默认', page.locator('.controls')).click()
+  await page.waitForFunction(() => document.documentElement.dataset.accent === 'teal')
+  await btn('导入主题').click()
+  await upload('选择主题文件', { name: 'sample.json', mimeType: 'application/json', buffer: Buffer.from(raw) })
+  await dialog.getByLabel('包含侧栏和个人菜单布局').check()
+  await dialog.getByLabel('包含背景图和使用中的导入字体').check()
+  await btn('检查变更', dialog).click()
+  await btn('应用主题', dialog).click()
+  await page.waitForFunction(() => document.documentElement.dataset.accent === 'forest')
+  await page.reload()
+  await page.locator('nav .nav-btn[title="技能"]').waitFor()
+  await page.waitForFunction(() =>
+    Array.from(document.fonts).some((v) => v.family.startsWith('BQ-') && v.status === 'loaded')
+  )
+  assert.equal(await page.evaluate(() => document.documentElement.dataset.theme), 'dark')
+  await visit()
+  await btn('撤销上次更改').click()
+  await page.waitForFunction(() => document.documentElement.dataset.accent === 'teal')
+  await page.locator('nav .nav-btn[title="技能"]').waitFor({ state: 'hidden' })
+  await page.setViewportSize({ width: 920, height: 720 })
+  assert.ok(await page.locator('.style-page').evaluate((v) => v.scrollWidth <= v.clientWidth + 1))
+  await btn('炉火').click()
+  assert.equal(await page.getByLabel('余烬', { exact: true }).isChecked(), true)
+  await page.getByLabel('飘雪', { exact: true }).check()
+  await page.getByTitle('摇一摇雪花球').click()
+  await btn('保存外观').click()
+  await page.getByText('已同步当前账户', { exact: true }).waitFor()
+  await page.reload()
+  await page.locator('nav .nav-btn[title="对话"]').first().click()
+  await page.locator('.season-weather .ember').first().waitFor()
+  await page.locator('.season-lights').waitFor()
+  await page.locator('.hero .globe').waitFor()
+  assert.ok(await page.evaluate(() => document.documentElement.classList.contains('bq-frost')))
+  await page.getByTitle('从侧边栏隐藏季节主题').click()
+  await page.locator('.season-link').waitFor({ state: 'hidden' })
+  await visit()
+  await btn('移除装饰').click()
+  await btn('保存外观').click()
+  await page.locator('.season-lights').waitFor({ state: 'hidden' })
+  assert.deepEqual(errors, [])
+  console.log('Font, theme snapshot, undo, layout and sidebar verified')
+}

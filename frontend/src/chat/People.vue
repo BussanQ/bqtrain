@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
+import { formattedDate } from '../formatting.ts'
 import { computed, onDeactivated, ref, watch } from 'vue'
 import {
   Bot,
@@ -22,8 +24,10 @@ import {
   UserRound,
   UsersRound,
 } from 'lucide-vue-next'
-import { alertError, api, blobURL, confirmAction, download, navigate, notify, route } from '../api'
+import { alertError, api, blobURL, copy, confirmAction, download, navigate, notify, route } from '../api'
+import { personOptions, refreshOptions } from './personOptions'
 import type { Person, Persona } from './people'
+import DraftModel from './DraftModel.vue'
 import Dialog from './Dialog.vue'
 import PersonEditor from './PersonEditor.vue'
 import SceneDialog from './SceneDialog.vue'
@@ -47,10 +51,16 @@ interface SavedChat {
 }
 const props = defineProps<{ mode: 'assistants' | 'characters' }>()
 const assistant = props.mode === 'assistants'
+const draftText = ref(''),
+  draftBox = ref(false)
 const title = assistant ? '助手' : '角色'
 const icon = assistant ? Bot : UserRound
 const root = '/api/characters'
 const cards = ref<Person[]>([])
+const selecting = ref(false),
+  selected = ref<string[]>([]),
+  photo = ref<Person>(),
+  sort = ref('')
 const personas = ref<Persona[]>([])
 const templates = ref<AssistantTemplate[]>([])
 const tab = ref<'mine' | 'templates' | 'personas'>('mine')
@@ -86,12 +96,22 @@ const visible = computed(() =>
           .toLowerCase()
           .includes(key.value)
     )
-    .sort(
-      (a, b) =>
-        Number(b.favorite) - Number(a.favorite) ||
-        (b.lastChatAt || b.updatedAt || 0) - (a.lastChatAt || a.updatedAt || 0)
-    )
+    .sort((a, b) => Number(b.favorite) - Number(a.favorite) || compareCards(a, b))
 )
+function compareCards(a: Person, b: Person) {
+  switch (sort.value || personOptions.sort) {
+    case 'name':
+      return a.name.localeCompare(b.name, 'zh-CN')
+    case 'chats':
+      return (b.chatCount || 0) - (a.chatCount || 0)
+    case 'updated':
+      return (b.updatedAt || 0) - (a.updatedAt || 0)
+    case 'created':
+      return (b.createdAt || 0) - (a.createdAt || 0)
+    default:
+      return (b.lastChatAt || b.updatedAt || 0) - (a.lastChatAt || a.updatedAt || 0)
+  }
+}
 const choices = computed(() =>
   Array.from(
     new Set(
@@ -113,7 +133,7 @@ const mainTitle = computed(() => (tab.value === 'personas' ? '身份' : title))
 const url = (id: string, persona = false) => root + (persona ? '/personas/' : '/') + encodeURIComponent(id)
 const picture = (p: Person | Persona) => blobURL(url(p.id, 'isDefault' in p) + '/avatar?rev=' + (p.avatarRev || 0))
 const timestamp = (time: number) =>
-  new Date(time).toLocaleString('zh-CN', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
+  formattedDate(time, { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })
 const summary = (p: Person) =>
   assistant
     ? p.creatorNotes || p.description || p.systemPrompt
@@ -129,6 +149,7 @@ async function refresh() {
       api<{ characters: Person[] }>(root),
       api<{ personas: Persona[] }>(root + '/personas'),
       assistant ? api<{ templates: AssistantTemplate[] }>(root + '/assistant-templates') : { templates: [] },
+      refreshOptions(),
     ])
     if (ticket !== seq) return
     cards.value = people.characters
@@ -153,6 +174,8 @@ watch(
   { immediate: true }
 )
 watch(tab, () => {
+  selecting.value = false
+  selected.value = []
   query.value = ''
   category.value = ''
   favorites.value = false
@@ -267,28 +290,83 @@ function exportCard(p: Person, format: 'json' | 'png') {
 }
 function pickCard(p?: Person) {
   replacing.value = p
-  file.value?.click()
+  if (file.value) {
+    file.value.multiple = !p
+    file.value.click()
+  }
 }
-async function importFile(e: Event) {
+function importFile(e: Event) {
   const el = e.target as HTMLInputElement
-  const f = el.files?.[0]
+  const files = Array.from(el.files || [])
   el.value = ''
-  if (!f) return
-  if (f.size > 40 * 1024 * 1024) {
-    notify('卡片文件不能超过 40 MB。', 'error')
+  void receive(files, replacing.value)
+}
+function exportSelected() {
+  const query = new URLSearchParams()
+  selected.value.forEach((id) => query.append('id', id))
+  void download(root + '/batch/export?' + query, title + '卡片.zip').catch(alertError)
+}
+function removeSelected() {
+  void operation(async () => {
+    if (!(await confirmAction('删除所选 ' + selected.value.length + ' 张卡片？历史消息仍会保留。'))) return
+    await api(root + '/batch/delete', { ids: selected.value })
+    selected.value = []
+    selecting.value = false
+  })
+}
+function asPersona(p: Person) {
+  void operation(async () => {
+    await api(url(p.id) + '/persona', {})
+    action.value = undefined
+    if (!assistant) tab.value = 'personas'
+    notify('已添加到我的身份')
+  })
+}
+function setDefault(p: Person) {
+  void operation(async () => {
+    await refreshOptions({ defaultAssistant: personOptions.defaultAssistant === p.id ? '' : p.id })
+    notify(personOptions.defaultAssistant ? '已设为新对话的默认助手' : '已恢复普通对话')
+  }, false)
+}
+async function receive(files: File[], old?: Person) {
+  if (!files.length || busy.value) return
+  if (files.length > 256 || (old && files.length !== 1)) {
+    notify('请分批导入，每批最多 256 个文件。', 'error')
     return
   }
-  const old = replacing.value
   if (old && !(await confirmAction('用新卡片替换「' + old.name + '」的设定？将保留对话、收藏、模型和朗读音色。')))
     return
   await operation(async () => {
-    const path = (old ? url(old.id) + '/replace' : root + '/import') + '?filename=' + encodeURIComponent(f.name)
-    const response = await api<{ character: Person; warnings: string[] }>(path, f)
-    const person = response.character
+    let count = 0,
+      person: Person | undefined
+    const errors: string[] = []
+    for (const f of files) {
+      try {
+        if (/\.zip$/i.test(f.name) && !old) {
+          count += (await api(root + '/batch/import', f)).imported
+          continue
+        }
+        if (f.size > 40 * 1024 * 1024) throw new Error('单张卡片不能超过 40 MiB')
+        const path =
+          (old ? url(old.id) + '/replace' : root + '/import') + '?filename=' + encodeURIComponent(f.name)
+        const response = await api<{ character: Person; warnings: string[] }>(path, f)
+        person = response.character
+        count++
+        if (response.warnings?.length) notify(response.warnings.join(' · '), 'info')
+      } catch (e) {
+        errors.push(f.name + ' · ' + (e instanceof Error ? e.message : String(e)))
+      }
+    }
+    if (errors.length) error.value = errors.join('，')
+    if (!count) {
+      throw new Error(errors.join('，').slice(0, 500))
+    }
     action.value = undefined
-    if (response.warnings?.length) notify(response.warnings.join(' · '), 'info')
-    notify('已导入 ' + person.name)
-    if (!!person.assistant !== assistant)
+    notify(
+      '已导入 ' + count + ' 张卡片' + (errors.length ? '，' + errors.length + ' 个文件失败。' + errors[0] : ''),
+      errors.length ? 'info' : 'success'
+    )
+    if (person && count === 1 && !!person.assistant !== assistant)
       navigate(person.assistant ? 'assistants' : 'characters', { id: person.id })
     else {
       tab.value = 'mine'
@@ -329,17 +407,19 @@ function saveIdentity() {
 }
 </script>
 <template>
-  <div class="page people">
+  <div class="page people" @dragover.prevent @drop.prevent="receive(Array.from($event.dataTransfer?.files || []))">
     <div class="page-head">
-      <h1>{{ title }}</h1>
+      <h1>{{ translateUI(title) }}</h1>
       <div class="row tools">
         <input
           ref="file"
           hidden
           type="file"
-          accept=".json,.png,.charx,image/png,application/json"
+          accept=".json,.png,.charx,.zip,image/png,application/json"
           @change="importFile"
         />
+        <button v-if="assistant" class="secondary" @click="draftBox = true">起草助手</button>
+        <button class="secondary" @click="navigate('settings', { tab: 'characters' })">偏好设置</button>
         <button v-if="tab !== 'personas'" class="secondary" :disabled="busy" @click="pickCard()">
           <Upload :size="15" />
           导入卡片
@@ -355,14 +435,14 @@ function saveIdentity() {
         </button>
         <button class="primary" @click="tab === 'personas' ? identity() : (editor = {})">
           <Plus :size="16" />
-          新建{{ mainTitle }}
+          {{ translateUI('新建' + mainTitle) }}
         </button>
       </div>
     </div>
     <nav>
       <button :class="{ current: tab === 'mine' }" @click="tab = 'mine'">
         <component :is="icon" :size="15" />
-        我的{{ title }}
+        {{ translateUI('我的' + title) }}
         <span>{{ lists.length }}</span>
       </button>
       <button v-if="assistant" :class="{ current: tab === 'templates' }" @click="tab = 'templates'">
@@ -379,7 +459,7 @@ function saveIdentity() {
     <div class="row controls">
       <label class="filter">
         <Search :size="15" />
-        <input v-model="query" type="search" :placeholder="'搜索' + mainTitle + '名称或描述'" />
+        <input v-model="query" type="search" :placeholder="translateUI('搜索' + mainTitle + '名称或描述')" />
       </label>
       <select v-if="tab !== 'personas' && choices.length" v-model="category" aria-label="标签">
         <option value="">全部{{ tab === 'mine' ? '标签' : '分类' }}</option>
@@ -395,20 +475,64 @@ function saveIdentity() {
         <Star :size="14" :fill="favorites ? 'currentColor' : 'none'" />
         已收藏
       </button>
+      <select
+        v-if="tab === 'mine'"
+        aria-label="卡片排序"
+        :value="sort || personOptions.sort"
+        @change="sort = ($event.target as HTMLSelectElement).value"
+      >
+        <option value="recent">最近对话</option>
+        <option value="name">按名称</option>
+        <option value="updated">最近编辑</option>
+        <option value="created">最近创建</option>
+        <option value="chats">对话数量</option>
+      </select>
+      <button
+        v-if="tab === 'mine' && lists.length"
+        class="secondary"
+        @click="
+          () => {
+            selecting = !selecting
+            selected = []
+          }
+        "
+      >
+        {{ selecting ? '取消多选' : '多选' }}
+      </button>
       <button class="icon" title="刷新" :disabled="loading" @click="refresh"><RefreshCw :size="15" /></button>
+    </div>
+    <div v-if="selecting" class="row controls">
+      <span>已选 {{ selected.length }}</span>
+      <button @click="selected = visible.slice(0, 256).map((p) => p.id)">全选当前结果</button>
+      <button :disabled="!selected.length" @click="exportSelected">导出卡片包</button>
+      <button :disabled="selected.length < 2 || selected.length > 16" @click="scene = selected.slice()">
+        群组对话
+      </button>
+      <button class="danger" :disabled="!selected.length || busy" @click="removeSelected">删除选中</button>
     </div>
     <p v-if="error" class="error">{{ error }}</p>
     <div v-if="tab === 'mine' && visible.length" class="grid">
       <article v-for="p in visible" :key="p.id" class="panel card">
         <div class="row top">
-          <button class="avatar" :aria-label="p.name + ' 详情'" @click="details(p)">
+          <input
+            v-if="selecting"
+            type="checkbox"
+            :aria-label="'选择' + p.name"
+            v-model="selected"
+            :value="p.id"
+            :disabled="selected.length >= 256 && !selected.includes(p.id)"
+          />
+          <button class="avatar" :class="personOptions.shape" :aria-label="p.name + ' 详情'" @click="details(p)">
             <img v-if="p.hasAvatar" :src="picture(p)" alt="" loading="lazy" />
             <span v-else-if="p.assistant?.emoji">{{ p.assistant.emoji }}</span>
             <component v-else :is="icon" :size="22" :stroke-width="1.65" />
           </button>
           <button class="name" @click="details(p)">
             <b class="truncate">{{ p.name }}</b>
-            <small class="truncate">{{ p.tags?.slice(0, 2).join(' · ') || p.creator || title }}</small>
+            <small class="truncate">
+              {{ p.chatCount || 0 }} 次对话 ·
+              {{ p.tags?.slice(0, 2).join(' · ') || p.creator || translateUI(title) }}
+            </small>
           </button>
           <button
             class="icon star"
@@ -421,7 +545,7 @@ function saveIdentity() {
           </button>
         </div>
         <button class="description" @click="details(p)">
-          <span>{{ summary(p) || '查看' + title + '设定' }}</span>
+          <span>{{ summary(p) || translateUI('查看' + title + '设定') }}</span>
         </button>
         <footer class="between">
           <button class="start" :disabled="busy" @click="start(p)">
@@ -489,7 +613,15 @@ function saveIdentity() {
       <span class="avatar">
         <component :is="tab === 'personas' ? UserRound : icon" :size="24" :stroke-width="1.7" />
       </span>
-      <h2>{{ loading ? '正在读取…' : query || category || favorites ? '没有匹配的内容' : '暂无' + mainTitle }}</h2>
+      <h2>
+        {{
+          loading
+            ? '正在读取…'
+            : query || category || favorites
+              ? '没有匹配的内容'
+              : translateUI('暂无' + mainTitle)
+        }}
+      </h2>
       <template v-if="!loading && !query && !category && !favorites">
         <p>
           {{
@@ -502,10 +634,37 @@ function saveIdentity() {
         </p>
         <button class="secondary" @click="tab === 'personas' ? identity() : (editor = {})">
           <Plus :size="15" />
-          新建{{ mainTitle }}
+          {{ translateUI('新建' + mainTitle) }}
         </button>
       </template>
     </div>
+    <Dialog v-if="draftBox" title="起草助手" @close="draftBox = false">
+      <div class="stack">
+        <label>
+          希望助手完成什么工作？
+          <textarea
+            v-model="draftText"
+            rows="5"
+            maxlength="8000"
+            placeholder="描述角色职责、预期输入和回答方式"
+          ></textarea>
+        </label>
+        <small>生成后可修改名称、指令和示例提问，保存前不会添加助手。</small>
+        <DraftModel
+          kind="assistant"
+          label="生成草稿"
+          :text="draftText"
+          @done="
+            (v) => {
+              if (v.draft) {
+                editor = { item: { ...v.draft, id: '' } }
+                draftBox = false
+              }
+            }
+          "
+        />
+      </div>
+    </Dialog>
     <PersonEditor
       v-if="editor"
       :assistant="assistant"
@@ -568,6 +727,9 @@ function saveIdentity() {
         </button>
       </template>
     </Dialog>
+    <Dialog v-if="photo" title="头像" @close="photo = undefined">
+      <img :src="picture(photo)" :alt="photo.name" style="width: 100%; max-height: 72vh; object-fit: contain" />
+    </Dialog>
     <Dialog v-if="action" :title="action.name" :width="610" @close="action = undefined">
       <div class="stack details">
         <p class="about">{{ summary(action) }}</p>
@@ -592,6 +754,15 @@ function saveIdentity() {
             <Download :size="14" />
             JSON
           </button>
+          <button v-if="action.hasAvatar" @click="photo = action">查看头像</button>
+          <button @click="copy(action.name)">复制名称</button>
+          <button @click="asPersona(action)">用作身份</button>
+          <button v-if="action.assistant" @click="setDefault(action)">
+            {{ personOptions.defaultAssistant === action.id ? '取消默认' : '设为默认' }}
+          </button>
+          <button v-if="chats.length" @click="navigate('chat', { thread: chats[0].threadId })">
+            继续最近对话
+          </button>
           <button class="danger" @click="remove(action)">
             <Trash2 :size="14" />
             删除
@@ -607,7 +778,7 @@ function saveIdentity() {
           </button>
           <p v-if="chatsMore" class="muted">更多会话可在对话历史中查找。</p>
         </div>
-        <p class="muted" v-else>{{ reading ? '正在读取…' : '还没有和这个' + title + '的对话。' }}</p>
+        <p class="muted" v-else>{{ reading ? '正在读取…' : translateUI('还没有和这个' + title + '的对话。') }}</p>
       </div>
       <template #footer>
         <button class="secondary" @click="start(action, true)">
@@ -735,6 +906,10 @@ nav button span {
   overflow: hidden;
   padding: 0;
   flex: none;
+}
+.avatar.portrait {
+  width: 50px;
+  height: 70px;
 }
 .avatar img {
   width: 100%;

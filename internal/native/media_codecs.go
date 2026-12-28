@@ -22,6 +22,9 @@ import (
 	"strings"
 	"time"
 
+	"bqtrain/internal/engines"
+	"bqtrain/internal/hostenv"
+
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp"
 )
@@ -89,7 +92,15 @@ func mediaRun(ctx context.Context, dir, tool string, in io.Reader, dst io.Writer
 	if exe == "" {
 		return fmt.Errorf("未找到 %s，请将独立程序放入 BQTRAIN_MEDIA_BIN 或系统 PATH", tool)
 	}
+	return runMediaExecutable(ctx, dir, tool, exe, in, dst, args...)
+}
+
+func runMediaExecutable(ctx context.Context, dir, tool, exe string, in io.Reader, dst io.Writer, args ...string) error {
+	if !filepath.IsAbs(exe) {
+		return errors.New("未找到本机媒体工具")
+	}
 	cmd := exec.CommandContext(ctx, exe, args...)
+	hostenv.IsolateProcess(cmd)
 	cmd.Dir = dir
 	cmd.Env = []string{}
 	cmd.WaitDelay = 2 * time.Second
@@ -97,6 +108,9 @@ func mediaRun(ctx context.Context, dir, tool string, in io.Reader, dst io.Writer
 		if s, ok := os.LookupEnv(v); ok {
 			cmd.Env = append(cmd.Env, v+"="+s)
 		}
+	}
+	if tool == "audio.cpp" {
+		cmd.Env = append(cmd.Env, engines.AudioEnvironment(exe)...)
 	}
 	cmd.Stdin = in
 	cmd.Stdout = dst
@@ -151,14 +165,36 @@ const ffInputs = "wav,mp3,flac,ogg,webm,matroska,mov,mp4,m4a,3gp,3g2,mj2,aac,aif
 // For untrusted containers exclude playlist, subtitle and nested URL demuxers.
 // Names and filters are application-generated and refer to private temp files.
 func ffmpegMedia(ctx context.Context, dir, src string, args ...string) error {
-	base := []string{"-nostdin", "-v", "error", "-y", "-threads", "2", "-max_alloc", "268435456", "-protocol_whitelist", "file", "-format_whitelist", ffInputs, "-i", src, "-map_metadata", "-1", "-sn", "-dn", "-threads", "2"}
+	base := []string{
+		"-nostdin",
+		"-v",
+		"error",
+		"-y",
+		"-threads",
+		"2",
+		"-max_alloc",
+		"268435456",
+		"-protocol_whitelist",
+		"file",
+		"-format_whitelist",
+		ffInputs,
+		"-i",
+		src,
+		"-map_metadata",
+		"-1",
+		"-sn",
+		"-dn",
+		"-threads",
+		"2",
+	}
 	_, err := mediaExec(ctx, dir, "ffmpeg", nil, append(base, args...)...)
 	return err
 }
 
 func decodeMediaImage(b []byte) (image.Image, error) {
 	conf, _, err := image.DecodeConfig(bytes.NewReader(b))
-	if err != nil || conf.Width <= 0 || conf.Height <= 0 || conf.Width > 16384 || conf.Height > 16384 || int64(conf.Width)*int64(conf.Height) > 40_000_000 {
+	if err != nil || conf.Width <= 0 || conf.Height <= 0 || conf.Width > 16384 || conf.Height > 16384 ||
+		int64(conf.Width)*int64(conf.Height) > 40_000_000 {
 		return nil, errors.New("图片格式无效或尺寸过大")
 	}
 	img, _, err := image.Decode(bytes.NewReader(b))
@@ -252,7 +288,8 @@ func readMediaWave(b []byte) (mediaWave, error) {
 			}
 			wave.channels = int(le.Uint16(block[2:]))
 			wave.rate = int(le.Uint32(block[4:]))
-			if wave.channels < 1 || wave.channels > 8 || wave.rate < 1000 || wave.rate > 384000 || int(le.Uint16(block[12:])) != wave.channels*2 {
+			if wave.channels < 1 || wave.channels > 8 || wave.rate < 1000 || wave.rate > 384000 ||
+				int(le.Uint16(block[12:])) != wave.channels*2 {
 				return wave, invalid
 			}
 		case "data":
@@ -348,7 +385,23 @@ func decodeMediaSound(ctx context.Context, b []byte) (mediaWave, error) {
 	}
 	dst := filepath.Join(dir, "decoded.wav")
 	if mediaBinary("ffmpeg") != "" {
-		err = ffmpegMedia(ctx, dir, source, "-vn", "-map", "0:a:0", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", "-fs", strconv.Itoa(mediaSoundMax+65536), dst)
+		err = ffmpegMedia(
+			ctx,
+			dir,
+			source,
+			"-vn",
+			"-map",
+			"0:a:0",
+			"-ac",
+			"2",
+			"-ar",
+			"44100",
+			"-c:a",
+			"pcm_s16le",
+			"-fs",
+			strconv.Itoa(mediaSoundMax+65536),
+			dst,
+		)
 	} else if runtime.GOOS == "darwin" {
 		_, err = mediaExec(ctx, dir, "afconvert", nil, "-f", "WAVE", "-d", "LEI16", source, dst)
 	} else {
@@ -365,8 +418,25 @@ func decodeMediaSound(ctx context.Context, b []byte) (mediaWave, error) {
 }
 
 func probeMediaVideo(ctx context.Context, dir, path string) (M, error) {
-	out, err := mediaExec(ctx, dir, "ffprobe", nil, "-v", "error", "-protocol_whitelist", "file", "-format_whitelist", ffInputs,
-		"-select_streams", "v:0", "-show_entries", "stream=width,height,duration,nb_frames,avg_frame_rate:format=duration", "-of", "json", path)
+	out, err := mediaExec(
+		ctx,
+		dir,
+		"ffprobe",
+		nil,
+		"-v",
+		"error",
+		"-protocol_whitelist",
+		"file",
+		"-format_whitelist",
+		ffInputs,
+		"-select_streams",
+		"v:0",
+		"-show_entries",
+		"stream=width,height,duration,nb_frames,avg_frame_rate:format=duration",
+		"-of",
+		"json",
+		path,
+	)
 	if err != nil {
 		return nil, err
 	}

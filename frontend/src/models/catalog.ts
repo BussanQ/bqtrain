@@ -1,3 +1,4 @@
+import { formattedDate } from '../formatting.ts'
 // Data contracts follow the local model catalog. All identifiers are opaque
 // except a repo ID explicitly typed for a public online lookup.
 export type Kind = 'models' | 'datasets'
@@ -96,6 +97,7 @@ export interface LocalModel {
     can_download?: boolean
     requires_variant?: boolean
     supports_vision?: boolean
+    quantized?: boolean
     tools?: boolean
     template_tools?: boolean
     train_block_reason?: string
@@ -243,7 +245,7 @@ export function when(value?: string | number, time = false) {
   if (!value) return '—'
   const d = new Date(typeof value === 'number' && value < 1e12 ? value * 1000 : value)
   if (!Number.isFinite(d.getTime())) return '—'
-  return d.toLocaleDateString('zh-CN', {
+  return formattedDate(d, {
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -278,9 +280,9 @@ export function repoId(raw: string): string {
   return /^[\w][\w.-]*\/[\w][\w.-]*$/.test(id) && !/[.-](?:\/|$)/.test(id) ? id : ''
 }
 export const isGGUF = (m: ModelInfo) =>
-  m.local?.model_format ? m.local.model_format === 'gguf' :
-  m.remote?.tags?.includes('gguf') ||
-  /(?:^|[-_.\/])gguf(?:$|[-_.])/i.test(m.repo || m.name)
+  m.local?.model_format
+    ? m.local.model_format === 'gguf'
+    : m.remote?.tags?.includes('gguf') || /(?:^|[-_.\/])gguf(?:$|[-_.])/i.test(m.repo || m.name)
 export const localKey = (m: LocalModel) => m.inventory_id || JSON.stringify([m.source, m.id, m.path])
 export const modelPath = (m: ModelInfo) => m.local?.load_id || m.local?.id || m.repo || m.name
 export const modelCache = (m: LocalModel) =>

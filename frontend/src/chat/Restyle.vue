@@ -1,9 +1,11 @@
 <script setup lang="ts">
+import { label as translateUI } from '../words'
 import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { Boxes, Download, Film, Images, Loader2, RefreshCw, Square, WandSparkles } from 'lucide-vue-next'
 import { api, blob, blobURL, confirmAction, download, nativeOwner, notify, route } from '../api'
 import { bytes, duration, errorText, useAction, useLoad } from '../workspace/common'
-import { assetPath, mediaLoopback } from './media'
+import { assetPath, mediaLoopback, type Plan } from './media'
+import CosmosGuard from './CosmosGuard.vue'
 import type { Provider } from './protocol'
 
 type Job = {
@@ -24,6 +26,9 @@ type Job = {
 type Environment = {
   available: boolean
   can_setup?: boolean
+  local?: boolean
+  local_weights?: boolean
+  guard_ready?: boolean
   missing?: string[]
   weights?: string
   refusal?: string
@@ -43,7 +48,8 @@ type Preview = {
 const native = nativeOwner()
 const providers = ref<Provider[]>([])
 const providerId = ref('')
-const generative = computed(() => !native || !!providerId.value)
+const localModel = computed(() => providerId.value === '@local')
+const generative = computed(() => !!providerId.value)
 const path = '/api/inference/video/restyle'
 const phases: Record<string, string> = {
   engine: '安装引擎',
@@ -72,7 +78,7 @@ const files = shallowRef<File[]>([]),
   problem = ref('')
 const prompt = ref(''),
   seed = ref<number | ''>(''),
-  token = ref(''),
+  installing = ref(false),
   upload = shallowRef<AbortController>()
 const setup = computed(() => status.value?.setup)
 const { busy, perform } = useAction()
@@ -159,19 +165,39 @@ watch(
 function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unload') {
   perform(async () => {
     if (action === 'setup') {
+      const plan = await api<Plan>(path + '/setup/plan', {})
       if (
         !(await confirmAction(
-          '将为当前服务安装 stable-diffusion.cpp 组件并下载 Cosmos3 权重，可能占用约 30 GB 空间。继续安装？'
+          '为本机风格迁移下载 Cosmos 3 Nano，预计 ' +
+            bytes(plan.total_bytes) +
+            '。仓库版本 ' +
+            (plan.revision?.slice(0, 12) || '已缓存') +
+            '。继续？'
         ))
       )
         return
-      status.value = await api(path + '/setup', { hf_token: token.value.trim() || undefined })
-      token.value = ''
+      installing.value = true
+      const check = window.setInterval(() => void reload(), 1500)
+      try {
+        await api(path + '/setup', {
+          confirmed: true,
+          download_files: plan.entries[0]?.files,
+          revision: plan.revision,
+          hub_source: plan.hub_source,
+        })
+        notify('已准备本机风格迁移模型')
+      } finally {
+        clearInterval(check)
+        installing.value = false
+        await reload()
+      }
     } else if (action === 'generate') {
-      if (!native && !(await confirmAction('风格迁移需要占用 GPU，服务可能会卸载其他模型。继续运行？'))) return
+      if (localModel.value && !(await confirmAction('风格迁移需要占用 GPU，服务可能会卸载其他模型。继续运行？')))
+        return
       const data = payload()
       if (generative.value) {
-        if (native) data.set('provider_id', providerId.value)
+        if (localModel.value) data.set('filter', 'diffusers')
+        else data.set('provider_id', providerId.value)
         data.set('prompt', prompt.value.trim())
         if (seed.value !== '') data.set('seed', String(seed.value))
       } else data.set('filter', 'ink')
@@ -236,13 +262,16 @@ function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unl
         处理方式
         <select v-model="providerId" :disabled="locked">
           <option value="">本机线稿滤镜</option>
+          <option value="@local" v-if="status?.local">本机 Cosmos 3 Nano · Diffusers</option>
           <option v-for="p of providers" :key="p.id" :value="p.id">Cosmos3 · {{ p.display_name }}</option>
         </select>
         <small v-if="!providerId">
-          提取边缘并导出黑白线稿。使用文字生成新画面，需先配置运行 Cosmos3 Nano 的本机 sd-server。
+          提取边缘并导出黑白线稿。可在配置计算环境后使用本机 Cosmos 3，或连接本机 sd-server。
         </small>
+        <small v-else-if="localModel">本机按边缘迁移风格，可填写文字描述或完整的 JSON 场景描述。</small>
         <small v-else>提示词与控制边缘会发送给选定的本机 sd-server。</small>
       </label>
+      <CosmosGuard v-if="localModel" />
       <label v-if="generative" class="field">
         新画面描述
         <textarea
@@ -269,6 +298,7 @@ function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unl
           locked ||
           !preview ||
           !status?.available ||
+          (localModel && !status?.local_weights) ||
           (generative &&
             (!prompt.trim() || (seed !== '' && (!Number.isInteger(seed) || seed < 0 || seed > 2147483647))))
         "
@@ -284,23 +314,30 @@ function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unl
           <span class="badge">{{ status?.available ? '已就绪' : status ? '缺少组件' : '检查中' }}</span>
         </div>
         <small v-if="status?.weights">{{ status.weights }} · 可用显存 {{ status.vram_gib }} GiB</small>
-        <p class="hint" v-if="status?.refusal || status?.reason">{{ status?.refusal || status?.reason }}</p>
+        <p class="hint" v-if="status?.refusal || status?.reason">
+          {{ translateUI(status?.refusal || status?.reason || '') }}
+        </p>
         <template v-if="setup?.active">
           <p>
-            {{ phases[setup.phase] || '正在准备' }}
+            {{ translateUI(phases[setup.phase] || '正在准备') }}
             <small v-if="setup.bytes_total">{{ bytes(setup.bytes_done) }} / {{ bytes(setup.bytes_total) }}</small>
           </p>
           <progress :value="setup.bytes_total ? (setup.bytes_done || 0) / setup.bytes_total : undefined" max="1" />
-          <button class="secondary" :disabled="busy" @click="command('setup/cancel')">取消安装</button>
+          <button
+            class="secondary"
+            @click="
+              api(path + '/setup/cancel', {})
+                .then(reload)
+                .catch((e) => (problem = errorText(e)))
+            "
+          >
+            取消安装
+          </button>
         </template>
-        <template v-else-if="status?.can_setup">
-          <details>
-            <summary>访问令牌（可选）</summary>
-            <input type="password" v-model="token" autocomplete="off" placeholder="Hugging Face token" />
-          </details>
+        <template v-else-if="localModel && status?.can_setup">
           <button :disabled="locked" class="secondary" @click="command('setup')">
             <Download :size="15" />
-            安装缺少的组件
+            {{ installing ? '正在下载模型' : '检查并下载模型' }}
           </button>
         </template>
         <button
@@ -339,7 +376,7 @@ function command(action: 'setup' | 'setup/cancel' | 'generate' | 'cancel' | 'unl
       <div class="output">
         <template v-if="job?.active || job?.pending">
           <Loader2 class="spin" :size="26" />
-          <h3>{{ phases[job.phase] || '准备中' }}</h3>
+          <h3>{{ translateUI(phases[job.phase] || '准备中') }}</h3>
           <progress :value="job.total ? job.step : undefined" :max="job.total || 1" />
           <p v-if="job.total">
             {{ job.step }} / {{ job.total }}

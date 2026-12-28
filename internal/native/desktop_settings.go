@@ -2,6 +2,7 @@ package native
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -53,7 +54,10 @@ func (s *Service) requestLog(r *http.Request, p string) (any, error) {
 	mon.Lock()
 	defer mon.Unlock()
 	if r.Method == "DELETE" {
-		mon.items = slices.DeleteFunc(mon.items, func(x M) bool { return (id == "" || id == x["id"]) && x["status"] != "running" })
+		mon.items = slices.DeleteFunc(
+			mon.items,
+			func(x M) bool { return (id == "" || id == x["id"]) && x["status"] != "running" },
+		)
 		return M{"success": true}, nil
 	}
 	if r.Method != "GET" {
@@ -91,7 +95,27 @@ func (s *Service) desktopSetting(r *http.Request, p string, m M) (M, error) {
 	case "settings/upload-limit", "settings/tool-result-limit":
 		field, key, low, hi, initial := "max_upload_size_mb", "max_upload_size_mb", 1, 8192, 500
 		if p == "settings/tool-result-limit" {
-			field, key, low, hi, initial = "max_chars", "bq_tool_chars", 128, 65536, 12288
+			limit, locked := s.toolCharLimit(false)
+			if r.Method == "PUT" {
+				if locked {
+					return nil, fmt.Errorf("工具输出限制已由 %s 指定", toolLimitEnv)
+				}
+				n := num(m, "max_chars")
+				if n < minToolChars || n > maxToolChars || m["max_chars"] != float64(n) {
+					return nil, errors.New("限制超出范围")
+				}
+				if e := s.set(toolLimitKey, n); e != nil {
+					return nil, e
+				}
+				limit = n
+			}
+			return M{
+				"max_chars":             limit,
+				"default_chars":         defaultToolChars,
+				"min_chars":             minToolChars,
+				"max_allowed_chars":     maxToolChars,
+				"locked_by_environment": locked,
+			}, nil
 		}
 		if r.Method == "PUT" {
 			n := num(m, field)
@@ -111,7 +135,7 @@ func (s *Service) desktopSetting(r *http.Request, p string, m M) (M, error) {
 		}, nil
 	case "settings/current-date-prompt":
 		defaults = M{"enabled": false}
-	case "settings/chat-memory":
+	case "settings/chat-memory", "settings/chat-system":
 		defaults = M{"enabled": false, "text": "", "max_bytes": 32768}
 	case "settings/learned-memory":
 		key += ":" + r.URL.Query().Get("project_id")
@@ -147,20 +171,31 @@ func (s *Service) desktopSetting(r *http.Request, p string, m M) (M, error) {
 	if share, ok := m["share_external"].(bool); ok {
 		v["share_external"] = share
 	}
-	if p == "settings/chat-memory" {
+	if p == "settings/chat-memory" || p == "settings/chat-system" {
+		if p == "settings/chat-system" {
+			if _, ok := m["text"].(string); !ok || len(str(m, "text")) > 32768 {
+				return nil, errors.New("全局系统提示词不能超过 32 KiB")
+			}
+		}
 		if len(str(m, "text")) > 32768 {
 			return nil, errors.New("记忆文本过长")
 		}
 		v["text"] = str(m, "text")
 	}
 	if p == "settings/learned-memory" {
+		if enabled, ok := m["auto"].(bool); ok {
+			v["auto"] = enabled
+		}
 		if num(v, "revision") != num(m, "revision") {
 			return nil, errors.New("内容已变更，请刷新后重试")
 		}
 		entries := obj(v["entries"])
+		origins := obj(v["origins"])
 		if m["clear"] == true {
 			entries = M{}
+			origins = M{}
 		} else if k := strings.TrimSpace(str(m, "key")); k != "" {
+			delete(origins, k)
 			if m["value"] == nil {
 				delete(entries, k)
 			} else {
@@ -173,34 +208,17 @@ func (s *Service) desktopSetting(r *http.Request, p string, m M) (M, error) {
 		}
 		v["used_bytes"] = n
 		v["entries"] = entries
+		v["origins"] = origins
 		v["revision"] = num(v, "revision") + 1
 	}
 	return v, s.set(key, v)
 }
-func (s *Service) chatInstructions(thread string, external bool) string {
-	lines := []string{}
-	if obj(s.get("bq_current-date-prompt", nil))["enabled"] == true {
-		lines = append(lines, "当前日期 "+time.Now().Format("2006-01-02"))
-	}
-	if cfg := obj(s.get("bq_chat-memory", nil)); cfg["enabled"] == true && (!external || cfg["share_external"] == true) {
-		lines = append(lines, str(cfg, "text"))
-	}
-	keys := []string{""}
-	var project string
-	if thread != "" && s.db.QueryRow("SELECT project_id FROM chat_threads WHERE id=?", thread).Scan(&project) == nil &&
-		project != "" {
-		keys = append(keys, project)
-	}
-	for _, scope := range keys {
-		cfg := obj(s.get("bq_learned-memory:"+scope, nil))
-		if cfg["enabled"] == true && (!external || cfg["share_external"] == true) && len(obj(cfg["entries"])) > 0 {
-			lines = append(lines, "用户保存的上下文\n"+encode(cfg["entries"]))
-		}
-	}
-	return strings.Join(lines, "\n")
-}
 func (s *Service) cacheSettings(r *http.Request, p string, m M) (M, error) {
-	roots := map[string]string{"hf_datasets": "huggingface/datasets", "hf_assets": "huggingface/assets", "hf_xet": "huggingface/xet"}
+	roots := map[string]string{
+		"hf_datasets": "huggingface/datasets",
+		"hf_assets":   "huggingface/assets",
+		"hf_xet":      "huggingface/xet",
+	}
 	inventory := []M{}
 	results := []M{}
 	var total, freed, reclaimable int64

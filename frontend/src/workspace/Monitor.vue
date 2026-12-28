@@ -1,5 +1,10 @@
 <script setup lang="ts">
-import { computed, ref, shallowRef } from 'vue'
+import { label as translateUI } from '../words'
+import { temperature } from '../formatting.ts'
+import { display as d } from '../display'
+import { plot, type Reading } from './monitorMath'
+import { label as tr } from '../language'
+import { computed, ref, shallowRef, watch } from 'vue'
 import {
   Activity,
   Cpu,
@@ -13,30 +18,76 @@ import {
   ArrowUp,
   RefreshCw,
 } from 'lucide-vue-next'
-import { api, navigate } from '../api'
+import { api, navigate, confirmAction, alertError, route } from '../api'
 import { live } from '../preferences'
 import { bytes, duration, useLoad, date } from './common'
 import Blank from './Blank.vue'
 const paused = ref(false)
+const compute = ref<{ id: string; kind: string; queued: boolean; cancellable: boolean; since: number }[]>([])
+const labels: Record<string, string> = {
+  train: '训练',
+  diffusion: '媒体训练',
+  inference: '模型推理',
+  embedding: '嵌入',
+  export: '导出',
+  load: '加载模型',
+  preview: '数据预览',
+  decision: '决策',
+  image: '图片生成',
+  video: '视频生成',
+  transcription: '转写',
+}
+async function cancelJob(id: string) {
+  if (!(await confirmAction('会立即停止该任务，未保存的数据可能丢失。', '取消计算任务？'))) return
+  try {
+    await api('/api/resources/cancel', { id })
+    await reload()
+  } catch (e) {
+    alertError(e)
+  }
+}
 const counters = shallowRef<any>()
 const system = shallowRef<any>(live.system)
 const hardware = shallowRef<any>(live.hw)
-const series = ref<Record<string, number[]>>({})
-const { loading, error, reload } = useLoad(sample, 2500)
+const series = shallowRef<Record<string, Reading[]>>({})
+const ranges = computed(() =>
+  Array.from(new Set([1, 5, 15, d.extraMinutes].filter((n) => n > 0 && n <= 120))).sort((a, b) => a - b)
+)
+const { loading, error, reload } = useLoad(sample)
+watch(
+  [() => d.refresh, () => route.page, paused],
+  ([seconds, page, stopped], _, clean) => {
+    if (page !== 'monitor' || stopped) return
+    const timer = window.setInterval(() => {
+      if (!loading.value && !document.hidden) void reload()
+    }, seconds * 1000)
+    clean(() => clearInterval(timer))
+  },
+  { immediate: true }
+)
 async function sample() {
   if (paused.value) return
-  const [machine, counts, hw] = await Promise.all([
+  const [machine, counts, hw, resources] = await Promise.all([
     api('/api/system'),
     api('/api/system/live'),
     hardware.value || api('/api/system/hardware').catch(() => null),
+    api('/api/resources').catch(() => null),
   ])
+  compute.value = resources?.jobs || []
   system.value = live.system = machine
   hardware.value = live.hw = hw
-  counters.value = counts
+  counters.value = live.details = counts
+  const next = { ...series.value }
+  const time = counts.sampled_at
   for (const card of cards.value) {
-    const values = series.value[card.id] ?? []
-    if (card.value != null) series.value[card.id] = [...values.slice(-47), Number(card.value)]
+    if (card.value == null || !Number.isFinite(card.value)) continue
+    const values = next[card.id] || []
+    next[card.id] = [
+      ...values.filter((r) => r.time >= time - 7200000 && r.time < time).slice(-7200),
+      { time, value: Number(card.value) },
+    ]
   }
+  series.value = next
 }
 const cards = computed(() => {
   const s = system.value
@@ -55,7 +106,7 @@ const cards = computed(() => {
       label: '内存',
       value: s?.memory?.percent_used,
       icon: MemoryStick,
-      note: s?.memory?.available_gb + ' GB 可用 · 共 ' + s?.memory?.total_gb + ' GB',
+      note: s?.memory?.available_gb + translateUI(' GB 可用 · 共 ') + s?.memory?.total_gb + ' GB',
       color: '#5785d4',
     },
     ...(g
@@ -75,16 +126,13 @@ const cards = computed(() => {
       label: '存储',
       value: s?.disk?.percent_used,
       icon: HardDrive,
-      note: s?.disk?.free_gb + ' GB 可用',
+      note: s?.disk?.free_gb + translateUI(' GB 可用'),
       color: '#cb9341',
     },
   ]
 })
 function points(id: string) {
-  const arr = series.value[id] ?? []
-  return arr
-    .map((value, i) => [(48 - arr.length + i) * 4, 44 - Math.max(0, Math.min(100, value)) * 0.4].join(','))
-    .join(' ')
+  return plot(series.value[id] || [], counters.value?.sampled_at || Date.now(), d.minutes)
 }
 const versions = computed(() => ({ ...counters.value?.software, ...hardware.value?.versions }))
 function percent(v?: number) {
@@ -108,12 +156,19 @@ function toggle() {
             paused
               ? '暂停采样'
               : counters
-                ? '上次采样 ' + date(counters.sampled_at, true) + ' · 每 2.5 秒刷新'
+                ? '上次采样 ' + date(counters.sampled_at, true) + ' · 每 ' + d.refresh + ' 秒刷新'
                 : '读取硬件信息'
           }}
         </p>
       </div>
-      <div class="row">
+      <div class="row monitor-actions">
+        <select v-model="d.minutes" aria-label="图表范围">
+          <option v-for="n in ranges" :key="n" :value="n">{{ n }} 分钟</option>
+        </select>
+        <select v-model="d.refresh" aria-label="刷新间隔">
+          <option v-for="n in [1, 2.5, 5, 10, 30]" :key="n" :value="n">{{ n }} 秒</option>
+        </select>
+        <button class="secondary" :aria-pressed="d.floating" @click="d.floating = !d.floating">悬浮监控</button>
         <button class="secondary" @click="toggle">
           <Play v-if="paused" :size="15" />
           <Pause v-else :size="15" />
@@ -137,7 +192,7 @@ function toggle() {
       <section class="metrics">
         <article class="panel metric" v-for="m in cards" :key="m.id" :style="{ '--chart': m.color }">
           <div class="between">
-            <h3>{{ m.label }}</h3>
+            <h3>{{ tr(m.label) }}</h3>
             <component :is="m.icon" :size="17" />
           </div>
           <b>{{ percent(m.value) }}</b>
@@ -156,6 +211,17 @@ function toggle() {
           </svg>
         </article>
       </section>
+      <section v-if="compute.length" class="panel stack">
+        <h2>本机计算队列</h2>
+        <div v-for="item in compute" :key="item.id" class="between">
+          <div class="row">
+            <b>{{ translateUI(labels[item.kind] || item.kind) }}</b>
+            <span class="badge">{{ item.queued ? '等待中' : '执行中' }}</span>
+            <span class="hint">{{ date(item.since) }}</span>
+          </div>
+          <button v-if="item.cancellable" class="danger" @click="cancelJob(item.id)">取消任务</button>
+        </div>
+      </section>
       <section v-for="g in system.gpu?.devices" :key="g.index" class="panel">
         <div class="between">
           <h2>{{ g.name }}</h2>
@@ -165,7 +231,7 @@ function toggle() {
           <div class="fill">
             <div class="between">
               <span>{{ g.shared_memory ? '统一内存' : '显存' }} · 已分配 {{ g.vram_used_gb ?? '—' }} GB</span>
-              <span>共 {{ g.memory_total_gb }} GB</span>
+              <span>共 {{ g.memory_total_gb ?? g.vram_total_gb ?? '—' }} GB</span>
             </div>
             <div class="bar"><span :style="{ width: (g.vram_utilization_pct || 0) + '%' }"></span></div>
             <div class="hint">
@@ -175,7 +241,7 @@ function toggle() {
           </div>
           <div class="stat" v-if="g.temperature_c != null">
             <span>温度</span>
-            <b>{{ g.temperature_c }} °C</b>
+            <b>{{ temperature(g.temperature_c) }}</b>
           </div>
           <div class="stat" v-if="g.power_draw_w != null">
             <span>功耗</span>
@@ -205,7 +271,7 @@ function toggle() {
           </div>
           <div class="between hint">
             <span>系统运行 {{ duration(system.uptime_seconds) }}</span>
-            <span v-if="counters?.cpu?.temperature_c">{{ counters.cpu.temperature_c }} °C</span>
+            <span v-if="counters?.cpu?.temperature_c">{{ temperature(counters.cpu.temperature_c) }}</span>
           </div>
         </div>
         <div class="panel stack">
@@ -277,6 +343,16 @@ function toggle() {
   </div>
 </template>
 <style scoped>
+.monitor-actions {
+  flex-wrap: wrap;
+}
+.monitor-actions select {
+  width: auto;
+}
+.monitor-actions button[aria-pressed='true'] {
+  background: var(--tint);
+  color: var(--accent);
+}
 .metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));

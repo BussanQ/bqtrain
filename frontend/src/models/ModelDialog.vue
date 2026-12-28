@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import { useCapacity } from './useCapacity'
+import { fitsQuant } from './capacity'
+import { chatDisplay } from '../chat/conversation'
 import { computed, onMounted, ref, watch } from 'vue'
 import {
   ArrowDownToLine,
@@ -64,6 +67,15 @@ const outside =
 const cache = local && modelCache(local)
 const variants = ref<Variants>()
 const quant = ref('')
+const capacity = useCapacity()
+const matching = computed(
+  () => variants.value?.variants.filter((v) => !chatDisplay.fitOnly || fitsQuant(capacity.value?.total, v)) || []
+)
+watch(matching, (items) => {
+  if (!variants.value || !chatDisplay.fitOnly || !capacity.value) return
+  if (!items.some((v) => v.quant === quant.value))
+    quant.value = items.length ? selectedVariant({ ...variants.value, variants: items }, '') : ''
+})
 const engram = ref('')
 const error = ref('')
 const detailsError = ref('')
@@ -207,7 +219,10 @@ async function action(label: string, fn: () => Promise<void>) {
 function checkSDXL() {
   if (!file.value) return
   return action('sdxl', async () => {
-    sdxl.value = await api<boolean>('/api/hub/sdxl-checkpoint?' + query({ repo_id: repo, filename: file.value, hub_source:remote.value?.nativeSource }))
+    sdxl.value = await api<boolean>(
+      '/api/hub/sdxl-checkpoint?' +
+        query({ repo_id: repo, filename: file.value, hub_source: remote.value?.nativeSource })
+    )
   })
 }
 async function variantsFor(online = false) {
@@ -252,7 +267,11 @@ async function read() {
       requireVariant.value ||
       /[-/]mlx(?:-|$)/i.test(repo) ||
       remote.value?.library_name === 'mlx' ||
-      remote.value?.siblings?.some((s) => /^(mlx[-_]?)?([0-9]{1,2}[-_]?bits?([-_][a-z0-9]+)*|bf16|fp16|f16|fp32|f32|fp8|mxfp4|nvfp4)\/config\.json$/i.test(s.rfilename)) ||
+      remote.value?.siblings?.some((s) =>
+        /^(mlx[-_]?)?([0-9]{1,2}[-_]?bits?([-_][a-z0-9]+)*|bf16|fp16|f16|fp32|f32|fp8|mxfp4|nvfp4)\/config\.json$/i.test(
+          s.rfilename
+        )
+      ) ||
       remote.value?.siblings?.some((s) => s.rfilename?.toLowerCase().endsWith('.gguf'))
     if (possibleVariant) await variantsFor()
     else quant.value = ''
@@ -350,7 +369,9 @@ onMounted(read)
             <span v-if="local">{{ sources[local.source] || local.source }}</span>
             <span v-if="local?.model_format" class="pill">{{ local.model_format.toUpperCase() }}</span>
             <span v-if="local?.engine">{{ local.engine }}</span>
-            <span v-if="local?.context_length">上下文 {{ local.context_estimated ? '约' : '' }}{{ local.context_length.toLocaleString() }}</span>
+            <span v-if="local?.context_length">
+              上下文 {{ local.context_estimated ? '约' : '' }}{{ local.context_length.toLocaleString() }}
+            </span>
             <span v-if="local?.capabilities?.tools" class="pill positive">工具调用</span>
             <span v-else-if="local?.capabilities?.template_tools">模板含工具定义</span>
             <span v-if="local?.runtime">{{ local.runtime }}</span>
@@ -435,20 +456,22 @@ onMounted(read)
       <template v-else-if="variants?.variants.length">
         <div class="row">
           <h3 class="push">
-            {{ variants.variant_format === 'mlx' ? 'MLX 精度' : '量化版本' }} · {{ variants.variants.length }}
+            {{ variants.variant_format === 'mlx' ? 'MLX 精度' : '量化版本' }} · {{ matching.length }}
           </h3>
           <button v-if="cached && !checkedUpdates" class="link" :disabled="!!busy" @click="updateCheck">
             <RefreshCw :size="13" :class="{ spin: busy === 'checking' }" />
             在线检查更新
           </button>
         </div>
+        <button
+          v-if="matching.length < variants.variants.length"
+          class="link"
+          @click="chatDisplay.fitOnly = false"
+        >
+          已按设备容量隐藏 {{ variants.variants.length - matching.length }} 个版本 · 全部显示
+        </button>
         <div class="options">
-          <label
-            v-for="v in variants.variants"
-            :key="v.quant"
-            class="option"
-            :class="{ selected: quant === v.quant }"
-          >
+          <label v-for="v in matching" :key="v.quant" class="option" :class="{ selected: quant === v.quant }">
             <input type="radio" v-model="quant" :value="v.quant" :disabled="!!busy" />
             <div class="push">
               <b>{{ v.display_label || v.quant }}</b>
@@ -568,6 +591,8 @@ onMounted(read)
     :engram="engram"
     :isGGUF="gguf"
     :format="local?.model_format"
+    :quantized="local?.capabilities?.quantized"
+    :vision="local?.capabilities?.supports_vision || task === 'image-text-to-text'"
     @changed="emit('preferences')"
     :is-lora="local?.model_format === 'adapter' || remote?.library_name === 'peft'"
     :remote="!local"

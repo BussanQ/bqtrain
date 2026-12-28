@@ -28,6 +28,8 @@ export interface Transcript {
   duration?: number
   language?: string
   created_at: string
+  approximate?: boolean
+  translated?: boolean
   archived?: boolean
   segments?: { start: number; end: number; text: string; speaker?: string }[]
   speakers?: { id: string; label: string }[]

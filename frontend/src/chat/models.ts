@@ -1,9 +1,8 @@
 import { computed, ref, watch, onBeforeUnmount } from 'vue'
 import { localOwner, nativeInference, resolveEngine } from '../models/engineChoice'
 import { previewSplash, draftNotice } from '../models/splash'
-import {
-  api, confirmAction, engine, notify, route,
-} from '../api'
+import { managedNames, ensureRuntime, engineNames } from '../models/managed'
+import { api, confirmAction, engine, notify, route } from '../api'
 import {
   humanError,
   keyOf,
@@ -15,7 +14,11 @@ import {
   type Provider,
 } from './protocol'
 
+import type { DeviceCapacity } from '../models/capacity'
+import { bytes } from '../workspace/common'
 interface Entry {
+  repo_id?: string
+  memory?: Model['memory']
   id: string
   display_name?: string
   loaded?: boolean
@@ -55,6 +58,8 @@ function localEntry(m: Entry, resident?: ResidentInfo): Model {
   const single = m.loaded && paths.length <= 1
   return {
     id: path || id,
+    memory: m.memory,
+    repo: m.repo_id,
     servedAs: path && path !== id ? m.id : undefined,
     name: m.display_name || shortName(id),
     loaded: !!m.loaded,
@@ -70,7 +75,7 @@ function localEntry(m: Entry, resident?: ResidentInfo): Model {
       replayAudio: m.engine !== 'splash' && !!(single && (resident?.is_gguf || resident?.chat_audio)),
       speaks: !!(single && resident?.speaks),
     },
-    context: m.context_length || m.max_context_length,
+    context: m.memory?.n_ctx || m.context_length || m.max_context_length,
   }
 }
 
@@ -88,17 +93,31 @@ export function useModels() {
   onBeforeUnmount(abandonLoad)
   watch([() => route.key, () => engine.value?.base], abandonLoad)
   const local = ref<Model[]>([])
+  const capacity = ref<DeviceCapacity>()
   let expected: [string, string | null] | undefined
   const providers = ref<Provider[]>([])
   const scanning = ref(false)
-  const loading = ref<{ model: Model; id: string; fraction: number; phase: string; waiting?: boolean; stopping?: boolean }>()
+  const loading = ref<{
+    model: Model
+    id: string
+    fraction: number
+    phase: string
+    waiting?: boolean
+    stopping?: boolean
+  }>()
   const error = ref('')
   const choices = computed(() => [
     ...local.value,
     ...providers.value.flatMap((provider) => {
       const names = provider.models?.length ? provider.models : provider.available_models || []
       return Array.from(new Set([...names, ...(provider.manual_models || [])])).map(
-        (id) => ({ id, name: id, provider }) as Model
+        (id) =>
+          ({
+            id,
+            name: provider.model_info?.[id]?.name || id,
+            provider,
+            context: provider.model_info?.[id]?.context,
+          }) as Model
       )
     }),
   ])
@@ -109,7 +128,7 @@ export function useModels() {
     scanning.value = true
     error.value = ''
     current = Promise.allSettled([
-      api<{ data: Entry[] }>('/api/inference/models'),
+      api<{ data: Entry[]; capacity?: DeviceCapacity }>('/api/inference/models?picker=true'),
       api<Provider[]>('/api/providers/'),
       api<ResidentInfo>('/api/inference/status'),
     ])
@@ -120,6 +139,7 @@ export function useModels() {
             ? [status.model_identifier, status.gguf_variant ?? null]
             : undefined
         if (catalog.status === 'fulfilled') {
+          capacity.value = catalog.value.capacity
           const unique = new Map<string, Model>()
           for (const item of catalog.value.data || []) {
             if (item.loaded === undefined || (item.task && item.task !== 'text-generation')) continue
@@ -128,7 +148,10 @@ export function useModels() {
           }
           local.value = Array.from(unique.values()).sort((a, b) => Number(b.loaded) - Number(a.loaded))
         } else error.value = humanError(catalog.reason)
-        if (connections.status === 'fulfilled') providers.value = connections.value.filter((p) => p.is_enabled)
+        if (connections.status === 'fulfilled')
+          providers.value = connections.value.filter(
+            (p) => p.is_enabled && p.auth_status !== 'disconnected' && String(p.api_type) !== 'systemone'
+          )
         else error.value = humanError(connections.reason)
       })
       .finally(() => {
@@ -144,7 +167,12 @@ export function useModels() {
     if (provider) {
       const connection = providers.value.find((p) => p.id === provider)
       if (!connection) return undefined // Never silently redirect a provider turn to a local model.
-      return { id: parsed.id, name: parsed.id, provider: connection }
+      return {
+        id: parsed.id,
+        name: connection?.model_info?.[parsed.id]?.name || parsed.id,
+        provider: connection,
+        context: connection?.model_info?.[parsed.id]?.context,
+      }
     }
     const match = local.value.find((m) => (m.id === id || m.servedAs === id) && (!quant || m.quant === quant))
     if (match && isLora && !match.isLora) return { ...match, isLora: true }
@@ -165,6 +193,23 @@ export function useModels() {
   async function load(model: Model, alongside = false) {
     if (model.provider || loaded(model)) return true
     if (loading.value) return false
+    if (model.downloadSize != null) {
+      const expectedPage = route.key
+      if (
+        !(await confirmAction(
+          '将从已配置的模型源下载 ' +
+            model.id +
+            ' · ' +
+            model.quant +
+            ' (' +
+            (model.downloadSize ? bytes(model.downloadSize) : '大小未知') +
+            ') 并加载。',
+          '下载此量化版本？'
+        ))
+      )
+        return false
+      if (loading.value || route.key !== expectedPage) return false
+    }
     const id = newID()
     loading.value = { id, model, fraction: 0, phase: '正在加载' }
     const job = loading.value
@@ -189,38 +234,80 @@ export function useModels() {
     }
     let download: string | undefined
     let planned: string | undefined
+    let approvedDownload = false
     async function submit() {
       timer = setTimeout(progress, 700)
-      return api('/api/inference/load', {
-        model_path: model.id,
-        gguf_variant: model.quant,
-        is_lora: model.isLora,
-        load_request_id: id,
-        use_saved_settings: true,
-        expected_engine: planned,
-        splash_download: download,
-        expected_resident: expected,
-        alongside: alongside && local.value.some((m) => m.loaded),
-      }, 'POST', undefined, loadRequest?.signal).finally(() => clearTimeout(timer))
+      return api(
+        '/api/inference/load',
+        {
+          model_path: model.id,
+          gguf_variant: model.quant,
+          is_lora: model.isLora,
+          load_request_id: id,
+          use_saved_settings: true,
+          expected_engine: planned,
+          expected_gguf_stamp: model.dropStamp,
+          engine_download: approvedDownload || undefined,
+          splash_download: download,
+          expected_resident: expected,
+          alongside: alongside && local.value.some((m) => m.loaded),
+        },
+        'POST',
+        undefined,
+        loadRequest?.signal
+      ).finally(() => clearTimeout(timer))
     }
     try {
       if (native) {
         job.waiting = true
         job.phase = '检查引擎偏好'
         loadRequest = new AbortController()
-        const decision = await resolveEngine({
-          model_path: model.id, gguf_variant: model.quant, is_lora: model.isLora, use_saved_settings: true,
-        }, loadRequest.signal)
+        const decision = await resolveEngine(
+          {
+            model_path: model.id,
+            gguf_variant: model.quant,
+            is_lora: model.isLora,
+            use_saved_settings: true,
+          },
+          loadRequest.signal
+        )
         if (!samePage() || !nativeInference()) return false
         planned = decision.engine
         if (decision.engine_reason) notify(decision.engine_reason, 'info')
         job.waiting = false
         job.phase = '正在加载'
       }
+      if (planned && managedNames.includes(planned)) {
+        job.waiting = true
+        job.phase = '检查 ' + engineNames[planned]
+        if (
+          !(await ensureRuntime(
+            planned,
+            loadRequest?.signal,
+            (e) => (job.phase = e.log?.at(-1) || '正在安装推理引擎')
+          )) ||
+          !samePage()
+        )
+          return false
+        if (['strata', 'flm', 'lemonade'].includes(planned)) {
+          approvedDownload = await confirmAction(
+            engineNames[planned] +
+              ' 可能下载模型、硬件支持库或配套文件。' +
+              (planned === 'flm' ? '本机其他进程也可能访问它的回环端口。' : '') +
+              '继续加载？'
+          )
+          if (!approvedDownload || !samePage()) return false
+        }
+        job.phase = '正在加载'
+        job.waiting = false
+      }
       if (planned === 'splash') {
         job.waiting = true
         job.phase = '检查 Splash 和草稿'
-        const plan = await previewSplash({ model_path: model.id, gguf_variant: model.quant, use_saved_settings: true }, loadRequest?.signal)
+        const plan = await previewSplash(
+          { model_path: model.id, gguf_variant: model.quant, use_saved_settings: true },
+          loadRequest?.signal
+        )
         if (plan.splash_reason) throw new Error(plan.splash_reason)
         if (!samePage()) return false
         download = plan.splash_download
@@ -250,7 +337,10 @@ export function useModels() {
     const active = loading.value
     if (!active || active.stopping) return
     active.stopping = true
-    if (active.waiting) { loadRequest?.abort(); return }
+    if (active.waiting) {
+      loadRequest?.abort()
+      return
+    }
     try {
       await api('/api/inference/unload', { model_path: active.model.id, cancel_load_request_id: active.id })
     } catch (err) {
@@ -270,5 +360,19 @@ export function useModels() {
     }
   }
 
-  return { local, providers, scanning, loading, error, choices, refresh, find, loaded, load, unload, cancelLoad }
+  return {
+    local,
+    capacity,
+    providers,
+    scanning,
+    loading,
+    error,
+    choices,
+    refresh,
+    find,
+    loaded,
+    load,
+    unload,
+    cancelLoad,
+  }
 }

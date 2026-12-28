@@ -149,11 +149,15 @@ func (o modelOrigin) hfManifest(ctx context.Context) (manifest, error) {
 }
 
 func safeFile(path string) bool {
-	if len(path) > 4096 || strings.ContainsAny(path, "\r\n") || !filepath.IsLocal(path) || strings.ContainsAny(path, "\\:\x00") || filepath.ToSlash(filepath.Clean(path)) != path {
+	if len(path) > 4096 || strings.ContainsAny(path, "\r\n") || !filepath.IsLocal(path) ||
+		strings.ContainsAny(path, "\\:\x00") ||
+		filepath.ToSlash(filepath.Clean(path)) != path {
 		return false
 	}
 	for _, n := range strings.Split(path, "/") {
-		if strings.HasSuffix(n, ".") || strings.HasSuffix(n, " ") || strings.HasPrefix(n, ".") && n != ".gitattributes" && n != ".gitignore" && n != ".huggingface.yml" && n != ".huggingface.yaml" && n != ".modelscope" {
+		if strings.HasSuffix(n, ".") || strings.HasSuffix(n, " ") ||
+			strings.HasPrefix(n, ".") && n != ".gitattributes" && n != ".gitignore" && n != ".huggingface.yml" && n != ".huggingface.yaml" &&
+				n != ".modelscope" {
 			return false
 		}
 	}
@@ -181,7 +185,8 @@ func (x manifest) plans() map[string][]file {
 				kind = "draft"
 			}
 			prev := extras[kind]
-			if prev.Name == "" || strings.Contains(strings.ToUpper(f.Name), "F16") && !strings.Contains(strings.ToUpper(prev.Name), "F16") {
+			if prev.Name == "" ||
+				strings.Contains(strings.ToUpper(f.Name), "F16") && !strings.Contains(strings.ToUpper(prev.Name), "F16") {
 				extras[kind] = f
 			}
 		}
@@ -207,22 +212,46 @@ func (s *Service) variants(r *http.Request, online *manifest) (any, error) {
 	localPath := query.Get("local_path")
 	if query.Get("offline") == "true" || filepath.IsAbs(id) {
 		for _, w := range s.inventory() {
-			if w.format != "gguf" || companion(w.path) != "" || !(w.path == id || w.repo == id || w.cache == id || snapshotRoot(w.path) == id || filepath.Dir(w.path) == id) {
+			if w.format != "gguf" || companion(w.path) != "" ||
+				!(w.path == id || w.repo == id || w.cache == id || snapshotRoot(w.path) == id || filepath.Dir(w.path) == id) {
 				continue
 			}
 			vision = vision || visionProjector(sidecar(w.path, "mmproj"))
 			localPath = w.path
-			rows = append(rows, M{"quant": w.q, "size_bytes": w.size, "filename": filepath.Base(w.path), "downloaded": !w.partial, "partial": w.partial, "cache_path": w.cache})
+			rows = append(
+				rows,
+				M{
+					"quant":      w.q,
+					"size_bytes": w.size,
+					"filename":   filepath.Base(w.path),
+					"downloaded": !w.partial,
+					"partial":    w.partial,
+					"cache_path": w.cache,
+				},
+			)
 		}
 		if len(rows) == 0 && gguf(id) {
 			if v, ok := s.find(id, ""); ok {
-				rows = append(rows, M{"quant": v.q, "filename": filepath.Base(id), "size_bytes": v.size, "downloaded": !v.partial})
+				rows = append(
+					rows,
+					M{"quant": v.q, "filename": filepath.Base(id), "size_bytes": v.size, "downloaded": !v.partial},
+				)
 			}
 		}
 		if len(rows) == 0 && !gguf(id) {
 			for _, v := range s.inventory() {
 				if v.format == "mlx" && (v.repo == id || v.path == id || v.cache == id) && v.q != "" {
-					rows = append(rows, M{"quant": v.q, "size_bytes": v.size, "filename": v.q + "/", "downloaded": !v.partial, "partial": v.partial, "cache_path": v.cache})
+					rows = append(
+						rows,
+						M{
+							"quant":      v.q,
+							"size_bytes": v.size,
+							"filename":   v.q + "/",
+							"downloaded": !v.partial,
+							"partial":    v.partial,
+							"cache_path": v.cache,
+						},
+					)
 				}
 			}
 			return M{"variant_format": "mlx", "variants": rows}, nil
@@ -310,7 +339,10 @@ func (s *Service) variants(r *http.Request, online *manifest) (any, error) {
 		}
 		if !found {
 			if info, e := os.Stat(f); e == nil {
-				tables = append(tables, M{"precision": precision, "size_bytes": info.Size(), "downloaded": true, "deletable": true})
+				tables = append(
+					tables,
+					M{"precision": precision, "size_bytes": info.Size(), "downloaded": true, "deletable": true},
+				)
 			}
 		}
 	}
@@ -333,6 +365,8 @@ func (s *Service) variants(r *http.Request, online *manifest) (any, error) {
 }
 
 type download struct {
+	transport                                       string
+	xetUsed, xetFallback                            bool
 	retries                                         int
 	switched                                        bool
 	source, revision, endpoint, mirror, dir, update string
@@ -366,7 +400,12 @@ func downloadKey(repo, q string, dataset bool) string {
 }
 
 func (d *download) status() M {
+	actual := "http"
+	if d.xetUsed {
+		actual = "xet"
+	}
 	status := M{
+		"requested_transport": d.transport, "xet_fallback": d.xetFallback,
 		"retry_count": d.retries, "mirror_switched": d.switched,
 		"engram_precision": d.engram,
 		"files":            d.files, "hub_source": d.source, "revision": d.revision,
@@ -375,7 +414,7 @@ func (d *download) status() M {
 		"variant":          d.q,
 		"generation":       d.generation,
 		"state":            d.state,
-		"transport":        "http",
+		"transport":        actual,
 		"error":            d.problem,
 		"downloaded_bytes": d.bytes,
 		"expected_bytes":   d.total,
@@ -393,7 +432,11 @@ func (d *download) status() M {
 	return status
 }
 
-func (s *Service) startDownload(o modelOrigin, repo, q, dir, update, owner, engram, rev string, files []string) (*download, bool, error) {
+func (s *Service) startDownload(
+	o modelOrigin,
+	repo, q, dir, update, owner, engram, rev string,
+	files []string,
+) (*download, bool, error) {
 	if !validRepo(repo) || len(q) > 255 || rev != "" && !revision.MatchString(rev) || strings.ContainsAny(q, "\\/\x00") {
 		return nil, false, errors.New("仓库或量化名称无效")
 	}
@@ -442,7 +485,11 @@ func (s *Service) startDownload(o modelOrigin, repo, q, dir, update, owner, engr
 	defer s.mu.Unlock()
 	key := downloadKey(repo, q, o.dataset)
 	if old := jobs[key]; old != nil && old.working() {
-		if old.base != base || old.engram != engram || old.source != o.source || old.endpoint != o.endpoint || old.mirror != o.mirror || rev != "" && rev != old.revision || (old.owner == "stt") != (owner == "stt") || !slices.Equal(old.files, files) && owner != "stt" {
+		if old.base != base || old.engram != engram || old.source != o.source || old.endpoint != o.endpoint ||
+			old.mirror != o.mirror ||
+			rev != "" && rev != old.revision ||
+			(old.owner == "stt") != (owner == "stt") ||
+			!slices.Equal(old.files, files) && owner != "stt" {
 			return nil, false, errors.New("同一仓库正以其他来源、版本、文件范围或位置下载")
 		}
 		return old, true, nil
@@ -450,7 +497,7 @@ func (s *Service) startDownload(o modelOrigin, repo, q, dir, update, owner, engr
 	s.generation = max(s.generation+1, now())
 	ctx, cancel := context.WithCancel(s.ctx)
 	d := &download{
-		repo: repo, source: o.source, endpoint: o.endpoint, mirror: o.mirror, revision: rev, files: files, dir: dir, update: update,
+		repo: repo, transport: o.transport, source: o.source, endpoint: o.endpoint, mirror: o.mirror, revision: rev, files: files, dir: dir, update: update,
 		q:          q,
 		base:       base,
 		generation: s.generation,
@@ -576,11 +623,8 @@ func (s *Service) transfer(r *http.Request, p string, m M) (any, error) {
 			return nil, errors.New("无效的文件下载范围")
 		}
 		mode := str(m, "transport_mode")
-		if mode == "xet" || mode == "" && m["use_xet"] == true {
-			return nil, errors.New("本机不支持原生 Xet 协议，请选择 HTTP 或自动，Xet 托管的文件也可通过 HTTP 获取")
-		}
-		if mode != "" && mode != "auto" && mode != "http" {
-			return nil, errors.New("无效的传输方式")
+		if mode == "" && m["use_xet"] == true {
+			mode = "xet"
 		}
 		q, files, e := scopeInput(m)
 		if e != nil {
@@ -590,6 +634,10 @@ func (s *Service) transfer(r *http.Request, p string, m M) (any, error) {
 			return nil, errors.New("数据集只支持下载到当前缓存的完整仓库")
 		}
 		o, e := s.hubOrigin(r, repo, str(m, "hub_source"), dataset)
+		if e != nil {
+			return nil, e
+		}
+		o.transport, e = s.resolveTransport(o, mode)
 		if e != nil {
 			return nil, e
 		}
@@ -604,7 +652,17 @@ func (s *Service) transfer(r *http.Request, p string, m M) (any, error) {
 			o.mirror = ""
 			owner = "splash"
 		}
-		d, attached, e := s.startDownload(o, repo, q, str(m, "download_dir"), str(m, "update_cache_path"), owner, str(m, "engram_precision"), str(m, "revision"), files)
+		d, attached, e := s.startDownload(
+			o,
+			repo,
+			q,
+			str(m, "download_dir"),
+			str(m, "update_cache_path"),
+			owner,
+			str(m, "engram_precision"),
+			str(m, "revision"),
+			files,
+		)
 		if e != nil {
 			return nil, e
 		}
@@ -672,6 +730,12 @@ func (s *Service) fetch(ctx context.Context, d *download, o modelOrigin, folder 
 	files, e := o.plan(x, d.q, d.engram, d.files)
 	if e != nil {
 		return "", e
+	}
+	if s.member != nil && !o.dataset && d.owner != "stt" {
+		files = memberFiles(files)
+		if !slices.ContainsFunc(files, func(f file) bool { return isMediaWeight(f.Name) }) {
+			return "", errors.New("成员下载只支持包含 GGUF 或 SafeTensors 权重的仓库")
+		}
 	}
 	s.mu.Lock()
 	d.total = planSize(files)
@@ -853,7 +917,8 @@ func verify(ctx context.Context, f *os.File, meta file) error {
 		}
 		n, e := f.Read(buf)
 		if n > 0 {
-			if size == 0 && (gguf(meta.Name) || engramPrecision(meta.Name) != "") && (n < 4 || string(buf[:4]) != "GGUF") {
+			if size == 0 && (gguf(meta.Name) || engramPrecision(meta.Name) != "") &&
+				(n < 4 || string(buf[:4]) != "GGUF") {
 				return errors.New("无效的 GGUF 文件头")
 			}
 			h.Write(buf[:n])
@@ -875,7 +940,13 @@ func verify(ctx context.Context, f *os.File, meta file) error {
 	return nil
 }
 
-func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, endpoint, token, rev, folder string, meta file) (result error) {
+func (s *Service) fetchFile(
+	ctx context.Context,
+	d *download,
+	root *os.Root,
+	endpoint, token, rev, folder string,
+	meta file,
+) (result error) {
 	final := join(folder, "snapshots", rev, meta.Name)
 	if e := cacheDir(root, filepath.Dir(final)); e != nil {
 		return e
@@ -936,7 +1007,20 @@ func (s *Service) fetchFile(ctx context.Context, d *download, root *os.Root, end
 		root.Remove(part)
 		return errors.New("临时文件过大，请重试")
 	}
-	if off < meta.Size {
+	xetDone := false
+	if off == 0 && meta.Size > 0 && meta.LFS.SHA256 != "" && endpoint == recipeHub && d.source == "huggingface" &&
+		(d.transport == "xet" || d.transport == "auto") {
+		xetDone, e = s.xetFile(ctx, d, token, rev, meta, f, progress)
+		if e != nil {
+			if d.transport == "xet" || ctx.Err() != nil || !retryable(e) {
+				return e
+			}
+			s.mu.Lock()
+			d.xetFallback = true
+			s.mu.Unlock()
+		}
+	}
+	if off < meta.Size && !xetDone {
 		o := modelOrigin{source: d.source, endpoint: endpoint, token: token, repo: d.repo, dataset: d.owner == "dataset"}
 		if d.source == "modelscope" {
 			o.repo = msUpstream(o.kind(), d.repo)

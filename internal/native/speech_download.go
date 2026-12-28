@@ -49,8 +49,35 @@ func (s *Service) speechTransfer(r *http.Request, p string, m M) (M, error) {
 	if err != nil {
 		return nil, err
 	}
+	if m["preview"] == true {
+		x, err := o.manifest(r.Context())
+		if err != nil {
+			return nil, err
+		}
+		if len(files) == 0 {
+			files, err = x.whisperFiles()
+			if err != nil {
+				return nil, err
+			}
+		}
+		plan, err := o.plan(x, "@stt", "", files)
+		if err != nil {
+			return nil, err
+		}
+		return M{
+			"revision":    x.SHA,
+			"hub_source":  o.source,
+			"total_bytes": planSize(plan),
+			"repo_id":     repo,
+			"files":       files,
+		}, nil
+	}
+	rev := str(m, "revision")
+	if m["revision"] != nil && (!revision.MatchString(rev) || str(m, "hub_source") != o.source) {
+		return nil, errors.New("转写下载清单已变更")
+	}
 	scope := fmt.Sprintf("@stt-%x", sha256.Sum256([]byte(engine+":"+model+":"+str(m, "gguf_variant"))))
-	d, _, err := s.startDownload(o, repo, scope, "", "", "stt", "", "", files)
+	d, _, err := s.startDownload(o, repo, scope, "", "", "stt", "", rev, files)
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +87,15 @@ func (s *Service) speechTransfer(r *http.Request, p string, m M) (M, error) {
 }
 
 func (d *download) speechStatus() M {
-	return M{"native_models": true, "download_id": fmt.Sprint(d.generation), "downloading": d.working(), "bytes_done": d.bytes, "bytes_total": d.total, "error": d.problem, "cancelled": d.state == "cancelled"}
+	return M{
+		"native_models": true,
+		"download_id":   fmt.Sprint(d.generation),
+		"downloading":   d.working(),
+		"bytes_done":    d.bytes,
+		"bytes_total":   d.total,
+		"error":         d.problem,
+		"cancelled":     d.state == "cancelled",
+	}
 }
 
 func speechFiles(model, engine, variant string) (string, []string, error) {
@@ -82,9 +117,22 @@ func speechFiles(model, engine, variant string) (string, []string, error) {
 			name := "Qwen3-ASR-" + size
 			repo := "unslothai/" + name + "-GGUF"
 			if strings.EqualFold(model, name) || strings.EqualFold(model, repo) {
-				file := name + "-Q8_0.gguf"
+				if variant == "" {
+					variant = "Q8_0"
+				}
+				if strings.EqualFold(variant, "bf16") {
+					variant = "bf16"
+				}
+				if variant != "Q8_0" && variant != "bf16" {
+					break
+				}
+				file := name + "-" + variant + ".gguf"
 				return repo, []string{file, "mmproj-" + file}, nil
 			}
+		}
+	case "diarization":
+		if model == "sortformer" {
+			return audioRepo, []string{"Sortformer-Diar-4spk-v1-GGUF/sortformer-diar-4spk-v1-q8_0.gguf"}, nil
 		}
 	case "audiocpp":
 		// This is a shared multi-model repository. Never fall back to
@@ -112,7 +160,9 @@ func speechFiles(model, engine, variant string) (string, []string, error) {
 			if !safeFile(variant) {
 				break
 			}
-			return repo, []string{folder + "/" + stem + "-" + strings.ToLower(strings.ReplaceAll(variant, "/", "-")) + ".gguf"}, nil
+			return repo, []string{
+				folder + "/" + stem + "-" + strings.ToLower(strings.ReplaceAll(variant, "/", "-")) + ".gguf",
+			}, nil
 		}
 	}
 	return "", nil, errors.New("无法确定转写模型的下载范围，请在模型库选择仓库和规格")
@@ -125,7 +175,16 @@ func (x manifest) whisperFiles() ([]string, error) {
 	weight := false
 	for _, f := range x.Siblings {
 		switch f.Name {
-		case "generation_config.json", "preprocessor_config.json", "processor_config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "normalizer.json", "special_tokens_map.json", "added_tokens.json":
+		case "generation_config.json",
+			"preprocessor_config.json",
+			"processor_config.json",
+			"tokenizer.json",
+			"tokenizer_config.json",
+			"vocab.json",
+			"merges.txt",
+			"normalizer.json",
+			"special_tokens_map.json",
+			"added_tokens.json":
 			files = append(files, f.Name)
 		case "model.safetensors.index.json", "model.safetensors":
 			weight = true
@@ -148,7 +207,9 @@ func checkWhisper(root *os.Root, name string) error {
 		Architectures []string
 	}
 	raw, err := root.ReadFile(name)
-	if err != nil || json.Unmarshal(raw, &cfg) != nil || !strings.EqualFold(cfg.ModelType, "whisper") && !slices.Contains(cfg.Architectures, "WhisperForConditionalGeneration") {
+	if err != nil || json.Unmarshal(raw, &cfg) != nil ||
+		!strings.EqualFold(cfg.ModelType, "whisper") &&
+			!slices.Contains(cfg.Architectures, "WhisperForConditionalGeneration") {
 		return errors.New("该仓库不是兼容的 Whisper 转写模型")
 	}
 	return nil

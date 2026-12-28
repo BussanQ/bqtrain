@@ -26,7 +26,10 @@ func TestProviderLegacy(t *testing.T) {
 		t.Fatal(e)
 	}
 	key := []byte(strings.Repeat("a", 32))
-	_, e = auth.Exec("CREATE TABLE app_secrets(key TEXT PRIMARY KEY,value TEXT NOT NULL);INSERT INTO app_secrets VALUES('credential_encryption_key_v1',?)", hex.EncodeToString(key))
+	_, e = auth.Exec(
+		"CREATE TABLE app_secrets(key TEXT PRIMARY KEY,value TEXT NOT NULL);INSERT INTO app_secrets VALUES('credential_encryption_key_v1',?)",
+		hex.EncodeToString(key),
+	)
 	auth.Close()
 	if e != nil {
 		t.Fatal(e)
@@ -42,7 +45,12 @@ func TestProviderLegacy(t *testing.T) {
 	block, _ := aes.NewCipher(key)
 	gcm, _ := cipher.NewGCM(block)
 	nonce := []byte("test-nonce-1")
-	sealed := gcm.Seal(nil, nonce, []byte("legacy-synthetic"), []byte("unsloth-studio-credential\x00provider_api_key\x00old"))
+	sealed := gcm.Seal(
+		nil,
+		nonce,
+		[]byte("legacy-synthetic"),
+		[]byte("unsloth-studio-credential\x00provider_api_key\x00old"),
+	)
 	_, e = db.Exec("INSERT INTO credential_secrets VALUES('provider_api_key','old',1,?,?,'a','a')", nonce, sealed)
 	db.Close()
 	if e != nil {
@@ -72,15 +80,23 @@ func TestExternalProtocols(t *testing.T) {
 	h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		calls.Add(1)
 		var m M
-		if json.NewDecoder(r.Body).Decode(&m) != nil || m["provider_id"] != nil || m["session_id"] != nil || m["thread_id"] != nil || m["temperature"] != 0.4 {
+		if json.NewDecoder(r.Body).Decode(&m) != nil || m["provider_id"] != nil || m["session_id"] != nil ||
+			m["thread_id"] != nil ||
+			m["temperature"] != 0.4 {
 			t.Error("bad fields")
 		}
 		if r.URL.Path == "/v1/responses" {
-			if m["max_output_tokens"] != float64(32) || m["messages"] != nil || !strings.Contains(encode(m["input"]), "input_image") || !strings.Contains(encode(m["input"]), "input_text") || obj(m["text"])["format"] == nil {
+			if m["max_output_tokens"] != float64(32) || m["messages"] != nil ||
+				!strings.Contains(encode(m["input"]), "input_image") ||
+				!strings.Contains(encode(m["input"]), "input_text") ||
+				obj(m["text"])["format"] == nil {
 				t.Error("bad Responses mapping")
 			}
 			if m["stream"] == true {
-				fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"text\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n")
+				fmt.Fprint(
+					w,
+					"data: {\"type\":\"response.output_text.delta\",\"delta\":\"text\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1}}}\n\n",
+				)
 			} else {
 				fmt.Fprint(w, `{"output":[{"content":[{"type":"output_text","text":"text"}]}],"usage":{"input_tokens":2,"output_tokens":1}}`)
 			}
@@ -90,7 +106,10 @@ func TestExternalProtocols(t *testing.T) {
 			t.Error("bad Chat mapping")
 		}
 		if m["stream"] == true {
-			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"text\"}}],\"usage\":{\"completion_tokens\":1}}\n\ndata: [DONE]\n\n")
+			fmt.Fprint(
+				w,
+				"data: {\"choices\":[{\"delta\":{\"content\":\"text\"}}],\"usage\":{\"completion_tokens\":1}}\n\ndata: [DONE]\n\n",
+			)
 		} else {
 			fmt.Fprint(w, `{"choices":[{"message":{"content":"text"}}],"usage":{"completion_tokens":1}}`)
 		}
@@ -98,23 +117,53 @@ func TestExternalProtocols(t *testing.T) {
 	defer h.Close()
 	for _, preset := range providerPresets {
 		for _, protocol := range []string{"responses", "chat_completions"} {
-			v, e := s.providers(httptest.NewRequest("POST", "/api/providers/", nil), "", M{"provider_type": preset.kind, "base_url": h.URL + "/v1", "api_type": protocol, "display_name": "fixture", "max_output_tokens": 32})
+			v, e := s.providers(
+				httptest.NewRequest("POST", "/api/providers/", nil),
+				"",
+				M{
+					"provider_type":     preset.kind,
+					"base_url":          h.URL + "/v1",
+					"api_type":          protocol,
+					"display_name":      "fixture",
+					"max_output_tokens": 32,
+				},
+			)
 			if e != nil {
 				t.Fatal(e)
 			}
 			p := obj(v)
 			for _, stream := range []bool{true, false} {
-				req := M{"provider_id": p["id"], "session_id": "private", "external_model": "test", "temperature": 0.4, "max_tokens": 128, "stream": stream, "response_format": M{"type": "json_object"}, "messages": []any{M{"role": "user", "content": []any{M{"type": "image_url", "image_url": M{"url": "data:image/png;base64,AA=="}}, M{"type": "text", "text": "hello"}}}}}
+				req := M{
+					"provider_id":     p["id"],
+					"session_id":      "private",
+					"external_model":  "test",
+					"temperature":     0.4,
+					"max_tokens":      128,
+					"stream":          stream,
+					"response_format": M{"type": "json_object"},
+					"messages": []any{
+						M{
+							"role": "user",
+							"content": []any{
+								M{"type": "image_url", "image_url": M{"url": "data:image/png;base64,AA=="}},
+								M{"type": "text", "text": "hello"},
+							},
+						},
+					},
+				}
 				rec := httptest.NewRecorder()
 				_, e = s.chat(rec, httptest.NewRequest("POST", "/", nil), "inference/chat/completions", req)
 				result := rec.Body.String()
-				if e != sent || !strings.Contains(result, `"content":"text"`) || !strings.Contains(result, `"completion_tokens":1`) || stream != strings.Contains(result, "[DONE]") {
+				if e != sent || !strings.Contains(result, `"content":"text"`) ||
+					!strings.Contains(result, `"completion_tokens":1`) ||
+					stream != strings.Contains(result, "[DONE]") {
 					t.Fatal(protocol, e, result)
 				}
 			}
 		}
 	}
-	if calls.Load() != 20 {
+	// Each compatible preset is exercised in both protocols, with and without SSE.
+	if len(providerPresets) != 29 || int(calls.Load()) != 4*len(providerPresets) {
 		t.Fatal(calls.Load())
 	}
 }
@@ -143,11 +192,25 @@ func TestExternalRunRecovery(t *testing.T) {
 		t.Fatal(e)
 	}
 	for _, mode := range []string{"fail", "cancel"} {
-		v, e := s.providers(httptest.NewRequest("POST", "/", nil), "", M{"provider_type": "custom", "base_url": h.URL + "/" + mode, "display_name": "fixture"})
+		v, e := s.providers(
+			httptest.NewRequest("POST", "/", nil),
+			"",
+			M{"provider_type": "custom", "base_url": h.URL + "/" + mode, "display_name": "fixture"},
+		)
 		if e != nil {
 			t.Fatal(e)
 		}
-		req := M{"runId": mode, "threadId": "thread", "userMessageId": "user", "assistantMessageId": "a-" + mode, "requestPayload": M{"provider_id": obj(v)["id"], "external_model": "model", "messages": []any{M{"role": "user", "content": "ok"}}}}
+		req := M{
+			"runId":              mode,
+			"threadId":           "thread",
+			"userMessageId":      "user",
+			"assistantMessageId": "a-" + mode,
+			"requestPayload": M{
+				"provider_id":    obj(v)["id"],
+				"external_model": "model",
+				"messages":       []any{M{"role": "user", "content": "ok"}},
+			},
+		}
 		run := func(path string) string {
 			ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 			defer cancel()
@@ -185,7 +248,9 @@ func TestExternalRunRecovery(t *testing.T) {
 			}
 		}
 		events := run("/" + mode + "/events")
-		if events != run("/"+mode+"/events") || strings.Contains(events, "sensitive") || mode == "fail" && !strings.Contains(events, "429") || mode == "cancel" && (!strings.Contains(events, "cancelled") || !strings.Contains(events, "partial")) {
+		if events != run("/"+mode+"/events") || strings.Contains(events, "sensitive") ||
+			mode == "fail" && !strings.Contains(events, "429") ||
+			mode == "cancel" && (!strings.Contains(events, "cancelled") || !strings.Contains(events, "partial")) {
 			t.Fatal(events)
 		}
 	}
@@ -202,7 +267,11 @@ func TestExternalTimerOwnership(t *testing.T) {
 		fmt.Fprint(w, `{"output":[{"content":[{"type":"output_text","text":"timer result"}]}]}`)
 	}))
 	defer h.Close()
-	p, e := s.providers(httptest.NewRequest("POST", "/", nil), "", M{"provider_type": "custom", "api_type": "responses", "base_url": h.URL, "display_name": "timer"})
+	p, e := s.providers(
+		httptest.NewRequest("POST", "/", nil),
+		"",
+		M{"provider_type": "custom", "api_type": "responses", "base_url": h.URL, "display_name": "timer"},
+	)
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -210,7 +279,21 @@ func TestExternalTimerOwnership(t *testing.T) {
 	q := &taskScheduler{service: s, worker: "go", access: func() bool { return owner }}
 	s.scheduler = q
 	model := "external::" + str(obj(p), "id") + "::test%2Fmodel"
-	task := taskAPI(t, s, "POST", "", M{"title": "timer", "model": model, "timezone": "UTC", "prompt": "test", "notify": "none", "schedule": M{"kind": "hourly", "hours": 1}}, 201)
+	task := taskAPI(
+		t,
+		s,
+		"POST",
+		"",
+		M{
+			"title":    "timer",
+			"model":    model,
+			"timezone": "UTC",
+			"prompt":   "test",
+			"notify":   "none",
+			"schedule": M{"kind": "hourly", "hours": 1},
+		},
+		201,
+	)
 	if task["blockedReason"] != nil {
 		t.Fatal(task)
 	}
@@ -230,7 +313,8 @@ func TestExternalTimerOwnership(t *testing.T) {
 		t.Fatal("duplicated missed occurrences", e)
 	}
 	result, e := one(s.db, "SELECT worker_id,status,model,thread_id FROM scheduled_task_runs")
-	if e != nil || result["worker_id"] != "go" || result["status"] != "succeeded" || hits.Load() != 1 || result["model"] != model {
+	if e != nil || result["worker_id"] != "go" || result["status"] != "succeeded" || hits.Load() != 1 ||
+		result["model"] != model {
 		t.Fatal(e, result, hits.Load())
 	}
 	thread, e := one(s.db, threads+" WHERE id=?", result["thread_id"])
