@@ -160,6 +160,8 @@ func (s *Service) inferenceRequest(w http.ResponseWriter, r *http.Request, p str
 	switch p {
 	case "inference/adapters":
 		return s.adapterSettings(r, m)
+	case "inference/mlx-features":
+		return s.mlxFeatures(r, m)
 	case "inference/npu-models":
 		return s.npuModels(r)
 	case "inference/tool-confirm", "inference/tool-approval-status":
@@ -422,7 +424,7 @@ func (s *Service) inferenceRequest(w http.ResponseWriter, r *http.Request, p str
 				return s.loadNative(r, id, q, m, &checkpoint)
 			}
 			info, _ := checkpoint.metadata()
-			_, draft, optionErr := s.textOptions(choice, checkpoint, info, m)
+			opts, draft, optionErr := s.textOptions(choice, checkpoint, info, m)
 			if optionErr != nil {
 				return nil, optionErr
 			}
@@ -433,7 +435,9 @@ func (s *Service) inferenceRequest(w http.ResponseWriter, r *http.Request, p str
 				return M{"chat_template": info["tokenizer.chat_template"]}, nil
 			}
 			if p == "inference/estimate-memory" {
-				return estimate(checkpoint, info, m), nil
+				quote := estimate(checkpoint, info, m)
+				applyMLXEstimate(quote, opts)
+				return quote, nil
 			}
 			if err := checkMLX(checkpoint, info, m); err != nil {
 				return nil, err
@@ -449,6 +453,8 @@ func (s *Service) inferenceRequest(w http.ResponseWriter, r *http.Request, p str
 				if s.TrainingPython() == "" {
 					out["warning"] = "请在运行环境中配置训练 Python"
 				}
+			} else if err := checkANE(r.Context(), s.mlxPython(), opts); err != nil {
+				return nil, err
 			} else if _, err := probeApple(r.Context(), s.mlxPython(), choice); err != nil {
 				out["warning"] = err.Error()
 			}
@@ -615,6 +621,8 @@ func (s *Service) loadNative(r *http.Request, id, q string, m M, checkpoint *wei
 			if py == "" {
 				return nil, errors.New("请在运行环境中配置训练 Python")
 			}
+		} else if err := checkANE(ctx, py, opts); err != nil {
+			return nil, err
 		} else if _, err := probeApple(ctx, py, engine); err != nil {
 			return nil, err
 		}
@@ -627,6 +635,8 @@ func (s *Service) loadNative(r *http.Request, id, q string, m M, checkpoint *wei
 		}
 		srv.tools = s.cfg.Tools && templateTools(template)
 		srv.textOptions = opts
+		applyMLXEstimate(srv.memoryEstimate, opts)
+		srv.estimated = int64(num(srv.memoryEstimate, "total_bytes"))
 		if draft != nil {
 			srv.memoryEstimate["draft_bytes"] = draft.size
 		}
@@ -1137,7 +1147,11 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 		args = s.slotArgs(srv, join(dir, bin), args)
 		cmd = exec.CommandContext(lifetime, join(dir, bin), append(args, "--host", "127.0.0.1", "--port", strconv.Itoa(port))...)
 		if pythonEngine(srv.engine) {
-			cmd = exec.CommandContext(lifetime, dir, "-IB", "-c", inferenceWorker, srv.file, srv.alias, strconv.Itoa(srv.ctx), strconv.Itoa(port), srv.engine)
+			worker := inferenceWorker
+			if plan, ok := srv.textOptions["acceleration"].(*mlxPlan); ok && plan != nil {
+				worker = mlxAcceleration + "\n" + worker
+			}
+			cmd = exec.CommandContext(lifetime, dir, "-IB", "-c", worker, srv.file, srv.alias, strconv.Itoa(srv.ctx), strconv.Itoa(port), srv.engine)
 			cmd.Stdin = strings.NewReader(args[0])
 			cmd.Env = append(mlxEnv(), "BQ_MODEL_KEY="+srv.key)
 			if mask := str(srv.textOptions, "devices"); mask != "" {
@@ -1170,10 +1184,24 @@ func (s *Service) spawn(ctx context.Context, dir string, srv *server, args []str
 			return err
 		}
 	}
-	if e := cmd.Start(); e != nil {
+	var closeChild func()
+	if plan, ok := srv.textOptions["acceleration"].(*mlxPlan); ok && plan.Verify {
+		var e error
+		closeChild, e = attachMLXVerification(cmd, num(srv.textOptions, "depth"))
+		if e != nil {
+			cleanup()
+			cancel()
+			return e
+		}
+	}
+	startErr := cmd.Start()
+	if closeChild != nil {
+		closeChild()
+	}
+	if startErr != nil {
 		cleanup()
 		cancel()
-		return e
+		return startErr
 	}
 	srv.pid = cmd.Process.Pid
 	s.wg.Add(1)

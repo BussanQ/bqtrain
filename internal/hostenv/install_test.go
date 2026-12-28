@@ -59,6 +59,9 @@ func TestTrainingFlavors(t *testing.T) {
 				strings.Contains(verify, "from unsloth import ") != (k != "cpu") {
 				t.Fatal(k, pkgs, verify)
 			}
+			if strings.Contains(values, "coremltools==") != (k == "mlx") {
+				t.Fatal(k, values)
+			}
 			if k != "cpu" && !strings.Contains(values, "unsloth==") {
 				t.Fatal(k)
 			}

@@ -40,7 +40,10 @@ func portableOption(key string, value any) bool {
 		return ok
 	}
 	switch key {
-	case "disable_vision",
+	case "mlx_ple_offload", "mlx_expert_offload":
+		_, ok := mlxRatio(value)
+		return value != nil && ok
+	case "mlx_int8_prefill", "mlx_ane_prefill", "mlx_preserve_dtype", "mlx_fast_verify", "disable_vision",
 		"load_in_4bit",
 		"tensor_parallel":
 		_, ok := value.(bool)

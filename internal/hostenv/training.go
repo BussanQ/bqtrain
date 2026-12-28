@@ -122,7 +122,7 @@ func trainingPackages(flavor, system string) ([]string, []string, string) {
 	}
 	switch flavor {
 	case "mlx":
-		packages = append(packages, "mlx==0.33.0", "mlx-lm==0.32.2", "mlx-vlm==0.8.6", core, zoo)
+		packages = append(packages, "mlx==0.33.0", "mlx-lm==0.32.2", "mlx-vlm==0.8.6", "coremltools==9.0", core, zoo)
 		check += ", mlx_lm, mlx_lm.tuner, mlx_vlm, torchao"
 	case "cuda", "cuda128":
 		packages = append(packages, core, zoo, "bitsandbytes")

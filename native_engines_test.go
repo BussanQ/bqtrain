@@ -24,7 +24,7 @@ if "--version" in args:
     print("version: 9012")
     sys.exit()
 if len(args) == 3:
-    print("0.42.0")
+    print("mlx mlx_lm numpy coremltools" if "find_spec" in args[-1] else "0.42.0")
     sys.exit()
 if args[-1] in ("mlx-lm","transformers"):
     args=args[:-1]
@@ -86,13 +86,15 @@ func isolatedEngines(t *testing.T, toolsEnabled bool) (*App, string, string, str
 			t.Fatal(err)
 		}
 	}
+	header := `{"model.layers.0.self_attn.q_proj.weight":{"dtype":"F16","shape":[1,64],"data_offsets":[0,128]}}`
+	weights := binary.LittleEndian.AppendUint64(nil, uint64(len(header)))
 	for path, b := range map[string]string{
 		filepath.Join(bin, "llama-server"):           engineStub,
 		filepath.Join(bin, "python"):                 engineStub,
 		filepath.Join(bin, "splash"):                 "#!/bin/sh\necho Splash 1.8.0\n",
 		filepath.Join(text, "config.json"):           `{"model_type":"llama","max_position_embeddings":1024}`,
 		filepath.Join(text, "tokenizer_config.json"): `{"chat_template":"{{messages}}"}`,
-		filepath.Join(text, "model.safetensors"):     "fixture",
+		filepath.Join(text, "model.safetensors"):     string(weights) + header + string(make([]byte, 128)),
 		gguf:                                         string(binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint64(binary.LittleEndian.AppendUint32([]byte("GGUF"), 3), 1), 0)),
 	} {
 		if err := os.WriteFile(path, []byte(b), 0700); err != nil {

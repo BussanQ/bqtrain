@@ -265,3 +265,35 @@ test('device order preserves tensor weights, resets invalid pairs and roundtrips
   assert.equal(readDeviceLayout('0,1', '1'), undefined)
   assert.equal(readDeviceLayout('0,1', '-1,1'), undefined)
 })
+
+test('MLX acceleration settings survive profiles and stay isolated from other engines', () => {
+  const prefs = readLaunch({
+    engine: 'mlx-lm',
+    mlx_ple_offload: '0.4',
+    mlx_expert_offload: 'auto',
+    mlx_preserve_dtype: true,
+    mlx_fast_verify: true,
+    spec_draft_model: 'draft',
+    mlx_ane_prefill: true,
+  })
+  const body = launchBody(prefs)
+  assert.equal(body.mlx_ple_offload, 0.4)
+  assert.equal(body.mlx_expert_offload, 'auto')
+  assert.equal(memoryQuote(body).mlx_ane_prefill, true)
+  assert.deepEqual(launchBody(readLaunch(storedPreferences(body, {}, 'model'))), body)
+  for (const engine of ['mlx-vlm', 'llama.cpp', 'transformers', 'splash']) {
+    const other = launchBody({ ...prefs, engine })
+    assert.equal(other.mlx_ple_offload, undefined)
+    assert.equal(other.mlx_fast_verify, undefined)
+    assert.equal(other.mlx_ane_prefill, undefined)
+  }
+  for (const mlx_expert_offload of [' ', '0x1', '1.5', -0.5, 'NaN', 'offf']) {
+    assert.throws(() => launchBody({ ...prefs, mlx_expert_offload }))
+  }
+  assert.throws(() => launchBody({ ...prefs, mlx_int8_prefill: true }))
+  assert.throws(() => launchBody({ ...prefs, spec_draft_model: ' ' }))
+  const low = launchBody({ ...prefs, text_precision: 'int4' })
+  assert.equal(low.mlx_expert_offload, 'off')
+  assert.equal(low.mlx_ane_prefill, false)
+  assert.equal(low.mlx_preserve_dtype, false)
+})

@@ -29,6 +29,8 @@ import '../training/training.css'
 interface MemoryQuote {
   available: boolean
   reason?: string
+  mlx_offload_bytes?: number
+  mlx_scratch_bytes?: number
   weights_bytes: number
   kv_bytes: number
   compute_bytes: number
@@ -221,6 +223,39 @@ const automatic = ref<EngineChoice>()
 const effective = computed(() =>
   localOwner.value && prefs.value.engine === 'auto' ? automatic.value?.engine || 'auto' : prefs.value.engine
 )
+const prefill = computed({
+  get: () => (prefs.value.mlx_int8_prefill ? 'int8' : prefs.value.mlx_ane_prefill ? 'ane' : 'off'),
+  set: (v: string) => {
+    prefs.value.mlx_int8_prefill = v === 'int8'
+    prefs.value.mlx_ane_prefill = v === 'ane'
+  },
+})
+const featureNames: Record<string, string> = {
+  mlx_ple_offload: 'PLE',
+  mlx_expert_offload: 'MoE',
+  mlx_int8_prefill: 'INT8',
+  mlx_ane_prefill: 'ANE',
+  mlx_fast_verify: '快速验证',
+}
+type FeatureReport = Record<string, { available: boolean; reason: string }>
+const capabilities = ref<FeatureReport>()
+const probeInput = computed(() => ({
+  model_path: props.model,
+  gguf_variant: props.variant,
+  text_precision: prefs.value.text_precision,
+  spec_draft_model: prefs.value.spec_draft_model,
+  engine: effective.value,
+}))
+watch(probeInput, () => {
+  capabilities.value = undefined
+})
+function checkAcceleration() {
+  return run('mlx-check', async () => {
+    const input = probeInput.value
+    const report = await api<FeatureReport>('/api/inference/mlx-features', input)
+    if (input === probeInput.value) capabilities.value = report
+  })
+}
 const managed = computed(() => managedNames.includes(effective.value))
 const distributed = computed(() => ['vllm', 'sglang'].includes(effective.value))
 const eligible = computed(() =>
@@ -353,7 +388,10 @@ onBeforeUnmount(() => {
 function settingsBody() {
   // Show and submit the effective engine’s fields, keeping the user’s
   // selection separate so saving a context length never pins a default.
-  return launchBody(splash.value || managed.value ? { ...prefs.value, engine: effective.value } : prefs.value)
+  return launchBody(
+    splash.value || managed.value ? { ...prefs.value, engine: effective.value } : prefs.value,
+    effective.value
+  )
 }
 function withModel() {
   const settings = settingsBody()
@@ -955,6 +993,49 @@ async function cancel() {
                 <input type="number" min="1" max="16" placeholder="3" v-model.number="prefs.spec_draft_n_max" />
               </label>
               <p class="hint wide">草稿需为词表一致的独立文本模型。</p>
+              <label class="check">
+                <input type="checkbox" v-model="prefs.mlx_fast_verify" />
+                快速验证草稿
+              </label>
+              <label class="check">
+                <input
+                  type="checkbox"
+                  v-model="prefs.mlx_preserve_dtype"
+                  :disabled="prefs.text_precision !== 'stored'"
+                />
+                保留模型声明的精度
+              </label>
+              <template v-if="!isLora && prefs.text_precision !== 'int4'">
+                <label class="field">
+                  PLE 按需读取比例
+                  <input v-model="prefs.mlx_ple_offload" placeholder="auto / off / 0–1" />
+                </label>
+                <label class="field">
+                  MoE 按需读取比例
+                  <input v-model="prefs.mlx_expert_offload" placeholder="auto / off / 0–1" />
+                </label>
+                <p class="hint wide">auto 按可用内存分配，off 关闭。比例越高，常驻内存越少，磁盘读取可能越慢。</p>
+                <label class="field wide">
+                  提示预填充
+                  <select v-model="prefill">
+                    <option value="off">关闭</option>
+                    <option value="int8">INT8 权重（实验）</option>
+                    <option value="ane">ANE 神经网络引擎（实验）</option>
+                  </select>
+                </label>
+                <p v-if="prefill !== 'off'" class="hint wide">
+                  预填充加速会增加内存占用，可能影响精度。ANE 需要 coremltools，由系统决定是否使用神经网络引擎。
+                </p>
+              </template>
+              <button class="secondary wide" type="button" :disabled="lock" @click="checkAcceleration">
+                {{ busy === 'mlx-check' ? '检查中…' : '检查 MLX 加速条件' }}
+              </button>
+              <div v-if="capabilities" class="hint wide" aria-live="polite">
+                <div v-for="(feature, key) in capabilities" :key="key">
+                  {{ translateUI(featureNames[key] || key) }} ·
+                  {{ feature.available ? '可用' : translateUI(feature.reason) }}
+                </div>
+              </div>
             </template>
           </div>
         </details>
@@ -1153,6 +1234,8 @@ async function cancel() {
           <span>计算 {{ size(quote.compute_bytes) }}</span>
           <span>GPU {{ size(quote.gpu_bytes) }}</span>
           <span>上下文 {{ quote.n_ctx }}</span>
+          <span v-if="quote.mlx_offload_bytes">按需读取 {{ size(quote.mlx_offload_bytes) }}</span>
+          <span v-if="quote.mlx_scratch_bytes">加速额外开销 {{ size(quote.mlx_scratch_bytes) }}</span>
         </div>
         <p class="hint" v-if="!quote.context_is_pinned">自动适配可能缩短实际上下文。</p>
       </template>

@@ -46,6 +46,11 @@ func (s *Service) pickerMemory(v weight, info, prefs M, engine string) M {
 		}
 	}
 	plan := estimate(v, info, opts)
+	if engine == "mlx-lm" {
+		if accel, e := planMLX(v, info, opts); e == nil && accel != nil {
+			applyMLXEstimate(plan, M{"acceleration": accel})
+		}
+	}
 	plan["draft_bytes"] = draftBytes
 	if opts["missing_base"] == true {
 		plan["missing_base"] = true

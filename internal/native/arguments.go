@@ -22,6 +22,9 @@ var loadLimits = map[string]bounds{
 }
 
 func validateNumbers(m M) error {
+	if err := validateMLXFlags(m); err != nil {
+		return err
+	}
 	for k, b := range loadLimits {
 		if m[k] == nil {
 			continue

@@ -15,6 +15,9 @@ import (
 //go:embed inference_worker.py
 var inferenceWorker string
 
+//go:embed mlx_acceleration.py
+var mlxAcceleration string
+
 func (s *Service) mlxPython() string {
 	if py := str(obj(s.get("bq_runtime", nil)), "python"); py != "" {
 		return py

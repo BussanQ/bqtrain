@@ -53,27 +53,48 @@ func (s *Service) textOptions(engine string, model weight, info, m M) (M, *weigh
 		}
 		return opts, nil, nil
 	}
+	draft, err := s.mlxDraft(m)
+	if err != nil {
+		return nil, nil, err
+	}
+	if draft != nil {
+		model.size += draft.size
+	}
+	plan, err := planMLX(model, info, m)
+	if err != nil {
+		return nil, nil, err
+	}
+	if plan != nil {
+		opts["acceleration"] = plan
+	}
 	if err := mlxCacheOptions(opts, m, info); err != nil {
 		return nil, nil, err
 	}
-	id := strings.TrimSpace(str(m, "spec_draft_model"))
-	if id == "" {
+	if draft == nil {
 		return opts, nil, nil
-	}
-	draft, ok := s.checkpoint(id, "")
-	if !ok || draft.partial || !filepath.IsAbs(draft.path) || draft.format == "adapter" ||
-		!draft.supportsTextEngine("mlx-lm") {
-		return nil, nil, errors.New("草稿模型需要完整的本机 MLX 文本权重")
-	}
-	metadata, e := draft.metadata()
-	if e != nil || metadata["model_file"] != nil || metadata["vision_config"] == true {
-		return nil, nil, errors.New("不能使用自定义实现或视觉基座作为文本草稿")
 	}
 	opts["draft"], opts["depth"] = draft.path, max(1, num(m, "spec_draft_n_max"))
 	if m["spec_draft_n_max"] == nil {
 		opts["depth"] = 3
 	}
-	return opts, &draft, nil
+	return opts, draft, nil
+}
+
+func (s *Service) mlxDraft(m M) (*weight, error) {
+	id := strings.TrimSpace(str(m, "spec_draft_model"))
+	if id == "" {
+		return nil, nil
+	}
+	draft, ok := s.checkpoint(id, "")
+	if !ok || draft.partial || !filepath.IsAbs(draft.path) || draft.format == "adapter" ||
+		!draft.supportsTextEngine("mlx-lm") {
+		return nil, errors.New("草稿模型需要完整的本机 MLX 文本权重")
+	}
+	metadata, e := draft.metadata()
+	if e != nil || metadata["model_file"] != nil || metadata["vision_config"] == true {
+		return nil, errors.New("不能使用自定义实现或视觉基座作为文本草稿")
+	}
+	return &draft, nil
 }
 
 func mlxCacheOptions(opts, m, info M) error {

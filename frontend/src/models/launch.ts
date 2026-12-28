@@ -17,6 +17,12 @@ export interface LaunchPreferences {
   text_precision: string
   load_in_4bit: boolean
   mlx_kv_quant: string
+  mlx_ple_offload: string | number
+  mlx_expert_offload: string | number
+  mlx_fast_verify: boolean
+  mlx_preserve_dtype: boolean
+  mlx_int8_prefill: boolean
+  mlx_ane_prefill: boolean
   npu_family: string
   npu_power_mode: string
   npu_prefill_chunk_len?: number
@@ -62,6 +68,12 @@ export function readLaunch(source: Dict = {}): LaunchPreferences {
     text_precision: 'stored',
     load_in_4bit: true,
     mlx_kv_quant: 'auto',
+    mlx_ple_offload: 'auto',
+    mlx_expert_offload: 'auto',
+    mlx_fast_verify: false,
+    mlx_preserve_dtype: false,
+    mlx_int8_prefill: false,
+    mlx_ane_prefill: false,
     npu_family: '',
     npu_power_mode: '',
     npu_prefill_chunk_len: undefined,
@@ -109,7 +121,7 @@ function numbers(raw: string, ids: boolean) {
   if (ids && new Set(values).size !== values.length) throw new Error('GPU 编号不能重复。')
   return values
 }
-export function launchBody(prefs: LaunchPreferences): Dict {
+export function launchBody(prefs: LaunchPreferences, effective = prefs.engine): Dict {
   if (prefs.engine === 'splash') {
     const draft = prefs.splash_draft.trim()
     return {
@@ -153,6 +165,25 @@ export function launchBody(prefs: LaunchPreferences): Dict {
     return body
   }
   const body: Dict = Object.fromEntries(Object.entries(prefs).filter(([, value]) => value !== '' && value != null))
+  const paged = ['mlx_ple_offload', 'mlx_expert_offload'] as const
+  if (effective === 'mlx-lm' || effective === 'auto') {
+    for (const key of paged) {
+      const raw = String(prefs[key]).trim().toLowerCase()
+      if (raw === 'auto' || raw === 'off') body[key] = raw
+      else if (/^(?:0(?:\.\d+)?|\.\d+|1(?:\.0+)?)$/.test(raw)) body[key] = Number(raw)
+      else throw new Error('MLX 按需读取比例须为 auto、off 或 0 到 1 的数字')
+    }
+    if (prefs.mlx_int8_prefill && prefs.mlx_ane_prefill) throw new Error('INT8 和 ANE 预填充只能启用一项')
+    if (prefs.mlx_fast_verify && !prefs.spec_draft_model.trim()) throw new Error('快速验证需要本地草稿模型')
+    if (prefs.text_precision !== 'stored') body.mlx_preserve_dtype = false
+    if (prefs.text_precision === 'int4') {
+      for (const key of paged) body[key] = 'off'
+      body.mlx_int8_prefill = body.mlx_ane_prefill = false
+    }
+  } else {
+    for (const key of [...paged, 'mlx_int8_prefill', 'mlx_ane_prefill', 'mlx_fast_verify', 'mlx_preserve_dtype'])
+      delete body[key]
+  }
   delete body.splash_draft
   delete body.splash_memory_gib
   if (prefs.n_batch && prefs.n_ubatch && prefs.n_ubatch > prefs.n_batch)

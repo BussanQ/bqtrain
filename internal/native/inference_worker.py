@@ -12,10 +12,18 @@ import sys
 import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    # Go prepends these definitions only when an accelerator is active.
+    from mlx_acceleration import configure_acceleration, fast_stream
 
 path, alias, limit, port, engine = sys.argv[1:]
 secret = os.environ.pop("BQ_MODEL_KEY")
 options = json.load(sys.stdin)
+if (options.get("acceleration") or {}).get("verify"):
+    for fd in (3, 4):
+        os.set_inheritable(fd, False)
 folder = Path(path)
 processor = None
 vision = options.get("processor", False)
@@ -100,7 +108,9 @@ else:
         trust_remote_code=False,
         tokenizer_config={"trust_remote_code": False, "local_files_only": True},
     )
-    model, tokenizer, config = load(base, **load_args)
+    acceleration = options.get("acceleration") or {}
+    paged = bool(acceleration.get("banks"))
+    model, tokenizer, config = load(base, lazy=paged, **load_args)
     if options.get("precision") == "int4":
         from mlx_lm.utils import quantize_model
 
@@ -116,12 +126,27 @@ else:
             model, config = quantize_model(model, config, 64, 4)
         load_adapters(model, path)
         model.eval()
+    if acceleration.get("preserve"):
+        stored = config.get("text_config") or config
+        name = stored.get("dtype") or stored.get("torch_dtype")
+        if isinstance(name, str) and name.removeprefix("torch.") in ("float16", "bfloat16", "float32"):
+            model.set_dtype(getattr(mx, name.removeprefix("torch.")))
+    if paged or acceleration.get("prefill"):
+        configure_acceleration(model, Path(base), acceleration)
+        mx.eval(model.parameters())
     draft = None
     generation_options = {}
+    if acceleration.get("block"):
+        generation_options["prefill_step_size"] = acceleration["block"]
     if options.get("draft"):
         draft, draft_tokenizer, _ = load(options["draft"], **load_args)
         if tokenizer.get_vocab() != draft_tokenizer.get_vocab():
             raise ValueError("The draft model must use the same token vocabulary")
+        if acceleration.get("verify"):
+            from mlx_lm.models.cache import can_trim_prompt_cache, make_prompt_cache
+
+            if not all(can_trim_prompt_cache(make_prompt_cache(net)) for net in (draft, model)):
+                raise ValueError("Fast verification requires trimmable KV caches")
         generation_options.update(draft_model=draft, num_draft_tokens=options["depth"])
     if options.get("kv_bits"):
         generation_options.update(
@@ -275,9 +300,9 @@ def inputs(body):
             if "attention_mask" in values:
                 values["mask"] = values.pop("attention_mask")
     else:
-        values = processor(text=text, images=images or None, return_tensors="pt", add_special_tokens=False).to(
-            device
-        )
+        values = processor(
+            text=text, images=images or None, return_tensors="pt", add_special_tokens=False
+        ).to(device)
         values = {
             k: (v.to(model.dtype) if hasattr(v, "is_floating_point") and v.is_floating_point() else v)
             for k, v in values.items()
@@ -301,7 +326,9 @@ def generate(body, tokens, maximum, rendered=None, prepared=None):
                 quantized_kv_start=0,
                 kv_group_size=options["kv_group_size"],
             )
-        yield from stream_generate(model, processor, prompt=rendered, max_tokens=maximum, **prepared, **params)
+        yield from stream_generate(
+            model, processor, prompt=rendered, max_tokens=maximum, **prepared, **params
+        )
         return
     if engine == "mlx-lm":
         if body.get("seed") is not None:
@@ -325,6 +352,18 @@ def generate(body, tokens, maximum, rendered=None, prepared=None):
 
                 caches += make_prompt_cache(draft)
             per_turn["prompt_cache"] = caches
+        if acceleration.get("verify"):
+            yield from fast_stream(
+                model,
+                tokenizer,
+                tokens,
+                maximum,
+                sampler,
+                processors,
+                float(body.get("temperature", 0.7)) == 0,
+                per_turn,
+            )
+            return
         yield from stream_generate(
             model,
             tokenizer,

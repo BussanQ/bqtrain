@@ -147,6 +147,10 @@ TestDiffusionFamilies、TestDiffusionPlanDevices 检查模型选择、部署基�
 | GGUF 多适配器、移除、设置缩放、驻留时更新 | lora.go、ResidentAdapters、ModelLauncher | TestLiveGGUFAdapters 使用 llama-server 10488 和随机模型加载两份适配器，进程内更新强度后继续生成；旧版本请求和错误基座被拒绝。支持 [llama-server 适配器接口](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md#get-lora-adapters-get-list-of-all-lora-adapters) 的版本可用 |
 | 命名参数、固定使用、历史加载、单模型空闲卸载 | model_profiles.go、LaunchProfiles | TestModelProfiles、TestPerModelExpiry、TestEngineManagerBrowser。配置和固定项同一事务保存。临时授权不写入偏好。0 禁用单模型计时，留空采用全局计时 |
 
+### MLX 加速验证
+
+[MLX 文本推理加速](native-inference.md#mlx-文本推理加速)的计划、内存估算、分片校验和草稿控制见 `mlx_plan.go`、`mlx_verify.go` 与 `mlx_acceleration.py`。`TestMLXAccelerationPlan`、`TestMLXFusedExperts` 和 `TestMLXVerificationController` 使用合成数据。`TestMLXWorkerCPU` 使用 `BQTRAIN_NUMPY_TEST_PYTHON` 指定的 NumPy 解释器模拟 MLX 算子，安装了 coremltools 时也会用 CPU 执行小型 Core ML 图。`TestEngineManagerBrowser` 使用模拟引擎验证设置及导入导出。上述测试不测量 GPU、ANE 吞吐量或大模型峰值内存。
+
 ### 多媒体的图像与视频操作
 
 | 可见操作 | 实现 | 核对记录 |
