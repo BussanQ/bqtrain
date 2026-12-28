@@ -182,17 +182,56 @@ func TestMediaGridPresets(t *testing.T) {
 	}
 }
 
+func TestDiffusersVideoDevice(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("BQTRAIN_VIDEO_ALLOW_CPU", "1")
+	s := testService(t)
+	for _, device := range []string{"cuda", "rocm", "xpu", "mlx"} {
+		s.training.device = device
+		if err := s.checkVideoDevice(); err != nil {
+			t.Fatal(device, err)
+		}
+	}
+	s.training.device = "cpu"
+	model := t.TempDir()
+	if err := os.WriteFile(join(model, "model_index.json"), []byte(`{"_class_name":"WanPipeline","transformer_2":["diffusers"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	const reason = "本机 Diffusers 视频生成需要硬件加速，无法使用 CPU"
+	for _, op := range []string{"download-plan", "load"} {
+		r := mediaCall(t, s, "POST", videoAPI+op, M{"model_path": model, "engine": "diffusers"}, 400)
+		if !strings.Contains(r.Body.String(), reason) {
+			t.Fatal(r.Body.String())
+		}
+	}
+	selected := mediaModel{family: "wan2.2-t2v-a14b", path: model}
+	if _, err := s.runDiffusers(t.Context(), selected, "video", t.TempDir(), M{}, nil); err == nil || err.Error() != reason {
+		t.Fatal("CPU render", err)
+	}
+	member := testService(t)
+	member.BindMember(s, "member")
+	member.training.device = "cuda"
+	if member.checkVideoDevice() == nil {
+		t.Fatal("member bypassed host device check")
+	}
+}
+
 func TestRenderingBenchmarks(t *testing.T) {
 	if os.Getenv("BQTRAIN_TORCH_TEST") != "1" {
 		t.Skip("local Diffusers test with tiny image and video pipelines")
 	}
-	t.Setenv(cpuVideoEnv, "1")
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("HF_HUB_OFFLINE", "1")
 	s := testService(t)
-	s.training.device = "cpu"
 	for _, kind := range []string{"image", "video"} {
 		t.Run(kind, func(t *testing.T) {
+			if kind == "image" {
+				device := s.training.device
+				s.training.device = "cpu"
+				defer func() { s.training.device = device }()
+			} else if s.checkVideoDevice() != nil {
+				t.Skip("Diffusers video requires an accelerator")
+			}
 			root := t.TempDir()
 			api, op, path := imageAPI, "batching/race", join(root, "sd15")
 			args := []string{"-IB", filepath.Join("..", "..", "scripts", "tiny_sd.py"), path}

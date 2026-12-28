@@ -420,8 +420,8 @@ def render(c, backend, emit):
         if backend == "mlx" and torch.backends.mps.is_available()
         else "cpu"
     )
-    if device == "cpu" and c.get("_video") and not c.get("_allow_cpu_video"):
-        raise ValueError("CPU 视频生成已关闭，请在开发者模式确认资源风险后开启")
+    if device == "cpu" and c.get("_video"):
+        raise ValueError("本机 Diffusers 视频生成需要硬件加速，无法使用 CPU")
     dtype = (
         torch.float32
         if device == "cpu"

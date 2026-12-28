@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,6 +18,27 @@ import (
 	"strings"
 	"time"
 )
+
+// Read once on startup. Neither a positive environment value nor an old
+// preference can override a denial. Never modify the legacy settings row.
+func (s *Service) allowClaudeProvider() bool {
+	if raw := strings.TrimSpace(os.Getenv("BQTRAIN_CLAUDE_CODE")); raw != "" {
+		if allowed, err := strconv.ParseBool(raw); err != nil || !allowed {
+			return false
+		}
+	}
+	var raw string
+	err := s.db.QueryRow("SELECT value_json FROM app_settings WHERE key='bq_developer'").Scan(&raw)
+	if err == sql.ErrNoRows {
+		return true
+	}
+	var legacy M
+	if err != nil || json.Unmarshal([]byte(raw), &legacy) != nil || legacy == nil {
+		return false
+	}
+	allowed, present := legacy["claude_enabled"]
+	return !present || allowed == true
+}
 
 func claudeExecutable() (string, error) {
 	exe, e := exec.LookPath("claude")
@@ -252,11 +274,7 @@ func (c connection) accountChat(ctx context.Context, m M) (*http.Response, error
 	if e != nil {
 		return nil, e
 	}
-	resources := []string{"provider:" + str(c.config, "id")}
-	if c.config["provider_type"] == "claude_agent" {
-		resources = append(resources, "claude_code")
-	}
-	ctx, release := c.service.agentContext(ctx, resources...)
+	ctx, release := c.service.agentContext(ctx, "provider:"+str(c.config, "id"))
 	current, e := providerByID(c.service.db, str(c.config, "id"))
 	if e != nil || current["updated_at"] != c.config["updated_at"] {
 		release()
@@ -271,7 +289,7 @@ func (c connection) accountChat(ctx context.Context, m M) (*http.Response, error
 			}
 			return c.copilotReply(ctx, model, text, emit)
 		}
-		if c.config["provider_type"] != "claude_agent" || c.service.developer.claudeDisabled.Load() ||
+		if c.config["provider_type"] != "claude_agent" || !c.service.claudeAllowed ||
 			!validClaudeModel(model) {
 			return noAccess
 		}

@@ -84,7 +84,7 @@ func (s *Service) providerRegistry(r *http.Request) []M {
 			models, extra := []string{}, []string{}
 			if item.kind == "claude_agent" {
 				models, extra = claudeAliases[:3], claudeAliases[3:]
-				if s.developer.claudeDisabled.Load() && r.URL.Query().Get("include_hidden") != "true" {
+				if !s.claudeAllowed {
 					continue
 				}
 			}
@@ -97,7 +97,6 @@ func (s *Service) providerRegistry(r *http.Request) []M {
 					"api_type":           item.protocol,
 					"model_ids_editable": item.kind == "claude_agent",
 					"extra_models":       extra,
-					"available_but_off":  item.kind == "claude_agent" && s.developer.claudeDisabled.Load(),
 					"base_url_editable":  false,
 					"auth_kind":          item.auth,
 					"default_models":     models,

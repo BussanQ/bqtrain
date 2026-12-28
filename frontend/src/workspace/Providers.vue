@@ -91,7 +91,7 @@ const result = ref<any>(),
   suberror = ref('')
 const { busy, perform } = useAction()
 const { reload, error, loading } = useLoad(async () => {
-  const [a, b] = await Promise.all([api(root), api(root + 'registry?include_oauth=true&include_hidden=true')])
+  const [a, b] = await Promise.all([api(root), api(root + 'registry?include_oauth=true')])
   saved.value = a
   registry.value = b
 })
@@ -99,11 +99,7 @@ const isSubscription = computed(() => ['github_oauth', 'chatgpt_oauth'].includes
 const withAPIKey = computed(() => !isSubscription.value && kind.value !== 'claude_agent')
 const filtered = computed(() =>
   registry.value
-    .filter(
-      (p) =>
-        !p.available_but_off &&
-        (p.display_name + ' ' + p.provider_type).toLowerCase().includes(query.value.toLowerCase())
-    )
+    .filter((p) => (p.display_name + ' ' + p.provider_type).toLowerCase().includes(query.value.toLowerCase()))
     .sort((a, b) => Number(b.provider_type === 'custom') - Number(a.provider_type === 'custom'))
 )
 const models = computed(() => choices.value.filter((id) => id.toLowerCase().includes(filter.value.toLowerCase())))
@@ -415,9 +411,9 @@ function setAll(all: boolean) {
             </span>
           </div>
           <template v-if="!p.shared_by_owner">
-            <button v-if="p.available_but_off" @click="navigate('settings', { tab: 'developer' })">
-              在开发者模式中开启
-            </button>
+            <span v-if="p.auth_kind === 'claude_agent' && p.auth_status === 'disconnected'" class="hint">
+              本机已禁用 Claude Code 连接。
+            </span>
             <label v-else class="check">
               <input
                 type="checkbox"
@@ -466,7 +462,7 @@ function setAll(all: boolean) {
             </button>
           </template>
           <button
-            v-if="!p.available_but_off && p.is_enabled && (p.models[0] || p.manual_models?.[0])"
+            v-if="p.is_enabled && (p.models[0] || p.manual_models?.[0])"
             class="secondary"
             @click="navigate('chat', { new: '1', provider: p.id, model: p.models[0] || p.manual_models[0] })"
           >
@@ -604,8 +600,8 @@ function setAll(all: boolean) {
           符合条件的请求会使用你在 ChatGPT 授权的套餐或余额。登录后可在 ChatGPT 设置中管理用量与访问权限。
         </p>
         <template v-else-if="kind === 'claude_agent'">
-          <ClaudeSetup v-if="!catalog.available_but_off" />
-          <p v-else class="callout">Claude Code 连接已在开发者模式中关闭。</p>
+          <p v-if="edit?.auth_status === 'disconnected'" class="callout">本机已禁用 Claude Code 连接。</p>
+          <ClaudeSetup v-else />
         </template>
         <p v-if="catalog.native && withAPIKey" class="hint">
           测试连接仅使用通用模型，可能产生费用。附加请求头仅用于非敏感信息。

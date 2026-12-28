@@ -94,9 +94,6 @@ func (s *Service) handleMedia(w http.ResponseWriter, r *http.Request, p string, 
 			info["audiocpp_cli"] = s.audioCLI() != ""
 			info["llama-mtmd-cli"] = s.mtmdCLI() != ""
 			info["计算环境"] = s.TrainingPython() != ""
-			for k, v := range s.cpuVideoSettings() {
-				info[k] = v
-			}
 			return info, nil
 		case "models/diffusion-embeddings":
 			if r.Context().Value(limitedRemoteKey{}) == true {

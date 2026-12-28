@@ -124,6 +124,15 @@ func providerByID(db reader, id string) (M, error) {
 }
 
 func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
+	if path == "claude-code/status" {
+		if r.Method != "POST" || m["confirmed"] != true || !s.claudeAllowed || s.member != nil ||
+			!s.owner() || location(r.Context()).Remote || r.Context().Value(limitedRemoteKey{}) == true {
+			return nil, noAccess
+		}
+		ctx, release := s.agentContext(r.Context())
+		defer release()
+		return checkClaude(ctx)
+	}
 	if path == "pricing" && r.Method == "GET" {
 		return s.providerPrices()
 	}
@@ -145,11 +154,7 @@ func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
 			out = slices.DeleteFunc(out, func(p M) bool { return p["local_account"] == true })
 		}
 		for _, p := range out {
-			if p["provider_type"] == "claude_agent" && path == "" && s.developer.claudeDisabled.Load() {
-				p["auth_status"] = "disconnected"
-				p["available_but_off"] = true
-			}
-			publicProvider(p)
+			s.publicProvider(p)
 		}
 		return out, nil
 	}
@@ -199,7 +204,7 @@ func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
 		if !probe {
 			switch r.Method {
 			case "GET":
-				return publicProvider(p), nil
+				return s.publicProvider(p), nil
 			case "DELETE":
 				if p["local_account"] == true && p["auth_status"] == "connected" && p["provider_type"] != "claude_agent" {
 					return nil, errors.New("请先退出此账户并撤销授权")
@@ -236,7 +241,7 @@ func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
 		if s.member != nil || location(r.Context()).Remote {
 			return nil, noAccess
 		}
-		if app.kind == "claude_agent" && s.developer.claudeDisabled.Load() &&
+		if app.kind == "claude_agent" && !s.claudeAllowed &&
 			(id == "" || probe || m["is_enabled"] == true) {
 			return nil, noAccess
 		}
@@ -427,7 +432,7 @@ func (s *Service) providers(r *http.Request, path string, m M) (any, error) {
 	if e == nil {
 		s.revoke("provider:" + id)
 	}
-	return p, e
+	return s.publicProvider(p), e
 }
 
 var headerName = regexp.MustCompile("^[a-zA-Z0-9_-]{1,64}$")
@@ -538,7 +543,10 @@ func reservedHeader(name string) bool {
 
 // Connection URLs and headers may include private information. They
 // must not cross the gateway, even if the endpoint itself is no longer usable.
-func publicProvider(p M) M {
+func (s *Service) publicProvider(p M) M {
+	if p["provider_type"] == "claude_agent" && !s.claudeAllowed {
+		p["auth_status"], p["is_enabled"] = "disconnected", false
+	}
 	if u, e := url.Parse(str(p, "base_url")); e != nil || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
 		p["base_url"] = ""
 	}

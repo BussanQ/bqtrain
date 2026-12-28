@@ -404,6 +404,22 @@ func TestNativeProviderLifecycle(t *testing.T) {
 	})
 }
 
+func TestRemovedSettingsRoute(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("BQTRAIN_PYTHON", "")
+	a := localApp(t, t.TempDir(), hostenv.Config{})
+	for _, method := range []string{"GET", "PUT", "POST", "DELETE"} {
+		status, _ := requestLocal(a.State().Base, "/api/settings/developer", method, data{"confirmed": true}, false)
+		if status != http.StatusNotFound {
+			t.Fatal(method, status)
+		}
+	}
+	if a.State().PID != 0 || len(a.Logs()) != 0 {
+		t.Fatal("unexpected worker", a.Logs())
+	}
+}
+
 func TestProviderAccountsBrowser(t *testing.T) {
 	if os.Getenv("BQ_NATIVE_PLAYWRIGHT") == "" {
 		t.Skip("requires isolated Chromium")
@@ -440,7 +456,6 @@ echo '{"loggedIn":true,"authMethod":"claude.ai","email":"private@example.org"}'
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin)
-	t.Setenv("BQTRAIN_VIDEO_ALLOW_CPU", "")
 	t.Setenv("BQTRAIN_CLAUDE_CODE", "")
 	t.Setenv("BQTRAIN_PYTHON", "")
 	browserFixture(t, localApp(t, t.TempDir(), hostenv.Config{Tools: true}), "provider-accounts")

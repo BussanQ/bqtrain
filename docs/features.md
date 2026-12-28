@@ -100,13 +100,13 @@ BQTrain 的 Go 后端负责工作区、权限、进程调度和存储。训练�
 
 ## 图像与视频训练
 
-训练 → 生成模型和多媒体 → 模型加载选项共用 Go 的系列目录。单文件仍可用 sd-cli，完整目录和经过确认的仓库可选择 Diffusers 按任务运行。数值计算使用独立 Python 库，下载、授权、队列、资源占用、取消和结果归档由 Go 控制。视频训练只更新画面相关的目标，未提供音轨损失。
+训练 → 生成模型和多媒体 → 模型加载选项共用 Go 的系列目录。单文件仍可用 sd-cli，完整目录和经过确认的仓库可选择 Diffusers 按任务运行。数值计算使用独立 Python 库，下载、授权、队列、资源占用、取消和结果归档由 Go 控制。本机 Diffusers 视频生成需要硬件加速，运行时回退到 CPU 也会停止生成。视频训练只更新画面相关的目标，未提供音轨损失。
 
 | 模型 | 验证范围 |
 | --- | --- |
 | SD 1.5、SDXL | 离线小模型测试入口 TestTorchDiffusionTraining |
 | FLUX.1、SD3、Wan 2.1 | TestTorchFlowTraining 在独立计算环境中完成两步离线优化和恢复，FLUX.1 另以两进程 CPU Gloo 覆盖空批次 |
-| FLUX.2 Klein、Z-Image、Wan 2.2 TI2V | TestTorchFlowTraining 使用随机小权重执行训练、检查点恢复、预览读取和适配器重载，再由本地媒体队列生成 PNG 或 MP4。Wan 使用开启时间步展开的微型模型 |
+| FLUX.2 Klein、Z-Image、Wan 2.2 TI2V | TestTorchFlowTraining 使用随机小权重执行训练、检查点恢复和预览读取。图片适配器重载后生成 PNG，视频适配器重载与 MP4 生成需要加速设备。Wan 使用开启时间步展开的微型模型 |
 | FLUX.2 Dev、FLUX.3 Klein、Qwen Image、Qwen Image 2.1、Krea 2、MiniMax H3 Image、MiniMax H3、LTX 2 / 2.3、LTX 2.5 | scripts/check_flow_models.py 使用独立 Diffusers 的小型 Transformer 及构造的文本条件、布局验证前向、损失与 LoRA 梯度。完整编码器、官方权重和部署仍待实测 |
 | MOSS Image | 仅在用户授权后执行 [模型作者提供的管线](https://huggingface.co/OpenMOSS-Team/MOSS-Image-SFT)。使用内容指纹与隔离的临时模型目录，未启动第三方仓库脚本，真实权重待实测 |
 
@@ -159,10 +159,10 @@ TestDiffusionFamilies、TestDiffusionPlanDevices 检查模型选择、部署基�
 | 提示词增强、布局框、预热、释放与预览应用 | media_assist.go、VisualAssistant | TestLocalPromptEnhancer 在 llama.cpp 载入 [Klein PUP Q4_K_M](https://huggingface.co/unsloth/flux-3-image-klein-pup-GGUF) 和 FP16 投影，分别传文字与附图提示。TestBorrowedPromptEnhancer 验证借用的对话进程不会随辅助模型释放。TestMediaProviderBrowser 检查外部兼容服务预览、应用、恢复与蒙版编辑 |
 | 原图放大、二次重绘、自动定位修复 | media_upscale.go、media_detail.go | TestPublicUpscale 用 [Swin2SR 轻量](https://huggingface.co/caidas/swin2SR-lightweight-x2-64) 和 [经典](https://huggingface.co/caidas/swin2SR-classical-sr-x4-64) 权重检查尺寸与颜色。TestDetailPass 将 CLIPSeg 选区送进小型随机 SD 模型，改变 4989 个像素，选区外 0 处改动。TestMediaGridEdit 检查涂抹与蒙版顺序 |
 | 采样、CFG、变体、预览、ControlNet 和精度 | media_condition.go、worker/render_options.py、worker/render_accelerate.py | TestVisualPipelineOptions 在小型随机 SD 1.5 管线生成 7 次，验证去噪预览、控制图、蒙版局部重绘和 CPU INT8 量化。多 GPU 可见性与显存预算由 TestMediaGridDevices 验证。实际多卡、GPU 专用精度、编译器和可选内核需要对应设备 |
-| 单图、合批、视频双路引导、性能比较 | media_benchmark.go、worker/render_compare.py | TestRenderingBenchmarks 跑 CPU 小型 SD 与 Wan 2.2。预热后按同一组种子比较两种执行方式，输出用缩略图均值绝对误差检查。测试不将测速生成的素材写入图库，实测的单次比值不代表其他模型的性能 |
+| 单图、合批、视频双路引导、性能比较 | media_benchmark.go、worker/render_compare.py | TestDiffusersVideoDevice 检查 CPU 拦截。TestRenderingBenchmarks 在 CPU 上测试小型 SD，有加速设备时另测 Wan 2.2。预热后按同一组种子比较两种执行方式，输出用缩略图均值绝对误差检查。测试不将测速生成的素材写入图库，实测的单次比值不代表其他模型的性能 |
 | 自定义预设、参数网格、逐张停止 | media_presets.go、media_grid.go、media_queue.go | TestMediaGridPresets、TestMediaGridStop、TestMediaLocalCLIs。逐张停止保留已有图片，取消会清理本任务输出。网格支持两个轴，最多 64 个组合。预设仅保存生成参数和用户选择保留的提示词 |
 | SD 和 SDXL 提示词权重、长提示词与 SafeTensors 文本嵌入 | media_prompt.go、worker/render_prompt.py、VisualTokens | TestPromptEncoding 使用两种小模型和自制嵌入，测试多窗口、正负提示词和权重。TestMediaGridWeights 验证括号、转义、嵌套、分段与边界 |
-| 关键帧、片段续写、参考图、参考视频与音轨、GIF 和 WebM | media_condition.go、worker/video_io.py、media_codec_worker.go | TestTorchFlowTraining 的 Wan 2.2 子用例实测图生视频。TestPyAVGallery 以带音轨的 24 帧合成片检查开头与结尾五帧、音频截取、时间点取帧与转码。检查过 [H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) 三种工作流的组件索引和分区，未运行全量 H3、LTX 或 Cosmos 权重 |
+| 关键帧、片段续写、参考图、参考视频与音轨、GIF 和 WebM | media_condition.go、worker/video_io.py、media_codec_worker.go | TestTorchFlowTraining 的 Wan 2.2 子用例在有加速设备时检查图生视频。TestPyAVGallery 以带音轨的 24 帧合成片检查开头与结尾五帧、音频截取、时间点取帧与转码。检查过 [H3](https://huggingface.co/MiniMaxAI/MiniMax-H3) 三种工作流的组件索引和分区，未运行全量 H3、LTX 或 Cosmos 权重 |
 | 视频风格迁移、预览、取消、清理和依赖 | media_restyle.go、media_transfer.go、media_cosmos.go、Restyle | TestPyAVRestyle 用 Go 线稿滤镜实测输入、边缘、结果 MP4 和重新导入。另支持本机 sd-server 和 [Cosmos 3 控制视频](https://huggingface.co/docs/diffusers/main/api/pipelines/cosmos3)。TestCosmosAddon 实测 [cosmos-guardrail](https://pypi.org/project/cosmos-guardrail/) 隔离安装、导入和下载清单。生成前需要自行获得 [NVIDIA 权重](https://huggingface.co/nvidia/Cosmos-1.0-Guardrail) 访问权并准备 Qwen3Guard。未代用户接受许可，未做全模型迁移实测 |
 
 ## 音频与语音设置
@@ -205,6 +205,7 @@ TestDiffusionFamilies、TestDiffusionPlanDevices 检查模型选择、部署基�
 | 使用已加载模型、按需加载本地模型、连接其他服务、委派问题 | agent_clients.go、internal/agentcli/delegate.go、gateway.go | TestClientModelLocal 在 Apple 芯片启动 MLX 模型并调用两种协议，验证退出清理。Claude Code 和 Codex 以仅限文本的 MCP 工具处理委派。OpenCode 提供独立子助手配置。按需启动通过 Go 加载模型，真实第三方 CLI 的版本兼容性需分别验证。 |
 | [Responses](https://developers.openai.com/api/docs/guides/function-calling)、[Messages](https://platform.claude.com/docs/en/build-with-claude/streaming)、Chat Completions、Gemini 格式适配 | api_protocol.go、api_protocol_output.go、openai.go、gemini.go | TestClientProtocolSDK 使用 OpenAI Python 3.76.1 和 Anthropic Python 2.25.0 连接本机服务，实测普通、流式、工具返回和计数。Responses 不保存对话，调用方须传入历史。Gemini 是客户端启动器的兼容接口，计数使用估算。 |
 | Claude Desktop 检测、选择、断开、恢复 | DesktopGateway、claude_desktop.go、internal/desktopprofile | TestProfileLifecycle、TestProfileConcurrency、TestProfileRefusals、TestClientDesktopGateway 通过临时目录和模拟桌面进程验证。仅用于支持第三方推理网关的客户端，未修改真实用户配置，未验证实际安装的桌面客户端。 |
+| 本机 Claude Code 提供商 | ClaudeSetup.vue、provider_local.go | 仅本机属主可主动检查登录。旧配置已禁用连接、`BQTRAIN_CLAUDE_CODE` 指定禁用或非空值无效时，保留已存连接并拒绝调用。TestClaudeProvider、TestClaudeProviderPolicy 使用临时目录和模拟客户端。 |
 | 模型提供商、价格、能力和订阅 | Providers、ProviderInfo、provider_*.go | 32 项目录。29 个兼容预设均使用本机模拟接口测试，实际协议支持取决于服务。另有 [ChatGPT 登录](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)、[GitHub Copilot](https://docs.github.com/en/copilot/how-tos/copilot-sdk/auth/authenticate) 和本机 Claude Code 文本模式。TestSubscriptionChatGPT、TestSubscriptionGitHub、TestProviderAccountsBrowser 验证模拟授权、模型范围、配额入口和取消。未使用第三方真实账户。 |
 
 ## 应用迁移、同步和备份
@@ -270,7 +271,6 @@ TestDiffusionFamilies、TestDiffusionPlanDevices 检查模型选择、部署基�
 | 本轮授权、属主再认证、取消、到期和恢复默认 | TurnAccess、turn_access.go、internal/workbench | TestPersonalTurnScope、TestPersonalTurnApproval、TestPersonalTurnLogout、TestTurnReauthentication、TestTurnPermissionBrowser。没有在主机上执行未隔离命令 |
 | 客户端来源、按需加载、空闲释放和 KV 保留 | ClientAccess、api_policy.go、slot_cache.go | TestLocalAPIOrigin、TestAPILocalRegistration、TestSlotCacheLifecycle、TestSlotCacheBudget，使用本机协议替身 |
 | 图像生成、编辑、异步视频、结果回收和释放空闲模型 | api_visual.go、api_visual_models.go、api_video.go | TestVisualClientPolicy、TestVisualPayloadRestrictions、TestVisualVideoScope、TestVisualReleaseOnlyIdle。媒体进程由替身提供 |
-| 编程助手状态、CPU 视频选项与本地开发设置 | developer.go、Developer.vue | TestDeveloperOptions、TestDeveloperClaude。系统命令使用临时可执行文件，不操作已有账号 |
 | 任务归属、时区、恢复与并发认领 | tasks.go、task_tools.go、scheduler.go | TestTaskOwnershipAndConcurrency、TestTaskCalendar、TestTaskTimerRestart。仅恢复当前工作区已确认归属的任务 |
 
 ## 桌面、网页与设置补充验收

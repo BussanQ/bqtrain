@@ -27,7 +27,7 @@ func (s *Service) providerConnection(ctx context.Context, p M, key string) (conn
 		return connection{}, noAccess
 	}
 	if kind == "claude_agent" {
-		if s.developer.claudeDisabled.Load() {
+		if !s.claudeAllowed {
 			return connection{}, noAccess
 		}
 		return c, nil

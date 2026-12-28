@@ -123,7 +123,7 @@ type Service struct {
 	wg                           sync.WaitGroup
 	closing                      bool
 	imports                      historyImports
-	developer                    developerOptions
+	claudeAllowed                bool
 	settingsMu, scanMu, engineMu sync.Mutex
 	historyMu                    sync.Mutex
 	latest                       hostenv.Release
@@ -252,7 +252,7 @@ func openService(
 		}
 	}
 	s.initEngines()
-	s.applyDeveloperOptions(obj(s.get(developerKey, nil)))
+	s.claudeAllowed = s.allowClaudeProvider()
 	s.startIdle()
 	if s.member != nil {
 		s.member.host.accountsOnline.Store(s.member.id, s)
@@ -461,8 +461,6 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request, p string, m M) (
 		return s.sandboxHTTP(r, strings.TrimPrefix(strings.TrimPrefix(p, "settings/sandbox"), "/"), m)
 	}
 	switch p {
-	case "settings/developer":
-		return s.developerSettings(r, m)
 	case "settings/about":
 		return s.about(r, m)
 	case "settings/engine-reminders":

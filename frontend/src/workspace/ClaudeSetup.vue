@@ -2,7 +2,6 @@
 import { ref } from 'vue'
 import { api, copy, external } from '../api'
 import { errorText } from './common'
-defineProps<{ installed?: boolean }>()
 const busy = ref(false),
   failure = ref('')
 const status = ref<{ installed: boolean; checked: boolean; signed_in: boolean; method: string }>()
@@ -12,7 +11,7 @@ async function probe() {
   status.value = undefined
   failure.value = ''
   try {
-    status.value = await api('/api/settings/developer', { action: 'check_claude', confirmed: true })
+    status.value = await api('/api/providers/claude-code/status', { confirmed: true })
   } catch (e) {
     failure.value = errorText(e)
   } finally {
@@ -34,7 +33,7 @@ async function probe() {
     </div>
     <small>点击检查会运行本机的 claude auth status。仅显示登录结果和认证方式。</small>
     <p v-if="failure" role="alert" class="failure">{{ failure }}</p>
-    <p v-else-if="(status?.installed ?? installed) === false" role="status">
+    <p v-else-if="status?.installed === false" role="status">
       找不到 Claude Code。安装后请重启 BQTrain 并再次检查。
     </p>
     <p v-else-if="status?.checked" role="status">

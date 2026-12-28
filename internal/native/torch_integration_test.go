@@ -383,7 +383,6 @@ func TestTorchFlowTraining(t *testing.T) {
 	if os.Getenv("BQTRAIN_TORCH_TEST") != "1" {
 		t.Skip("opt-in image and video flow matching check")
 	}
-	t.Setenv(cpuVideoEnv, "1")
 	root := t.TempDir()
 	cfg := hostenv.Config{Python: hostenv.Interpreter(root, hostenv.Config{})}
 	if cfg.Python == "" {
@@ -406,6 +405,7 @@ func TestTorchFlowTraining(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer s.Close()
+	renderDevice, canRenderVideo := s.training.device, s.checkVideoDevice() == nil
 	s.training.device = "cpu"
 	var body bytes.Buffer
 	form := multipart.NewWriter(&body)
@@ -473,9 +473,12 @@ func TestTorchFlowTraining(t *testing.T) {
 					t.Fatal("earlier step repeated", run)
 				}
 				if preview {
-					if step == 2 {
+					video := family == "wan2.2-ti2v-5b"
+					if step == 2 && (!video || canRenderVideo) {
 						api := imageAPI
-						if family == "wan2.2-ti2v-5b" {
+						if video {
+							s.training.device = renderDevice
+							defer func() { s.training.device = "cpu" }()
 							api = videoAPI
 						}
 						adapters := []M{{"id": run["lora_path"], "weight": 0.8}}

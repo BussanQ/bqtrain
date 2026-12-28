@@ -27,7 +27,7 @@ import RemoteCode from '../training/RemoteCode.vue'
 import { assetPath, extension, mediumLabel, phaseLabels, type MediaRecord } from './media'
 import { useVisual } from './useVisual'
 import Gallery from './Gallery.vue'
-import { user, restricted, remote } from '../web'
+import { user, restricted } from '../web'
 import VisualTokens from './VisualTokens.vue'
 import VisualTuning from './VisualTuning.vue'
 import VisualPresets from './VisualPresets.vue'
@@ -307,16 +307,6 @@ function cancelAvailable() {
           :name="v.model"
           token=""
         />
-        <div v-if="video && v.pipeline && v.blockedCPU" class="callout">
-          本机需要 CPU 生成视频，请由本机管理员在开发者模式中确认并开启。
-          <button
-            v-if="!remote && !restricted && user?.owner !== false"
-            type="button"
-            @click="navigate('settings', { tab: 'developer' })"
-          >
-            开发者模式
-          </button>
-        </div>
         <CosmosGuard v-if="v.pipeline && v.family?.startsWith('cosmos3-')" />
         <label v-if="v.h3" class="field">
           H3 模型分区

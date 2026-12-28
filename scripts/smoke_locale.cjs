@@ -14,16 +14,16 @@ module.exports = async function (page, state, requests, errors) {
   await page.getByText('Hardware detection', { exact: true }).first().waitFor()
   const choices = page.locator('nav.options')
   const checkDiagnostic = async (english) => {
-    const endpoint = '**/api/settings/developer'
+    const endpoint = '**/api/settings/caches?refresh=true'
     const key = '模型库_v2'
     await page.route(endpoint, (route) =>
       route.fulfill({ status: 400, json: { detail: '训练参数 ' + key + ' 超出范围' } })
     )
-    await choices.getByRole('button', { name: english ? 'Developer mode' : '开发者模式', exact: true }).click()
+    await choices.getByRole('button', { name: english ? 'Storage' : '存储空间', exact: true }).click()
     const expected = english ? 'Training parameter ' + key + ' out of range.' : '训练参数 ' + key + ' 超出范围'
     await page.locator('.failure').filter({ hasText: expected }).first().waitFor()
     await page.unroute(endpoint)
-    assert.equal(errors.pop(), '400 /api/settings/developer')
+    assert.equal(errors.pop(), '400 /api/settings/caches')
     await choices.getByRole('button', { name: english ? 'Desktop preferences' : '桌面偏好', exact: true }).click()
   }
   await checkDiagnostic(true)

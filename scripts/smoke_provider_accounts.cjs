@@ -39,6 +39,7 @@ module.exports = async function (page, requests, errors) {
   await close()
   await pick('Claude Code')
   await dlg.getByText(/请先在终端安装并登录/).waitFor()
+  assert.ok(!requests.has('/api/providers/claude-code/status'))
   await button('检查 Claude Code 登录状态', dlg).click()
   await dlg.getByText(/已登录.*claude.ai/).waitFor()
   assert.equal(await dlg.getByText(/private@example/).count(), 0)
@@ -47,28 +48,12 @@ module.exports = async function (page, requests, errors) {
   await dlg.getByLabel('输出上限').fill('128')
   await save()
   await page.locator('#provider-form').waitFor({ state: 'hidden' })
-  await button('开发者模式', page.locator('nav.options')).click()
-  const video = page.getByLabel('允许在 CPU 上生成视频')
-  const cli = page.getByLabel('允许本机 Claude Code 连接')
-  const set = async (box) => {
-    await Promise.all([
-      page.waitForResponse(
-        (r) => r.url().endsWith('/settings/developer') && r.request().method() === 'PUT' && r.ok()
-      ),
-      box.click(),
-    ])
-  }
-  await set(video)
-  await page.waitForFunction(() => document.querySelector('section.panel input[type=checkbox]:checked'))
-  assert.ok(await video.isChecked())
-  await set(video)
-  await set(cli)
-  await button('检查 Claude Code 登录状态').waitFor({ state: 'hidden' })
-  await button('模型提供商', page.locator('nav.options')).click()
-  await button('在开发者模式中开启').click()
-  assert.equal(await cli.isChecked(), false)
-  await set(cli)
-  await button('检查 Claude Code 登录状态').waitFor()
+  const claude = page.locator('section.panel').filter({ hasText: 'claude_agent' })
+  await button('对话', claude).waitFor()
+  await claude.getByTitle('编辑', { exact: true }).click()
+  await button('检查 Claude Code 登录状态', dlg).waitFor()
+  await close()
+  assert.ok(requests.has('/api/providers/claude-code/status'))
   assert.ok([...requests].some((x) => x.endsWith('/catalog')))
   assert.deepEqual(
     errors.filter((x) => x !== '404 /api/data-recipe/jobs/current'),

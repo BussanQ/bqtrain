@@ -376,6 +376,8 @@ if (browserMode) {
 watch(
   () => route.key,
   () => {
+    // Drop the retired tab before saving browser and in-app navigation history.
+    if (route.page === 'settings' && route.params.tab === 'developer') delete route.params.tab
     if (browserMode) {
       const params = new URLSearchParams()
       for (const key of ['tab', 'type', 'mode', 'thread', 'id', 'run'])

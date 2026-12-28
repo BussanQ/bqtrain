@@ -37,6 +37,14 @@ func (s *Service) cachedPipeline(repo string) string {
 	return ""
 }
 
+func (s *Service) checkVideoDevice() error {
+	device := s.computeHost().training.device
+	if !isAccelerator(device) && device != "mlx" {
+		return errors.New("本机 Diffusers 视频生成需要硬件加速，无法使用 CPU")
+	}
+	return nil
+}
+
 func pipelineKind(f mediaFamily) string {
 	if f.video() {
 		return "video"
@@ -226,7 +234,7 @@ func (s *Service) pipelinePlan(r *http.Request, kind string, m M, load *mediaLoa
 	}
 	out["family"] = f.name
 	if f.video() {
-		if _, err := s.videoPermission(); err != nil {
+		if err := s.checkVideoDevice(); err != nil {
 			return nil, err
 		}
 	}
@@ -377,11 +385,9 @@ func (s *Service) runDiffusers(
 	}
 	loras := list(m["loras"])
 	if f.video() {
-		allowCPU, err := s.videoPermission()
-		if err != nil {
+		if err := s.checkVideoDevice(); err != nil {
 			return "", err
 		}
-		cfg["_allow_cpu_video"] = allowCPU
 		loras = model.loras
 		n := num(m, "num_frames")
 		if n == 0 {

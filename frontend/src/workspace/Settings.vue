@@ -4,7 +4,6 @@ import {
   ArrowUpRight,
   Archive,
   Info,
-  FlaskConical,
   Box,
   Boxes,
   Brain,
@@ -55,7 +54,6 @@ import ResetPreferences from './ResetPreferences.vue'
 import MemorySettings from './MemorySettings.vue'
 import FirstRun from './FirstRun.vue'
 import About from './About.vue'
-import Developer from './Developer.vue'
 import Diagnostics from './Diagnostics.vue'
 import CacheSettings from './CacheSettings.vue'
 
@@ -101,7 +99,6 @@ const sections = [
   { id: 'accounts', name: '账户与权限', icon: Users, view: AccountSettings },
   { id: 'cache', name: '存储空间', icon: Database, view: CacheSettings },
   { id: 'diagnostics', name: '诊断与日志', icon: ScrollText, view: Diagnostics },
-  ...(!remote.value ? [{ id: 'developer', name: '开发者模式', icon: FlaskConical, view: Developer }] : []),
   { id: 'about', name: '关于与帮助', icon: Info, view: About },
 ]
 if (user.value && (!user.value.owner || restricted.value))

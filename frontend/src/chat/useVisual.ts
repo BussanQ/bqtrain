@@ -83,7 +83,6 @@ const extras = {
 
 export function useVisual(kind: 'image' | 'video') {
   const native = nativeOwner()
-  const blockedCPU = ref(false)
   const supported = native
     ? {
         load: ['text_encoder_file', 'text_encoder_type', 'vae_file', 'clip_l_file'],
@@ -403,19 +402,13 @@ export function useVisual(kind: 'image' | 'video') {
       } else if (params.model) loras.value = []
     }
     try {
-      const [list, sources, cpu] = await Promise.all([
+      const [list, sources] = await Promise.all([
         api<{ models: CatalogItem[] }>('/api/inference/media/catalog'),
         api<MediaProvider[]>(native ? '/api/inference/media/providers' : '/api/providers/').catch(() => []),
-        kind === 'video' && native
-          ? api<{ needs_cpu_video: boolean; cpu_video: boolean }>('/api/inference/media/engines').catch(
-              () => undefined
-            )
-          : undefined,
         sync(!working.value && !model.value),
         refreshQueue(),
       ])
       if (destroyed || ticket !== sequence) return
-      blockedCPU.value = !!cpu?.needs_cpu_video && !cpu.cpu_video
       catalog.value = list.models.filter((m) => m.kind === kind)
       const previous = providerModels.value
       providers.value = sources.filter((p) => p.is_enabled && (!native || p.native))
@@ -1004,7 +997,6 @@ export function useVisual(kind: 'image' | 'video') {
   }
   return reactive({
     native,
-    blockedCPU,
     online,
     seconds,
     switchProvider,
